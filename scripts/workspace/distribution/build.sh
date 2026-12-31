@@ -12,6 +12,7 @@ echo '3cf9eb5216626f9600a51daecadb068af311adf466efcf95eb115b1bf0c78e85  dist/rc.
 tar xzf dist/rc.tar.gz -C dist/rustfs-cli rc LICENSE-APACHE LICENSE-MIT
 chmod 755 dist/rustfs-cli/rc
 cargo build --release --locked --manifest-path packages/workspace/installer/Cargo.toml
+node scripts/write-third-party-licenses.mjs dist/installer-licenses
 python3 scripts/workspace/distribution/test_distribution.py
 python3 -c 'from scripts.workspace.distribution.compose import template; print(template())' >dist/build.env
 python3 scripts/workspace/build.py --env-file dist/build.env

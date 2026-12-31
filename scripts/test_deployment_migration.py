@@ -1,7 +1,6 @@
 """Validate container build inputs and checked-out source provenance."""
 import importlib.util
 from pathlib import Path
-import re
 import shlex
 import shutil
 import subprocess
@@ -22,71 +21,42 @@ def rendered_config():
 
 
 class DeploymentMigrationTests(unittest.TestCase):
-    def test_runtime_image_retains_compiled_application_inputs(self):
-        dockerfile = (ROOT / "packages/workspace/runtime/Dockerfile").read_text(encoding="utf-8")
-        build = dockerfile.split("\nFROM ", 1)[0]
-        copied = []
-        for line in build.splitlines():
-            if line.startswith("COPY "):
-                arguments = shlex.split(line)[1:]
-                copied.extend((Path(source), Path(arguments[-1])) for source in arguments[:-1])
-        application_inputs = ROOT / "packages/workspace/api/app_core"
-        references = set()
-        for file in (ROOT / "packages/workspace/runtime/src").rglob("*.rs"):
-            for relative in re.findall(r'include_(?:str|bytes)!\(\s*"([^"]+)"', file.read_text(encoding="utf-8")):
-                resolved = (file.parent / relative).resolve()
-                if resolved.is_relative_to(application_inputs):
-                    references.add(resolved.relative_to(ROOT))
-        self.assertTrue(references, "Compiled application inputs must be discovered")
-        for reference in references:
-            with self.subTest(contract=reference):
-                self.assertTrue((ROOT / reference).is_file(), str(reference))
-                self.assertTrue(any(reference == source == destination or
-                                    reference.is_relative_to(source) and source == destination
-                                    for source, destination in copied),
-                                f"Runtime image is missing compiled contract: {reference}")
+    def test_workspace_images_include_their_build_inputs_and_notices(self):
+        services = rendered_config()["services"]
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        manifests = {Path(name) / "pyproject.toml" for name in project["tool"]["uv"]["workspace"]["members"]}
+        for name in ("api", "web", "document-processor", "postgres"):
+            dockerfile = ROOT / services[name]["build"]["dockerfile"]
+            copied = set()
+            for line in dockerfile.read_text(encoding="utf-8").splitlines():
+                if not line.startswith("COPY ") or line.startswith("COPY --from="):
+                    continue
+                for source in shlex.split(line)[1:-1]:
+                    with self.subTest(image=name, source=source):
+                        self.assertTrue((ROOT / source).exists(), source)
+                        copied.add(Path(source))
+            for notice in ("LICENSE", "LICENSING.md", "COPYRIGHT"):
+                self.assertIn(Path(notice), copied, name)
+            if name in {"api", "document-processor"}:
+                for source in {*manifests, Path("uv.lock"), Path("pyproject.toml")}:
+                    self.assertTrue(any(source.is_relative_to(path) for path in copied), f"{name}: missing {source}")
+            if name == "api":
+                for source in ("packages/workspace/agent-worker", "packages/workspace/api",
+                               "packages/model-catalog/centaeris_model_catalog"):
+                    self.assertIn(Path(source), copied)
 
-    def test_rust_image_inputs_form_valid_locked_workspaces(self):
-        paths = subprocess.check_output(
-            ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-            cwd=ROOT, text=True, encoding="utf-8",
-        ).split("\0")
-        source_files = [Path(path) for path in paths if path and (ROOT / path).is_file()]
-        for name in ("packages/workspace/runtime/Dockerfile", "packages/workspace/executor/Dockerfile.agent"):
-            with self.subTest(dockerfile=name), tempfile.TemporaryDirectory(prefix="docker-cargo-") as temporary:
-                stage = Path(temporary)
-                build = (ROOT / name).read_text(encoding="utf-8").split("\nFROM ", 1)[0]
-                for line in build.splitlines():
-                    if not line.startswith("COPY "):
-                        continue
-                    arguments = shlex.split(line)[1:]
-                    for source in arguments[:-1]:
-                        source = Path(source)
-                        destination = Path(arguments[-1])
-                        for source_path in source_files:
-                            if source_path == source:
-                                target = destination / source.name if arguments[-1].endswith("/") else destination
-                            elif source_path.is_relative_to(source):
-                                target = destination / source_path.relative_to(source)
-                            else:
-                                continue
-                            (stage / target).parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copyfile(ROOT / source_path, stage / target)
-                result = subprocess.run(["cargo", "metadata", "--offline", "--locked", "--no-deps",
-                                         "--format-version", "1", "--manifest-path", str(stage / "Cargo.toml")],
-                                        cwd=stage, capture_output=True, text=True, encoding="utf-8")
-                self.assertEqual(result.returncode, 0, result.stderr)
-                workspace = tomllib.loads((stage / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
-                for member in workspace["members"]:
-                    package = stage / member
-                    manifest = tomllib.loads((package / "Cargo.toml").read_text(encoding="utf-8"))
-                    for example in manifest.get("example", []):
-                        paths = [package / example["path"]] if "path" in example else [
-                            package / "examples" / (example["name"] + ".rs"),
-                            package / "examples" / example["name"] / "main.rs",
-                        ]
-                        self.assertTrue(any(path.is_file() for path in paths),
-                                        f"Cargo cannot locate declared example: {member}: {example['name']}")
+    def test_installer_metadata_resolves_from_its_own_locked_inputs(self):
+        source = ROOT / "packages/workspace/installer"
+        with tempfile.TemporaryDirectory(prefix="installer-cargo-") as temporary:
+            stage = Path(temporary)
+            for name in ("Cargo.toml", "Cargo.lock"):
+                shutil.copyfile(source / name, stage / name)
+            shutil.copytree(source / "src", stage / "src")
+            result = subprocess.run(["cargo", "metadata", "--offline", "--locked", "--no-deps",
+                                     "--format-version", "1"], cwd=stage, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            package = tomllib.loads((stage / "Cargo.toml").read_text(encoding="utf-8"))["package"]
+            self.assertEqual(package["name"], "workspace-installer")
 
     def test_image_provenance_uses_one_checked_out_monorepo_revision(self):
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()

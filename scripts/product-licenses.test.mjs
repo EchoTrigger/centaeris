@@ -13,7 +13,9 @@ test("product distributions retain AGPL, scope, ownership and logo notices", asy
   try {
     await writeProductLicenses(repoRoot, root);
     for (const [source, destination] of [
-      ["LICENSE", "LICENSE.centaeris.txt"],
+      ["LICENSE", "LICENSE"],
+      ["THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"],
+      ["docs/workspace/THIRD_PARTY_NOTICES.md", "WORKSPACE_NOTICES.md"],
       ["LICENSING.md", "LICENSING.md"],
       ["COPYRIGHT", "COPYRIGHT"],
       [logoLicense, logoLicense],
@@ -22,8 +24,8 @@ test("product distributions retain AGPL, scope, ownership and logo notices", asy
         await fs.readFile(path.join(repoRoot, source)));
     }
     await checkProductLicenses(repoRoot, root);
-    await fs.writeFile(path.join(root, "LICENSE.centaeris.txt"), "truncated license");
-    await assert.rejects(checkProductLicenses(repoRoot, root), /LICENSE\.centaeris\.txt/);
+    await fs.writeFile(path.join(root, "LICENSE"), "truncated license");
+    await assert.rejects(checkProductLicenses(repoRoot, root), /LICENSE/);
     await writeProductLicenses(repoRoot, root);
     await fs.unlink(path.join(root, logoLicense));
     await assert.rejects(checkProductLicenses(repoRoot, root), /ENOENT/);

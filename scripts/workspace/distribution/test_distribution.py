@@ -48,6 +48,18 @@ class CandidateTests(unittest.TestCase):
         (release / "host").mkdir()
         (release / "host/rc").write_bytes(b"storage client")
         (release / "centaeris").write_bytes(b"installer")
+        for path in ("host/LICENSE-APACHE", "host/LICENSE-MIT", "LICENSE", "COPYRIGHT", "LICENSING.md",
+                     "THIRD_PARTY_NOTICES.md", "WORKSPACE_NOTICES.md",
+                     "packages/model-catalog/centaeris_model_catalog/logos/LICENSE"):
+            (release / path).parent.mkdir(parents=True, exist_ok=True)
+            (release / path).write_text("license")
+        notices = release / "installer-licenses"
+        notices.mkdir()
+        notice = notices / "LICENSE"
+        notice.write_text("dependency license")
+        (notices / "index.json").write_text(json.dumps({
+            "packages": [{"files": [{"path": notice.name, "sha256": digest(notice)}]}],
+        }))
         bundle = root / f"centaeris-{version}-linux-amd64.tar.gz"
         with tarfile.open(bundle, "w:gz") as tar:
             tar.add(root / "centaeris", arcname="centaeris")

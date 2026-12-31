@@ -70,9 +70,9 @@ def package():
     shutil.copy(ROOT / "packages/workspace/installer/target/release/centaeris", BUNDLE)
     for name in ("rc", "LICENSE-MIT", "LICENSE-APACHE"):
         shutil.copy(DIST / "rustfs-cli" / name, host)
-    for name in ("COPYRIGHT", "LICENSE", "LICENSING.md", "THIRD_PARTY_NOTICES.md"):
-        shutil.copy(ROOT / name, BUNDLE)
-    shutil.copy(ROOT / "docs/workspace/THIRD_PARTY_NOTICES.md", BUNDLE / "WORKSPACE_NOTICES.md")
+    run("node", "scripts/product-licenses.mjs", "write", BUNDLE)
+    run("node", "scripts/product-licenses.mjs", "check", BUNDLE)
+    shutil.copytree(DIST / "installer-licenses", BUNDLE / "installer-licenses")
     shutil.copy(ROOT / "docs/workspace/operations/SelfHosting.md", BUNDLE / "INSTALL.md")
     shutil.copy(ROOT / "docs/workspace/operations/Candidate.md", BUNDLE / "Candidate.md")
     archive = ASSETS / f"centaeris-{version}-linux-amd64.tar.gz"

@@ -12,4 +12,5 @@ RUN curl --fail --location --output /tmp/pg_bigm.tar.gz https://codeload.github.
 FROM postgres:18-alpine@sha256:9a8afca54e7861fd90fab5fdf4c42477a6b1cb7d293595148e674e0a3181de15
 COPY --from=extension /extension/usr/local/ /usr/local/
 COPY --from=extension /tmp/pg_bigm/LICENSE /usr/share/licenses/pg_bigm/LICENSE
+COPY LICENSE LICENSING.md COPYRIGHT /usr/share/licenses/centaeris-workspace/
 CMD ["postgres", "-c", "shared_preload_libraries=pg_bigm"]
