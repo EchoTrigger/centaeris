@@ -1,4 +1,3 @@
-import importlib.util
 import json
 import os
 import sys
@@ -7,10 +6,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-SOURCE = Path(__file__).resolve().parents[1] / 'harness' / 'control.py'
-spec = importlib.util.spec_from_file_location('perf_control', SOURCE)
-control = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(control)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'harness'))
+import bootstrap
+import control
 
 
 class IsolationTests(unittest.TestCase):
@@ -110,9 +108,6 @@ class IsolationTests(unittest.TestCase):
             self.assertEqual(config['services']['postgres']['image'], 'centaeris-perf-postgres:local')
 
     def test_smoke_reads_replayed_terminal_and_has_a_process_deadline(self):
-        spec = importlib.util.spec_from_file_location('perf_bootstrap', SOURCE.parent / 'bootstrap.py')
-        bootstrap = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(bootstrap)
         for terminal in ('completed', 'failed', 'interrupted'):
             lines = [b': heartbeat\n', ('data: ' + json.dumps({'event': {'type': 'agent_run_' + terminal}})).encode()]
             self.assertEqual(bootstrap.read_terminal(lines), 'agent_run_' + terminal)
@@ -163,7 +158,11 @@ class IsolationTests(unittest.TestCase):
                 kwargs['stdout'].write('accepted run a session s\n')
                 kwargs['stdout'].flush()
                 return process
-            with patch.object(control.subprocess, 'check_output', return_value='a' * 40), patch.object(control.subprocess, 'Popen', side_effect=launch), patch.object(control, 'run', return_value='k6'), patch.object(control.time, 'sleep'), patch.object(control.time, 'monotonic', return_value=0):
+            with (patch.object(control.pool_workload, 'setup', return_value=('workspace', 'model')),
+                  patch.object(control.subprocess, 'check_output', return_value='a' * 40),
+                  patch.object(control.subprocess, 'Popen', side_effect=launch),
+                  patch.object(control, 'run', return_value='k6'), patch.object(control.time, 'sleep'),
+                  patch.object(control.time, 'monotonic', return_value=0)):
                 with self.assertRaises(RuntimeError):
                     control.load(stack, output, 60, 10)
             errors = json.loads((output / 'failure.json').read_text())['errors']

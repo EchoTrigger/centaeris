@@ -58,8 +58,8 @@ class CaptureWorkloadTests(unittest.TestCase):
         stack.sql.return_value = json.dumps(tools)
         accepted = {"sessionId": "session", "agentRunId": "run"}
         client.call.side_effect = [{"csrfToken": "synthetic"}, {}, {"csrfToken": "synthetic"},
-            {"provider": {"id": "provider"}}, {"id": "model"},
-            {"workspaces": [{"id": "workspace"}]}, accepted]
+            {"workspaces": [{"id": "workspace", "role": "owner"}]},
+            {"provider": {"id": "provider"}}, {"model": {"id": "model"}}, accepted]
         client.observe.side_effect = lambda _accepted, _index, observations, _stop: observations.append(
             {"terminal": "agent_run_completed"})
         data = b"Command completed successfully with exit code 0.\nstdout:\n" + (

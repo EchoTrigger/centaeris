@@ -50,7 +50,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Client:
-    def __init__(self, records):
+    def __init__(self, records, *, api_base=API):
+        self.api_base = api_base
         self.records = records
         self.cookies = {}
         self.csrf = None
@@ -65,7 +66,7 @@ class Client:
             headers["Content-Type"] = "application/json"
         if self.csrf and method != "GET":
             headers["X-CSRFToken"] = self.csrf
-        return urllib.request.Request(API + path, data=body, method=method, headers=headers)
+        return urllib.request.Request(self.api_base + path, data=body, method=method, headers=headers)
 
     @staticmethod
     def read(response, deadline, limit=1024 * 1024):
@@ -151,22 +152,32 @@ class Client:
             outcomes.append(outcome)
 
 
-def setup(stack, client):
+def setup(stack, client, model_name="perf-paced"):
+    return setup_model(client, stack.values["BOOTSTRAP_SUPERADMIN_EMAIL"],
+                       stack.values["BOOTSTRAP_SUPERADMIN_PASSWORD"], model_name)
+
+
+def setup_model(client, email, password, model_name):
     client.csrf = client.call("GET", "/api/csrf")["csrfToken"]
-    client.call("POST", "/api/login", {
-        "email": stack.values["BOOTSTRAP_SUPERADMIN_EMAIL"],
-        "password": stack.values["BOOTSTRAP_SUPERADMIN_PASSWORD"]})
+    client.call("POST", "/api/login", {"email": email, "password": password})
     client.csrf = client.call("GET", "/api/csrf")["csrfToken"]
-    provider = client.call("POST", "/api/admin/model-providers", {
-        "displayName": "pool-validation-" + uuid.uuid4().hex,
+    workspaces = client.call("GET", "/api/workspaces")["workspaces"]
+    if len(workspaces) != 1 or workspaces[0]["role"] != "owner":
+        raise RuntimeError("expected one owned workspace in the isolated fixture")
+    workspace_id = workspaces[0]["id"]
+    base = f"/api/workspaces/{workspace_id}"
+    provider = client.call("POST", f"{base}/model-providers", {
+        "displayName": "perf-mock-" + uuid.uuid4().hex,
         "api": "openai-responses", "apiBase": "https://mock-model:9999/v1",
-        "secret": "sk-perf-dummy"}, expected=(200, 201))["provider"]["id"]
-    model = client.call("POST", "/api/admin/models", {
-        "providerId": provider, "modelName": "perf-paced", "displayName": "Pool Paced",
-        "contextTokens": 200000, "maxOutputTokens": 8192, "enabled": True}, expected=(200, 201))
-    model_id = (model.get("model") or model)["id"]
-    workspace_id = client.call("GET", "/api/workspaces")["workspaces"][0]["id"]
-    return workspace_id, model_id
+        "secret": "sk-perf-dummy"}, expected=(201,))["provider"]
+    model = client.call("POST", f"{base}/models", {
+        "providerId": provider["id"], "modelName": model_name, "displayName": model_name,
+        "contextTokens": 200000, "maxOutputTokens": 8192, "enabled": True,
+        "access": {
+            "chat": {"allMembers": True, "groupIds": []},
+            "title": {"allMembers": False, "groupIds": []},
+        }}, expected=(201,))["model"]
+    return workspace_id, model["id"]
 
 
 def durable_runs(stack, accepted):

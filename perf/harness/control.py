@@ -12,6 +12,11 @@ import subprocess
 import sys
 import time
 
+if __package__:
+    from . import pool_workload
+else:
+    import pool_workload
+
 PROJECT = 'centaeris-perf'
 ROOT = Path(__file__).resolve().parents[2]
 SERVICES = ('api', 'chat-worker', 'gc', 'postgres', 'redis', 'rustfs')
@@ -167,12 +172,16 @@ def load(stack, output, rate, seconds):
         raise RuntimeError('previous work has not drained')
     binary = ROOT / 'perf/k6/bin' / ('k6.exe' if os.name == 'nt' else 'k6')
     (output / 'k6-version.txt').write_text(run([str(binary), 'version']), encoding='utf-8')
+    api_base = 'http://localhost:18000'
+    client = pool_workload.Client([], api_base=api_base)
+    workspace_id, model_id = pool_workload.setup(stack, client, 'perf-instant')
     (output / 'baseline.json').write_text(stack.sql(
         "SELECT json_build_object('agentRuns',(SELECT count(*) FROM app_core_agentrun),"
         "'events',(SELECT count(*) FROM app_core_sessionevent))"), encoding='utf-8')
-    env = {**compose_command(ROOT, stack.env_file, [])[1], 'API_BASE': 'http://localhost:18000',
+    env = {**compose_command(ROOT, stack.env_file, [])[1], 'API_BASE': api_base,
            'PERF_ADMIN_EMAIL': stack.values['BOOTSTRAP_SUPERADMIN_EMAIL'],
            'PERF_ADMIN_PASSWORD': stack.values['BOOTSTRAP_SUPERADMIN_PASSWORD'],
+           'PERF_WORKSPACE_ID': workspace_id, 'PERF_MODEL_REFS': json.dumps({'short': model_id}),
            'RATE': str(rate), 'DURATION': f'{seconds}s', 'VERBOSE': '1'}
     command = [str(binary), 'run', '--summary-export', str(output / 'k6-summary.json'),
                str(ROOT / 'perf/k6/scenarios/run-arrival-load.js')]
