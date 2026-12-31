@@ -57,14 +57,13 @@ from app_core.shared_source_scope import can_select_shared_sources
 from app_core.session_deletion import purge_session_runtime, purge_worker_session_locked, record_session_purge_intent
 from app_core.agent_run_stream import encode_stream_cursor
 from app_core.presentation_activity import pending_agent_run_supplements
+from app_core.plugin_inspection import request_workspace_hook_catalog
+from app_core.workspace_skills import request_workspace_skill_catalog, request_workspace_skill_detail
 from app_core.runtime_client import (
     TranscriptRuntimeError,
     request_agent_run_cancellation,
     request_agent_run_supplement,
     request_agent_run_question_response,
-    request_workspace_skill_catalog,
-    request_workspace_skill_detail,
-    request_workspace_hook_catalog,
     request_workspace_mcp_catalog,
     request_execution_profile,
     request_transcript_page,

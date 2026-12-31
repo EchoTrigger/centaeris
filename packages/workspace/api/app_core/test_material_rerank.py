@@ -88,6 +88,14 @@ class WebRankingTests(ChatMaterialFixture, TransactionTestCase):
         self.worker.assert_called_once()
         self.assertFalse(MaterialEvidenceReceipt.objects.exists())
 
+    def test_missing_worker_lease_does_not_use_another_transport(self):
+        from .chat_materials import _access
+        with self.assertRaisesRegex(KnowledgeError, "material_search_refresh_required"):
+            material_rerank._score([], "Travel", lambda: (_access(self.run_record), [], 1),
+                                   "none", self.workspace.pk)
+        self.worker.assert_not_called()
+        self.reserve.assert_not_called()
+
     def test_cancelled_web_run_cannot_dispatch(self):
         self.reject_before_send(lambda: cancel_workspace_run(self.run_record), WorkspaceLeaseLost)
 

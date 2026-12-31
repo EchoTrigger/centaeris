@@ -78,11 +78,11 @@ def _check_refs(value):
             _check_refs(item)
 
 
-def _servers(package):
+def _servers(package, *, root=None):
     if not package["mcpServers"]:
         return
     ids = set()
-    for resource, doc in _verified_mcp_documents(package):
+    for resource, doc in _verified_mcp_documents(package, package_root=root):
         for server in doc["servers"]:
             validate_lower_kebab("MCP server", server["id"])
             if (server["id"] in ids or server["lifecycle"] not in ("auto", "initialize")

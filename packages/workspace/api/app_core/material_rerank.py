@@ -132,6 +132,8 @@ def _score(pool, query, refresh, digest, workspace_id):
                 if child or current_run.pk != run.pk or current_run.authorization.digest != access.authorization_digest:
                     raise KnowledgeError("material_search_refresh_required")
                 lease_owner = str(access.workspace_lease.token)
+        elif settings.WORKSPACE_EXECUTOR == "worker":
+            raise KnowledgeError("material_search_refresh_required")
         else:
             lease_owner = current_execution_lease(
                 run, access.authorization_digest, child.job_id if child else None, child.lease_owner if child else None,

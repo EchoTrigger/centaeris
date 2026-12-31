@@ -18,7 +18,7 @@ from .plugin_catalog import (
 )
 from .plugin_install_source import discard_staging
 from .plugin_lifecycle import PluginLifecycleError
-from .runtime_client import request_plugin_inspection
+from .plugin_inspection import inspect_package, request_plugin_inspection
 from .workspace_resources import workspace_resource_admin
 
 
@@ -95,6 +95,8 @@ def install_workspace_plugin(user, workspace_id, source):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if not target.exists():
                     os.replace(package_root, target)
+                elif inspect_package(target) != package:
+                    raise ValueError("plugin_storage_mismatch")
                 WorkspacePluginInstallation.objects.update_or_create(
                     workspace=workspace,
                     plugin_name=package["name"],

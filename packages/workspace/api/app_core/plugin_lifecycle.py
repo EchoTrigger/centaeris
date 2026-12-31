@@ -15,7 +15,7 @@ from .plugin_catalog import (
     validate_plugin_activation,
 )
 from .plugin_install_source import PluginInstallSource, discard_staging
-from .runtime_client import request_plugin_inspection
+from .plugin_inspection import request_plugin_inspection
 
 
 class PluginLifecycleError(ValueError):
