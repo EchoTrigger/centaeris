@@ -79,6 +79,117 @@ class ChatChildTests(WebRunFixture, TransactionTestCase):
         with self.assertRaisesRegex(ValueError, "chat_task_missing"):
             child_tool(claim_workspace_run(other.pk), "wait", "wait_agent", {"task_id": job["taskId"]})
 
+    def test_messages_child_and_parent_use_the_admitted_protocol_even_after_a_route_edit(self):
+        self.model.resolvedApi = self.model.apiOverride = "anthropic-messages"
+        self.model.save()
+        self.parent = ChatDispatch(self.lease)
+        self.assertEqual(self.parent.start(True)["api"], "anthropic-messages")
+        self.invoke()
+        child = self.start()
+        self.parent.reserve("c" * 64)
+        self.model.resolvedApi = self.model.apiOverride = "openai-completions"
+        self.model.save()
+        for dispatch in (child, self.parent):
+            dispatch.receive({
+                "op": "settle", "status": "success", "error": "",
+                "usage": {"prompt_tokens": 7220, "completion_tokens": 560, "prompt_cache_hit_tokens": 4096,
+                          "cache_creation_input_tokens": 1024},
+                "response": {"output": [{"type": "message", "role": "assistant",
+                                         "content": [{"type": "output_text", "text": "Done"}]}]},
+            })
+        self.assertEqual(ModelRunLog.objects.filter(estimatedTokens=7780, totalTokens=None).count(), 2)
+
+    def test_retry_keeps_both_child_attempts_out_of_parent_replay(self):
+        job = self.invoke()
+        child = self.start()
+        child.receive({"op": "settle", "status": "unmetered_rejection", "usage": None, "error": "rate_limited"})
+        self.assertEqual(ChatChild.objects.get().status, "running")
+        with self.assertRaisesRegex(ValueError, "chat_retry_denied"):
+            child.receive({"op": "reserve", "fingerprint": "b" * 64})
+        child.receive({"op": "reserve", "fingerprint": "a" * 64})
+        self.settle(child)
+        child.finish(True)
+        self.assertEqual(self.invoke("wait_agent", task_id=job["taskId"])["result"], "Done")
+        self.assertEqual(set(child_attempts(self.run_record)), set(ModelRunLog.objects.values_list("id", flat=True)))
+        self.assertEqual(ModelRunLog.objects.get(status="error").estimatedTokens, 0)
+        self.assertEqual(ModelRunLog.objects.get(status="success").totalTokens, 12)
+        AgentRun.objects.filter(pk=self.run_record.pk).update(lease_expires_at=timezone.now())
+        parent = ChatDispatch(claim_workspace_run(self.run_record.pk))
+        self.assertEqual(parent.start(True)["replay"], [])
+        parent.reserve("c" * 64)
+
+    def test_takeover_rechecks_unsent_receipt_and_stops_after_one_retry(self):
+        self.invoke()
+        first = self.start()
+        unsent = {"op": "settle", "status": "not_sent", "usage": None, "error": "provider_unavailable"}
+        first.receive(unsent)
+        ChatChild.objects.update(lease_expires_at=timezone.now())
+        second = _claim()
+        with self.assertRaises(WorkspaceLeaseLost):
+            first.receive({"op": "reserve", "fingerprint": "a" * 64})
+        with self.assertRaisesRegex(ValueError, "chat_retry_denied"):
+            second.receive({"op": "reserve", "fingerprint": "b" * 64})
+        second.receive({"op": "reserve", "fingerprint": "a" * 64})
+        second.receive(unsent)
+        with self.assertRaisesRegex(ValueError, "chat_retry_denied"):
+            second.receive({"op": "reserve", "fingerprint": "a" * 64})
+        self.assertEqual(ChatChild.objects.get().status, "failed")
+        self.assertEqual(ModelRunLog.objects.filter(status="not_sent", estimatedTokens=0).count(), 2)
+        self.assertIsNone(_claim())
+
+    def test_retry_requires_an_explicit_release_without_wait_or_output(self):
+        for index, (error, draft, usage, hold) in enumerate([
+            ("rate_limited_retry_after", False, None, 0),
+            ("rate_limited", True, None, self.model.contextTokens),
+            ("rate_limited", False, {"total_tokens": 0}, self.model.contextTokens),
+        ]):
+            with self.subTest(error=error, draft=draft, usage=usage):
+                task = self.invoke(call=f"task-{index}")
+                child = self.start()
+                if draft:
+                    child.receive({"op": "text", "text": "draft"})
+                child.receive({"op": "settle", "status": "unmetered_rejection", "usage": usage, "error": error})
+                with self.assertRaisesRegex(ValueError, "chat_retry_denied"):
+                    child.receive({"op": "reserve", "fingerprint": "a" * 64})
+                job = ChatChild.objects.get(pk=task["taskId"])
+                self.assertEqual((job.status, job.result), ("failed", ""))
+                self.assertEqual(ModelRunLog.objects.get(pk=job.attempt_id).estimatedTokens, hold)
+        self.assertEqual(ModelRunLog.objects.count(), 3)
+
+    def test_child_takeover_after_confirmed_rate_limit_keeps_one_retry(self):
+        self.invoke()
+        first = self.start()
+        limited = {"op": "settle", "status": "unmetered_rejection", "usage": None, "error": "rate_limited"}
+        first.receive(limited)
+        ChatChild.objects.update(lease_expires_at=timezone.now())
+        second = self.start()
+        second.receive(limited)
+        self.assertEqual(ChatChild.objects.get().status, "failed")
+        self.assertEqual(ModelRunLog.objects.filter(status="error", estimatedTokens=0).count(), 2)
+        self.assertIsNone(_claim())
+
+    def test_retry_rechecks_model_authority_and_credential(self):
+        self.invoke()
+        child = self.start()
+        child.receive({"op": "settle", "status": "unmetered_rejection", "usage": None, "error": "rate_limited"})
+        ProviderCredential.objects.filter(provider=self.model.provider).update(version=2)
+        with self.assertRaises(WorkspaceLeaseLost):
+            child.receive({"op": "reserve", "fingerprint": "a" * 64})
+        WorkspaceModelAccess.objects.filter(workspace=self.workspace).delete()
+        with self.assertRaises(WorkspaceLeaseLost):
+            child.receive({"op": "reserve", "fingerprint": "a" * 64})
+        self.assertEqual(ModelRunLog.objects.get().estimatedTokens, 0)
+
+    def test_missing_committed_rejection_evidence_blocks_child_takeover(self):
+        self.invoke()
+        child = self.start()
+        child.receive({"op": "settle", "status": "unmetered_rejection", "usage": None, "error": "rate_limited"})
+        ModelRunLog.objects.update(receiptDigest=None)
+        ChatChild.objects.update(lease_expires_at=timezone.now())
+        self.assertIsNone(_claim())
+        self.assertEqual(ChatChild.objects.get().status, "failed")
+        self.assertEqual(ModelRunLog.objects.count(), 1)
+
     def test_followup_is_ordered_and_context_is_local_to_the_agent(self):
         first = self.invoke()
         self.invoke("followup_task", "second", agent_id=first["agentId"], prompt="Again")

@@ -1,6 +1,6 @@
 """Lease-fenced, single-response tasks on the shared Workspace worker."""
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import re
 from secrets import token_hex
@@ -11,11 +11,12 @@ from django.db import connection, transaction
 from django.db.models import Exists, OuterRef, Q
 from django.db.models.functions import Now
 
+from .chat_compaction import ChatRequest, PendingRequest, RetryGate
 from .chat_materials import ChatMaterials
 from .credentials import decrypt_credential_secret
-from .model_quota_dispatch import model_reservation, model_settlement, settle_model_attempt
-from .model_usage import ModelAttempt, model_attempt
-from .models import ChatChild
+from .model_quota_dispatch import attempt_status, model_reservation, model_settlement, settle_model_attempt
+from .model_usage import model_attempt
+from .models import ChatChild, ModelRunLog
 from .workspace_chat import response_text
 from .workspace_run_lease import WorkspaceLeaseLost, WorkspaceRunLease, _LEASE_DURATION, guard_workspace_run
 
@@ -41,7 +42,10 @@ def validate_child(name, args):
 
 
 def child_attempts(run):
-    return ChatChild.objects.filter(parent=run, attempt_id__isnull=False).values_list("attempt_id", flat=True)
+    children = ChatChild.objects.filter(parent=run)
+    return children.filter(attempt_id__isnull=False).values_list("attempt_id", flat=True).union(
+        children.filter(rejected_attempt_id__isnull=False).values_list("rejected_attempt_id", flat=True), all=True,
+    )
 
 
 def _close(tasks, status, result=""):
@@ -137,10 +141,18 @@ def _claim():
         # An admitted request can already have reached the provider. Never send it again.
         _close(row, "failed")
         return None
+    retries = RetryGate()
+    if task.rejected_attempt_id:
+        previous = ModelRunLog.objects.filter(pk=task.rejected_attempt_id, agentRunId=task.parent_id).first()
+        if previous and previous.requestFingerprint:
+            retries.settled(ChatRequest(previous.requestFingerprint), attempt_status(previous), previous.error)
+        if retries.blocked or not retries.repeat:
+            _close(row, "failed")
+            return None
     token = uuid4()
     row.update(status="running", lease_token=token, lease_expires_at=Now() + _LEASE_DURATION, updated_at=Now())
     run = task.parent
-    return ChildDispatch(WorkspaceRunLease(run.pk, run.lease_token, run.lease_expires_at), task, token)
+    return ChildDispatch(WorkspaceRunLease(run.pk, run.lease_token, run.lease_expires_at), task, token, retries)
 
 
 @dataclass
@@ -148,7 +160,8 @@ class ChildDispatch:
     parent: WorkspaceRunLease
     task: ChatChild
     token: UUID
-    pending: ModelAttempt | None = None
+    retries: RetryGate = field(default_factory=RetryGate)
+    pending: PendingRequest | None = None
 
     def _owned(self):
         return ChatChild.objects.filter(pk=self.task.pk, status="running", lease_token=self.token,
@@ -180,6 +193,8 @@ class ChildDispatch:
             }
 
     def _reserve(self, fingerprint):
+        request = ChatRequest(fingerprint)
+        self.retries.check(request, has_summary=False)
         with guard_workspace_run(self.parent) as run:
             attempt = model_attempt(run)
             context = run.modelConfig.contextTokens
@@ -190,22 +205,38 @@ class ChildDispatch:
                         or not self._owned().filter(attempt_id=None).update(attempt_id=attempt.id)):
                     raise WorkspaceLeaseLost()
                 key = decrypt_credential_secret(credential.encryptedSecret)
-        self.pending = admitted
+        self.pending = PendingRequest(admitted, request, route.api)
         return {"apiKey": key}
 
     def receive(self, message):
         match message:
             case {"op": "reserve", "fingerprint": fingerprint} if not self.pending and len(message) == 2:
                 return self._reserve(fingerprint)
-            case {"op": "text", "text": str()} if self.pending:
-                # A child has no user-facing draft. Publish only the committed response.
+            case {"op": "text", "text": str(text)} if self.pending and text and len(message) == 2:
+                # Even a private draft proves that the provider received this request.
+                self.pending.sent_text = True
                 return {}
             case {"op": "settle", "status": status, "usage": usage, "error": error} if self.pending:
+                expected = {"op", "status", "usage", "error"}
+                if status == "success":
+                    expected.add("response")
+                if message.keys() != expected:
+                    raise ValueError("chat_worker_message_invalid")
                 result = response_text(message["response"]) if status == "success" else ""
-                with model_settlement(self.pending, status=status, usage=usage, error=error):
+                status, error = self.pending.outcome(status, error, usage)
+                attempt = self.pending.attempt
+                self.retries.settled(self.pending.request, status, error)
+                with model_settlement(attempt, status=status, usage=usage, error=error, api=self.pending.api):
                     try:
                         with guard_workspace_run(self.parent):
-                            _close(self._owned(), "succeeded" if result else "failed", result)
+                            owned = self._owned().filter(attempt_id=attempt.id)
+                            if self.retries.repeat and not self.retries.blocked:
+                                # Keep the release and permission for one fresh admission atomic.
+                                owned.filter(rejected_attempt_id=None).update(
+                                    rejected_attempt_id=attempt.id, attempt_id=None, updated_at=Now(),
+                                )
+                            else:
+                                _close(owned, "succeeded" if result else "failed", result)
                     except WorkspaceLeaseLost:
                         # A revoked worker may settle usage but may not publish the answer.
                         pass
@@ -215,7 +246,7 @@ class ChildDispatch:
 
     def finish(self, success):
         if self.pending:
-            settle_model_attempt(self.pending, status="error", error="provider_outcome_unknown")
+            settle_model_attempt(self.pending.attempt, status="error", error="provider_outcome_unknown")
         with guard_workspace_run(self.parent):
             _close(self._owned(), "failed")
 

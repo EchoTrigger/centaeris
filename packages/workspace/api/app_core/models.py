@@ -1955,6 +1955,7 @@ class ChatChild(models.Model):
     lease_token = models.UUIDField(null=True)
     lease_expires_at = models.DateTimeField(null=True)
     attempt_id = models.CharField(max_length=64, unique=True, null=True)
+    rejected_attempt_id = models.CharField(max_length=64, unique=True, null=True)
     result = models.TextField(default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

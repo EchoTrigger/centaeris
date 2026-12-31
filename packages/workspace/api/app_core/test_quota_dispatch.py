@@ -83,6 +83,46 @@ class ModelQuotaDispatchTests(TransactionTestCase):
             windowKind="rolling", durationSeconds=18_000,
         )
 
+    def test_messages_shared_budget_holds_in_flight_then_counts_each_component_once(self):
+        attempts = [reserve(model_attempt(self.first), estimate=200_000) for _ in range(5)]
+        with self.assertRaisesRegex(ValueError, "model_quota_exhausted"):
+            reserve(model_attempt(self.second))
+        usage = {"prompt_tokens": 7220, "completion_tokens": 560, "prompt_cache_hit_tokens": 4096,
+                 "cache_creation_input_tokens": 1024, "prompt_cache_miss_tokens": 3124, "reasoning_tokens": 41}
+        for attempt in attempts:
+            for _ in range(2):
+                row = settle_model_attempt(attempt, status="success", usage=usage, api="anthropic-messages")
+                self.assertEqual((row.estimatedTokens, row.totalTokens), (7780, None))
+        reserve(model_attempt(self.second), estimate=1_000_000 - 38_900)
+        with self.assertRaisesRegex(ValueError, "model_quota_exhausted"):
+            reserve(model_attempt(self.second))
+        late = settle_model_attempt(attempts[0], status="success", usage=usage | {"total_tokens": 0})
+        self.assertEqual(late.totalTokens, 0)
+        reserve(model_attempt(self.second))
+        with self.assertRaisesRegex(ValueError, "model_receipt_conflict"):
+            settle_model_attempt(attempts[0], status="success", usage=usage | {"total_tokens": 12})
+
+    def test_only_complete_successful_messages_components_change_the_hold(self):
+        pair = {"prompt_tokens": 8, "completion_tokens": 2}
+        for api, status, usage, balance in [
+            ("anthropic-messages", "success", pair, 10),
+            ("anthropic-messages", "success", pair | {"total_tokens": 12}, 100),
+            ("anthropic-messages", "success", {"prompt_tokens": 0, "completion_tokens": 0}, 0),
+            ("anthropic-messages", "success", pair | {"completion_tokens": 200}, 208),
+            ("anthropic-messages", "success", {"prompt_tokens": 8}, 100),
+            ("anthropic-messages", "success", {"completion_tokens": 2}, 100),
+            ("anthropic-messages", "success", pair | {"prompt_cache_hit_tokens": 9}, 100),
+            ("anthropic-messages", "success", pair | {"prompt_tokens": 2**63 - 1}, 100),
+            ("anthropic-messages", "error", pair, 100),
+            ("anthropic-messages", "cancelled", pair, 100),
+            ("openai-responses", "success", pair, 100),
+            ("openai-completions", "success", pair, 100),
+        ]:
+            with self.subTest(api=api, status=status, usage=usage):
+                attempt = reserve(model_attempt(self.first), estimate=100)
+                row = settle_model_attempt(attempt, status=status, usage=usage, api=api)
+                self.assertEqual((row.estimatedTokens, row.totalTokens), (balance, usage.get("total_tokens")))
+
     def test_shared_budget_permits_only_one_crossing_call_before_settlement(self):
         attempts = [model_attempt(run) for run in (self.first, self.second) * 16]
         outcomes = race(attempts)

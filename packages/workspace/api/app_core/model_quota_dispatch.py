@@ -187,15 +187,44 @@ def model_reservation(attempt: ModelAttempt, *, request_fingerprint: str, estima
 
 
 def settle_model_attempt(
-    attempt: ModelAttempt, *, status: str, usage: dict | None = None, error: str = "",
+    attempt: ModelAttempt, *, status: str, usage: dict | None = None, error: str = "", api: str | None = None,
 ) -> ModelRunLog:
     """Settle an admitted request even if its initiator has since lost access."""
-    with model_settlement(attempt, status=status, usage=usage, error=error) as receipt:
+    with model_settlement(attempt, status=status, usage=usage, error=error, api=api) as receipt:
         return receipt
 
 
+def _receipt_digest(status, release, error):
+    return sha256(f"{status}\0{str(release).lower()}\0{error}".encode()).hexdigest()
+
+
+def attempt_status(receipt):
+    # A zero balance can also be a metered success. Only a committed release
+    # can serve as evidence that an attempt was not sent or not charged.
+    if receipt.status in ("not_sent", "error") and receipt.receiptDigest == _receipt_digest(
+        receipt.status, True, receipt.error,
+    ):
+        return "not_sent" if receipt.status == "not_sent" else "unmetered_rejection"
+    return receipt.status if receipt.status in ("pending", "success", "cancelled") else "error"
+
+
+def _messages_tokens(counts):
+    # The Messages adapter includes both cache reads and writes in promptTokens.
+    # Reasoning is part of output. Neither breakdown adds another charge.
+    prompt, output = counts["promptTokens"], counts["completionTokens"]
+    hit, miss = counts["promptCacheHitTokens"], counts["promptCacheMissTokens"]
+    written = counts["cacheCreationInputTokens"] or 0
+    if (prompt is None or output is None or prompt + output >= 2**63
+            or (hit or 0) + written > prompt or (counts["reasoningTokens"] or 0) > output
+            or (miss is not None and (miss < written or miss + (hit or 0) != prompt))):
+        return None
+    return prompt + output
+
+
 @contextmanager
-def model_settlement(attempt: ModelAttempt, *, status: str, usage: dict | None = None, error: str = ""):
+def model_settlement(
+    attempt: ModelAttempt, *, status: str, usage: dict | None = None, error: str = "", api: str | None = None,
+):
     """A worker can commit Session delivery and the provider receipt in one transaction."""
     release = status in ("not_sent", "unmetered_rejection")
     counts = receipt_counts("error" if release else status, usage, error)
@@ -203,7 +232,7 @@ def model_settlement(attempt: ModelAttempt, *, status: str, usage: dict | None =
         raise ValueError("model_receipt_invalid")
     if status == "unmetered_rejection":
         status = "error"
-    digest = sha256(f"{status}\0{str(release).lower()}\0{error}".encode()).hexdigest()
+    digest = _receipt_digest(status, release, error)
     with _quota_transaction():
         receipt = ModelRunLog.objects.select_for_update().filter(
             pk=attempt.id, **attempt_fields(attempt), estimatedTokens__isnull=False,
@@ -222,6 +251,11 @@ def model_settlement(attempt: ModelAttempt, *, status: str, usage: dict | None =
             outcome["error"] = error
         if release:
             outcome["estimatedTokens"] = 0
+        elif status == "success" and api == "anthropic-messages" and counts["totalTokens"] is None:
+            # SQL always prefers a reported total, including a late total of zero.
+            tokens = _messages_tokens(counts)
+            if tokens is not None:
+                outcome["estimatedTokens"] = tokens
         fields = outcome | counts
         for key, value in fields.items():
             setattr(receipt, key, value)

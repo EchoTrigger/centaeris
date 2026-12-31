@@ -1,5 +1,6 @@
 """Supervise one persistent Agents SDK process. Only business operations cross the pipe."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -34,11 +35,21 @@ async def database(operation, *args):
     return await asyncio.to_thread(_db, operation, *args)
 
 
+def _renew(renew, lease):
+    # A renewal thread may be the last to use its own unpooled connection.
+    try:
+        renew(lease)
+    finally:
+        connections.close_all()
+
+
 class Supervisor:
     def __init__(self, process, tools):
         self.process = process
         self.tools = tools
         self.inboxes = {}
+        # MCP and tool waits can occupy every thread of the ordinary executor.
+        self.renewals = ThreadPoolExecutor(thread_name_prefix="chat-renewal")
 
     async def send(self, job, **message):
         data = json.dumps({"id": job, **message}, ensure_ascii=False, allow_nan=False)
@@ -57,7 +68,7 @@ class Supervisor:
         while True:
             await asyncio.sleep(2)
             try:
-                await database(renew, lease)
+                await asyncio.get_running_loop().run_in_executor(self.renewals, _renew, renew, lease)
             except Exception as error:
                 if not isinstance(error, WorkspaceLeaseLost):
                     LOGGER.warning("Chat renewal failed (%s)", type(error).__name__)
@@ -160,7 +171,9 @@ async def run(node, tools):
         stderr=asyncio.subprocess.DEVNULL, env=env, limit=4 * 1024 * 1024,
     )
     try:
-        await Supervisor(process, tools).serve()
+        supervisor = Supervisor(process, tools)
+        with supervisor.renewals:
+            await supervisor.serve()
     finally:
         if process.returncode is None:
             process.kill()

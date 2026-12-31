@@ -110,7 +110,7 @@ export async function* messages(
         completion.observeUsage(event.usage);
         if (event.delta.stop_reason === 'max_tokens') completion.truncated = true;
         if (open || finished) throw Error('Invalid final delta');
-        finished = true;
+        finished = event.delta.stop_reason != null;
       } else if (event.type === 'message_stop') {
         if (!finished) throw Error('Missing final delta');
         stopped = true;

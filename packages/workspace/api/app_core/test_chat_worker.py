@@ -1,6 +1,8 @@
 """Exercise local pipe pressure independently of upstream response timing."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
+from threading import Event
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
@@ -25,6 +27,39 @@ class ChatWorkerTests(IsolatedAsyncioTestCase):
                 self.assertNotIn("DATABASE_URL", env)
                 self.assertNotIn("OPENAI_API_KEY", env)
 
+    async def test_parent_and_child_renew_while_ordinary_work_is_blocked(self):
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        waiting = asyncio.Event()
+        release = Event()
+
+        def wait_for_tool():
+            loop.call_soon_threadsafe(waiting.set)
+            release.wait(timeout=10)
+
+        tool = asyncio.create_task(worker.database(wait_for_tool))
+        await waiting.wait()
+        supervisor = worker.Supervisor(None, tools=True)
+        self.addCleanup(supervisor.renewals.shutdown)
+        supervisor.send = AsyncMock()
+        renewals = asyncio.Queue()
+
+        def renew(lease):
+            loop.call_soon_threadsafe(renewals.put_nowait, lease.token)
+
+        tasks = [asyncio.create_task(supervisor.heartbeat(SimpleNamespace(token=token), renew))
+                 for token in ("parent", "child")]
+        try:
+            async with asyncio.timeout(5):
+                self.assertEqual({await renewals.get(), await renewals.get()}, {"parent", "child"})
+            self.assertFalse(tool.done())
+            supervisor.send.assert_not_awaited()
+        finally:
+            release.set()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(tool, *tasks, return_exceptions=True)
+
     async def test_lease_loss_during_retrieval_discards_the_late_result(self):
         lease = SimpleNamespace(token="held")
         inbox = asyncio.Queue()
@@ -39,12 +74,13 @@ class ChatWorkerTests(IsolatedAsyncioTestCase):
         async def send(job, **message):
             requests.append(message)
             if message["op"] == "abort":
+                self.assertTrue(blocked.is_set())
                 revoked.set()
 
+        def renew(lease):
+            raise worker.WorkspaceLeaseLost()
+
         async def database(operation, *args):
-            if operation == worker.renew_workspace_run:
-                await blocked.wait()
-                raise worker.WorkspaceLeaseLost()
             if operation == dispatch.receive:
                 blocked.set()
                 await revoked.wait()
@@ -55,8 +91,9 @@ class ChatWorkerTests(IsolatedAsyncioTestCase):
 
         supervisor = worker.Supervisor(None, tools=True)
         supervisor.send = send
+        self.addCleanup(supervisor.renewals.shutdown)
         supervisor.inboxes["held"] = inbox
-        with patch.multiple(worker, ChatDispatch=lambda _: dispatch, database=database):
+        with patch.multiple(worker, ChatDispatch=lambda _: dispatch, database=database, renew_workspace_run=renew):
             async with asyncio.timeout(6):
                 await supervisor.execute(lease, inbox, started)
         self.assertEqual(requests, [{"op": "run"}, {"op": "abort"}, {"op": "reply", "ok": False}])
