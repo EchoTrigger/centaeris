@@ -9,9 +9,9 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
 
 from app_core.models import (
-    AgentRun, EnvironmentMaintenanceOperation, ModelRunLog, SessionEnvironment, WorkspaceSnapshotUpload,
+    AgentRun, EnvironmentMaintenanceOperation, ModelRunLog, SessionEnvironment,
 )
-from app_core.retired_sessions import FENCE, UNRELEASED, fence_state
+from app_core.retired_sessions import FENCE, UNRELEASED, fence_state, pending_uploads, unresolved_after_drain
 from app_core.workspace_chat import sealed_chat_history
 from app_core.workspace_run_lease import _admitted
 
@@ -79,6 +79,9 @@ class Command(BaseCommand):
             raise CommandError("workspace_worker_requires_postgres_worker")
         with transaction.atomic(), connection.cursor() as cursor:
             legacy = _legacy_checks(cursor)
+            uploads = pending_uploads()
+            if legacy and not legacy["jobs"] and not legacy["releases"]:
+                uploads = unresolved_after_drain(uploads)
             old = AgentRun.objects.filter(allocation_state="legacy")
             history = old.filter(session__purpose="interactive", session__purgedAt__isnull=True)
             ids = history.order_by().values_list("session_id", flat=True).distinct()
@@ -90,7 +93,7 @@ class Command(BaseCommand):
                 "modelCalls": ModelRunLog.objects.filter(status="pending", agentRunId__in=old).count(),
                 "controllers": SessionEnvironment.objects.filter(controller_released=False).count(),
                 "maintenance": EnvironmentMaintenanceOperation.objects.filter(state="active").count(),
-                "uploads": WorkspaceSnapshotUpload.objects.filter(state__in=("streaming", "staged")).count(),
+                "uploads": uploads.count(),
                 "missingRuntime": 0 if legacy else old.filter(preAdmissionCancelledAt__isnull=True).count(),
                 "history": sum(not sealed_chat_history(pk) for pk in ids.iterator(chunk_size=64)),
             }

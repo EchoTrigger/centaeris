@@ -8,9 +8,12 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import IntegrityError, connection, transaction
 from django.test import TestCase
+from django.utils import timezone
 
 from .agent_run_authorization_factory import create_agent_run_authorization
-from .models import AgentRun, AgentRunEnvironmentRelease, ModelRunLog, Session
+from .models import (
+    AgentRun, AgentRunEnvironmentRelease, ModelRunLog, Session, WorkspaceSnapshotObject, WorkspaceSnapshotUpload,
+)
 from .transcript_validation import TranscriptRuntimeError
 from .runtime_schema_test_helpers import isolate_runtime_schema
 from .session_event import project_committed_agent_run
@@ -45,6 +48,28 @@ def prepare():
     output = StringIO()
     call_command("prepare_workspace_worker", stdout=output)
     return output.getvalue().strip()
+
+
+def finished_stage(run):
+    from .workspace_snapshot_publication import key_digest
+
+    prefix = f"workspaces/{run.workspace_id}/sessions/{run.session_id}/snapshots/1/"
+    key = prefix + "a" * 64 + ".snapshot"
+    temp = prefix + ".centaeris-immutable-abcdefgh.tmp"
+    final = WorkspaceSnapshotObject.objects.create(
+        keyDigest=key_digest(key), storageKey=key, session=run.session, kind="snapshot", registered=True,
+    )
+    now = timezone.now()
+    temporary = WorkspaceSnapshotObject.objects.create(
+        keyDigest=key_digest(temp), storageKey=temp, session=run.session, kind="temporary",
+        registered=True, state="collected", collectedAt=now,
+    )
+    return WorkspaceSnapshotUpload.objects.create(
+        id="b" * 32, finalObject=final, temporaryObject=temporary, agent_run=run,
+        jobId=f"agent_run.lifecycle:{run.pk}", leaseOwner="worker:original-owner",
+        authorizationDigest=run.authorization.digest, finalPublicationToken=final.publicationToken,
+        temporaryPublicationToken=temporary.publicationToken, state="staged", finishedAt=now,
+    )
 
 
 class WorkerUpgradeTests(OperationFixture, TestCase):
@@ -94,6 +119,56 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
             # Simulate the old host completing its own reconciliation.
             cursor.execute("DELETE FROM runtime.prewarm_slots WHERE host_id='old-host'")
             self.assertEqual(prepare(), "workspace_worker_ready")
+
+    def test_stage_needs_a_drained_released_run_and_both_publication_identities(self):
+        session = create_session(workspace=self.workspace, owner=self.user)
+        run = AgentRun.objects.create(workspace=self.workspace, session=session, user=self.user,
+                                      modelConfig=self.model, prompt="before", status="running")
+        create_agent_run_authorization(run, image_digest="sha256:" + "a" * 64)
+        append_locked(run,
+            ("agent_run_started", {"userObjective": run.prompt}),
+            ("user_message", {"messageId": "before", "text": run.prompt}),
+            ("assistant_message", {"messageId": "answer", "modelMarkdown": "ok", "status": "done"}),
+            ("agent_run_completed", {"doneReason": "finalized"}))
+        project_committed_agent_run(run, expected_status="completed")
+        AgentRunEnvironmentRelease.objects.create(
+            agent_run=run, environment=run.environment, controller_epoch=1,
+            controller_lease_digest="sha256:" + "0" * 64, authorization_digest=run.authorization.digest,
+        )
+        upload = finished_stage(run)
+        row = WorkspaceSnapshotUpload.objects.filter(pk=upload.pk)
+        objects = WorkspaceSnapshotObject.objects.order_by("pk")
+        before = row.values().get(), list(objects.values())
+        with self.assertRaisesRegex(CommandError, "uploads=1, missingRuntime=1"):
+            prepare()
+        with connection.cursor() as cursor:
+            cursor.execute(_RUNTIME)
+            with self.assertRaisesRegex(CommandError, "releases=1, uploads=1"):
+                prepare()
+            cursor.execute("INSERT INTO runtime.agent_run_cleanup_receipts VALUES (%s,NULL,%s,1,%s,true,false)",
+                           [run.pk, run.environment_id, run.authorization.digest])
+            # A replacement owner can use a finished stage until the lifecycle job drains.
+            cursor.execute("INSERT INTO runtime.runtime_jobs VALUES (%s,'running','replacement',1)", [upload.jobId])
+            with self.assertRaisesRegex(CommandError, "jobs=1, uploads=1"):
+                prepare()
+            cursor.execute("DELETE FROM runtime.runtime_jobs WHERE job_id=%s", [upload.jobId])
+        other = create_session(workspace=self.workspace, owner=self.user)
+        for target, changes in (
+            (row, {"state": "streaming"}), (row, {"finishedAt": None}), (row, {"jobId": "unknown"}),
+            (row, {"authorizationDigest": "sha256:" + "0" * 64}),
+            (row, {"finalPublicationToken": "c" * 32}), (row, {"temporaryPublicationToken": "d" * 32}),
+            (objects.filter(pk=upload.finalObject_id), {"registered": False}),
+            (objects.filter(pk=upload.finalObject_id), {"session": other}),
+            (objects.filter(pk=upload.temporaryObject_id), {"state": "live", "collectedAt": None}),
+        ):
+            with self.subTest(changes=changes), transaction.atomic():
+                target.update(**changes)
+                with self.assertRaisesRegex(CommandError, "uploads=1"):
+                    prepare()
+                transaction.set_rollback(True)
+        for _ in range(2):
+            self.assertEqual(prepare(), "workspace_worker_ready")
+            self.assertEqual((row.values().get(), list(objects.values())), before)
 
     def test_sealed_history_is_preserved_and_old_claims_cannot_resume(self):
         session = create_session(workspace=self.workspace, owner=self.user)
@@ -281,6 +356,12 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
                 INSERT INTO runtime.session_message_history_entries VALUES ('other','keep','private');
             """)
             self.assertEqual(self.client.get(detail).status_code, 200)
+            upload = finished_stage(run)
+            stage = WorkspaceSnapshotUpload.objects.filter(pk=upload.pk)
+            stage.update(finishedAt=None)
+            self.assertEqual(self.client.delete(base).status_code, 503)
+            self.assertIsNone(Session.objects.get(pk=session.pk).purgeRequestedAt)
+            stage.update(finishedAt=upload.finishedAt)
             cursor.execute("UPDATE runtime.agent_run_cleanup_receipts SET cleanup_complete=false")
             self.assertEqual(self.client.delete(base).status_code, 503)
             self.assertIsNone(Session.objects.get(pk=session.pk).purgeRequestedAt)
@@ -290,6 +371,7 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
                                                  promptTokens=8, completionTokens=2, totalTokens=12)
             self.assertEqual(self.client.delete(base).json(), {"deleted": True})
             self.assertEqual(self.client.delete(base).json(), {"deleted": True})
+            self.assertEqual(stage.get().state, "staged")
             session.refresh_from_db()
             run.refresh_from_db()
             receipt.refresh_from_db()

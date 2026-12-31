@@ -3,6 +3,8 @@ import hashlib
 import json
 
 from django.db import DatabaseError, connection
+from django.db.models import F, Q, Value
+from django.db.models.functions import Concat
 
 
 FENCE = "workspace_runtime_jobs_retired"
@@ -27,6 +29,46 @@ def fence_state(cursor):
     return row[0] if row else None
 
 
+def released_session(cursor, session):
+    if not fence_state(cursor):
+        return False
+    cursor.execute("SELECT EXISTS(SELECT FROM " + UNRELEASED + " AND r.session_id=%s)", [session.pk])
+    return not cursor.fetchone()[0]
+
+
+def pending_uploads(session=None):
+    from .models import WorkspaceSnapshotUpload
+
+    uploads = WorkspaceSnapshotUpload.objects.filter(state__in=("streaming", "staged"))
+    if session is not None:
+        uploads = uploads.filter(
+            Q(agent_run__session=session) | Q(finalObject__session=session) | Q(temporaryObject__session=session)
+        )
+    return uploads
+
+
+def unresolved_after_drain(uploads):
+    """Call only after proving both lease drain and release receipts in this scope.
+
+    Stage requests kept their state after HTTP completion, even when the old
+    Runtime had retired the lifecycle job. A replacement lease could still
+    use the stage until the drain. Preserve the original publication records.
+    """
+    retired = uploads.filter(
+        state="staged", finishedAt__isnull=False, agent_run__allocation_state="legacy",
+        agent_run__status="completed", agent_run__preAdmissionCancelledAt__isnull=True,
+        jobId=Concat(Value("agent_run.lifecycle:"), F("agent_run_id")),
+        authorizationDigest=F("agent_run__authorization__digest"),
+        finalObject__session_id=F("agent_run__session_id"), finalObject__kind="snapshot",
+        finalObject__registered=True, finalObject__state="live",
+        finalPublicationToken=F("finalObject__publicationToken"),
+        temporaryObject__session_id=F("agent_run__session_id"), temporaryObject__kind="temporary",
+        temporaryObject__registered=True, temporaryObject__state="collected",
+        temporaryPublicationToken=F("temporaryObject__publicationToken"),
+    )
+    return uploads.exclude(pk__in=retired)
+
+
 def _require(condition):
     if not condition:
         raise ValueError("retired_session_scope_invalid")
@@ -34,22 +76,18 @@ def _require(condition):
 
 def verified_retired_scope(session, runs):
     """Resolve the exact archive named by an owner DELETE while the Session is locked."""
-    from .models import EnvironmentMaintenanceOperation, ModelRunLog, WorkspaceSnapshotUpload
+    from .models import EnvironmentMaintenanceOperation, ModelRunLog
     from .workspace_chat import sealed_chat_history
 
     try:
         _require(not runs.exclude(status__in=("completed", "failed", "cancelled")).exists())
         _require(not session.environments.filter(controller_released=False).exists())
         _require(not EnvironmentMaintenanceOperation.objects.filter(session=session, state="active").exists())
-        _require(not WorkspaceSnapshotUpload.objects.filter(
-            agent_run__session=session, state__in=("streaming", "staged"),
-        ).exists())
         _require(not ModelRunLog.objects.filter(agentRunId__in=runs, status="pending").exists())
         _require(sealed_chat_history(session.pk))
         with connection.cursor() as cursor:
-            _require(fence_state(cursor))
-            cursor.execute("SELECT EXISTS(SELECT FROM " + UNRELEASED + " AND r.session_id=%s)", [session.pk])
-            _require(not cursor.fetchone()[0])
+            _require(released_session(cursor, session))
+            _require(not unresolved_after_drain(pending_uploads(session)).exists())
             cursor.execute("""
                 SELECT EXISTS(SELECT FROM runtime.subagent_job_bindings WHERE child_session_id=%s)
                     OR EXISTS(SELECT FROM runtime.agent_run_cleanup_receipts c
