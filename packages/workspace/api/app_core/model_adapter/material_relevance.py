@@ -1,20 +1,13 @@
 """Build complete Jev batches and authorize them at dispatch."""
 
-import asyncio
-from base64 import urlsafe_b64encode
 from collections.abc import Callable
-from contextlib import aclosing
 from dataclasses import dataclass, field
-import hmac
 import json
 import logging
 from pathlib import Path
-import secrets
 import time
 
 import httpx
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from django.conf import settings
 
 from ..material_contract import KnowledgeError
 from ..model_background import rerank
@@ -39,7 +32,6 @@ def probe_inputs() -> dict:
 class DispatchGrant:
     token: str = field(repr=False)
     authority: dict = field(repr=False)
-    via_worker: bool = False
 
 
 class _BatchTooLarge(ValueError):
@@ -115,23 +107,9 @@ def _invalid_constant(value):
     raise ValueError
 
 
-def _scores(payload, model, refs):
-    if (
-        not isinstance(payload, dict)
-        or payload.keys() != {"schema", "model", "scores", "inputTokens", "outputTokens"}
-        or payload["schema"] != "runtime.material_rerank.result.v1"
-        or payload["model"] != model
-        or not isinstance(payload["scores"], dict)
-        or payload["scores"].keys() != refs
-        or any(type(score) not in (int, float) or not 0 <= score <= 1 for score in payload["scores"].values())
-        or any(n is not None and (type(n) is not int or not 0 <= n < 2**63)
-               for n in (payload["inputTokens"], payload["outputTokens"]))
-    ):
-        raise ValueError
-    return [float(payload["scores"][ref]) for ref in refs]
-
-
 def _native_scores(body, model, refs):
+    if not isinstance(body, str) or len(body.encode()) > _MAX_RESPONSE_BYTES:
+        raise ValueError("invalid rerank body")
     payload = json.loads(body, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
     if (
         not isinstance(payload, dict) or payload.keys() - {"model", "answers", "usage", "id"}
@@ -163,37 +141,6 @@ def _native_scores(body, model, refs):
     }
 
 
-def _seal(payload):
-    schema = "workspace.material_rerank.sealed.v1"
-    key = hmac.digest(settings.AGENT_RUN_AUTHORIZATION_SIGNING_KEY.encode(), schema.encode(), "sha256")
-    nonce = secrets.token_bytes(12)
-    ciphertext = AESGCM(key).encrypt(nonce, _encode(payload).encode(), schema.encode())
-    return {
-        "schema": schema, "nonce": urlsafe_b64encode(nonce).decode(),
-        "ciphertext": urlsafe_b64encode(ciphertext).decode(),
-    }
-
-
-async def _post(client, suffix, sealed, remaining):
-    headers = {"X-Internal-Token": settings.INTERNAL_API_TOKEN, "Accept-Encoding": "identity"}
-    target = settings.RUNTIME_URL.rstrip("/") + "/internal/material-rerank" + suffix
-    async with asyncio.timeout(remaining):
-        async with client.stream("POST", target, headers=headers, json=sealed) as response:
-            if response.status_code in (401, 403, 409):
-                raise KnowledgeError("material_search_refresh_required")
-            if response.status_code != 200:
-                return response.status_code, None
-            if response.headers.get("content-encoding", "identity").lower() != "identity":
-                raise ValueError
-            data = bytearray()
-            async with aclosing(response.aiter_raw()) as chunks:
-                async for chunk in chunks:
-                    if len(data) + len(chunk) > _MAX_RESPONSE_BYTES:
-                        raise ValueError
-                    data.extend(chunk)
-            return response.status_code, data
-
-
 def score_passages(
     *, endpoint: str, model: str, query: str, passages: list[str],
     authorize: Callable[[], DispatchGrant | None],
@@ -214,7 +161,7 @@ def score_passages(
         validate_model_endpoint(endpoint)
         if any(c in endpoint for c in ("?", "#", "\\")) or not endpoint.isprintable():
             raise ValueError
-        url = httpx.URL(endpoint)
+        httpx.URL(endpoint)
         batches = _batches(model, query, passages)
     except (ValueError, httpx.InvalidURL):
         record("invalid_request")
@@ -229,114 +176,39 @@ def score_passages(
                 or type(current.authority) is not dict or not current.authority):
             raise KnowledgeError("material_search_refresh_required")
         # All authority fields are scalars. Snapshot them even if a caller reuses its dict.
-        return DispatchGrant(current.token, current.authority.copy(), via_worker=current.via_worker)
+        return DispatchGrant(current.token, current.authority.copy())
 
     scores = []
-    loop = client = None
-
-    def exchange(suffix, sealed):
-        nonlocal client, loop
-        try:
-            # Reuse the prepared connection. The short-lived dispatch permit
-            # must not spend its lifetime initializing another transport.
-            if client is None:
-                loop = asyncio.new_event_loop()
-                client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=None)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError
-            status, data = loop.run_until_complete(_post(client, suffix, sealed, remaining))
-            if time.monotonic() >= deadline:
-                raise TimeoutError
-            if status != 200:
-                record(f"http_{status}")
-                return None
-            value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
-            if not isinstance(value, dict):
-                raise ValueError
-            return value
-        except (TimeoutError, httpx.TimeoutException):
+    for body, refs in batches:
+        if time.monotonic() >= deadline:
             record("timeout")
-        except (httpx.HTTPError, httpx.InvalidURL, OSError):
-            record("transport_error")
-        except (ValueError, RecursionError):
-            record("invalid_response")
-        return None
-
-    try:
-        for body, refs in batches:
-            if time.monotonic() >= deadline:
-                record("timeout")
-                return None
-            initial = grant()
-            if initial is None:
-                record("unavailable")
-                return None
-            if initial.via_worker:
-                # Wait for the SDK process to be ready before the final lookup.
-                # Only the token and the prepared batch cross this private pipe.
-                def permit():
-                    if grant() != initial:
-                        raise KnowledgeError("material_search_refresh_required")
-                    return initial.token
-
-                try:
-                    raw = rerank(endpoint, body.decode(), deadline - time.monotonic(), permit)
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError
-                except TimeoutError:
-                    record("timeout")
-                    return None
-                except ModelProviderError:
-                    record("transport_error")
-                    return None
-                try:
-                    batch_scores, usage = _native_scores(raw, model, refs)
-                except (ValueError, RecursionError):
-                    record("invalid_response")
-                    return None
-                scores.extend(batch_scores)
-                record("ok", usage)
-                continue
-
-            now = time.time_ns() // 1_000_000
-            deadline_ms = now + int((deadline - time.monotonic()) * 1000)
-            batch = _seal({
-                "endpoint": str(url), "body": body.decode(), "issuedAtMs": now, "deadlineMs": deadline_ms,
-            })
-            ready = exchange("/prepare", batch)
-            if ready is None:
-                return None
-            if (ready.keys() != {"schema", "requestNonce", "challenge"}
-                    or ready["schema"] != "runtime.material_rerank.ready.v1"
-                    or ready["requestNonce"] != batch["nonce"]
-                    or not isinstance(ready["challenge"], str) or len(ready["challenge"]) != 32):
-                raise KnowledgeError("material_search_refresh_required")
-
-            # Re-enter the original synchronous access context only after Runtime
-            # has prepared the exact batch. Never send credentials in the first hop.
+            return None
+        initial = grant()
+        if initial is None:
+            record("unavailable")
+            return None
+        # Wait for the SDK process to be ready before the final lookup.
+        # Only the token and the prepared batch cross this private pipe.
+        def permit():
             if grant() != initial:
                 raise KnowledgeError("material_search_refresh_required")
-            result = exchange("", _seal({
-                "challenge": ready["challenge"], "requestNonce": batch["nonce"],
-                "bearerToken": initial.token, "authority": initial.authority,
-                "issuedAtMs": time.time_ns() // 1_000_000,
-                "deadlineMs": deadline_ms,
-            }))
-            if result is None:
-                return None
-            try:
-                scores.extend(_scores(result, model, refs))
-            except ValueError:
-                record("invalid_response")
-                return None
-            record("ok", result)
-    finally:
-        if loop is not None:
-            try:
-                if client is not None:
-                    loop.run_until_complete(client.aclose())
-                loop.run_until_complete(loop.shutdown_asyncgens())
-            finally:
-                loop.close()
+            return initial.token
+
+        try:
+            raw = rerank(endpoint, body.decode(), deadline - time.monotonic(), permit)
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+        except TimeoutError:
+            record("timeout")
+            return None
+        except ModelProviderError:
+            record("transport_error")
+            return None
+        try:
+            batch_scores, usage = _native_scores(raw, model, refs)
+        except (ValueError, RecursionError):
+            record("invalid_response")
+            return None
+        scores.extend(batch_scores)
+        record("ok", usage)
     return scores
