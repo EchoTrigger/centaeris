@@ -55,7 +55,7 @@ class FileDeliveryTests(InputPublicationFixture, TransactionTestCase):
         self.assertEqual(self.run_row.status, "completed")
         self.assertEqual(ModelRunLog.objects.count(), attempts)
 
-    @patch("app_core.session_deletion.request_json", side_effect=AssertionError("unexpected Runtime purge"))
+    @patch("urllib.request.urlopen", side_effect=AssertionError("unexpected Runtime purge"))
     def test_resume_redelivers_one_link_and_local_erasure_keeps_the_library_copy(self, runtime):
         call = self.request_copy(self.ref)
         receipt = self.dispatch.receive(call)
@@ -153,9 +153,10 @@ class FileDeliveryTests(InputPublicationFixture, TransactionTestCase):
         cancel_workspace_run(self.run_row)
         session.workspaceBaselineKnown = False
         session.save(update_fields=["workspaceBaselineKnown"])
-        with patch("app_core.session_deletion.request_json", side_effect=TimeoutError) as runtime:
+        with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network")) as runtime:
             response = self.client.delete(f"/api/sessions/{session.pk}")
         self.assertEqual(response.status_code, 503)
-        runtime.assert_called_once()
+        runtime.assert_not_called()
         session.refresh_from_db()
+        self.assertIsNone(session.purgeRequestedAt)
         self.assertIsNone(session.purgedAt)

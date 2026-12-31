@@ -21,10 +21,8 @@ from app_core.operation_presentation import operation_details
 from app_core.presentation_activity import presentation_activity, presentation_question
 from app_core.presentation_stream import PresentationScope, PROJECTION_VERSION, stream_presentation
 from app_core.presentation_service import create_presentation_hub
-from app_core.runtime_client import request_transcript_page, request_transcript_patches
 from app_core.session_event import committed_session_terminal_state, project_committed_agent_run
-from app_core.transcript_content_relay import stream_transcript_content
-from app_core.workspace_transcript import read_transcript_page, read_transcript_patches
+from app_core.workspace_transcript import read_transcript_page, read_transcript_patches, stream_transcript_content
 from app_core.workspace_access import WORKSPACE_ROLES, workspace_membership_for
 
 from .query import valid_query_fields
@@ -125,18 +123,17 @@ class PresentationLoader:
     def page(self, water, generation=None):
         return read_transcript_page({"schema": "runtime.transcript.page.read.v1",
             "sessionId": self.scope.session_id, "projectionVersion": PROJECTION_VERSION,
-            "projectionGeneration": generation, "sourceHighWater": water, "olderCursor": None}, request_transcript_page)
+            "projectionGeneration": generation, "sourceHighWater": water, "olderCursor": None})
 
     @stream_database_call
     def patches(self, generation, after, through):
         return read_transcript_patches({"schema": "runtime.transcript.patch.read.v1",
             "sessionId": self.scope.session_id, "projectionVersion": PROJECTION_VERSION,
-            "projectionGeneration": generation, "afterSourceHighWater": after, "throughSourceHighWater": through}, request_transcript_patches)
+            "projectionGeneration": generation, "afterSourceHighWater": after, "throughSourceHighWater": through})
 
     def content_stream(self, generation, references, max_display_bytes):
         return stream_transcript_content(
             self.scope.session_id, PROJECTION_VERSION, generation, references, max_display_bytes,
-            client=getattr(self.request, "scope", {}).get("centaeris.transcriptContentClient"),
         )
 
     @stream_database_call

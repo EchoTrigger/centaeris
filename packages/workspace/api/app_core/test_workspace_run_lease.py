@@ -21,8 +21,7 @@ class WebRunFixture(OperationFixture):
     def submit(self, operation="lease"):
         response = self.post(operationId=operation)
         self.assertEqual(response.status_code, 202, response.content)
-        self.profile.assert_not_called()
-        self.schedule.assert_not_called()
+        self.assertFalse(AgentRun.objects.exclude(allocation_state="neverAllocated").exists())
         return AgentRun.objects.get(pk=response.json()["agentRunId"])
 
     def assert_fenced(self, lease):
@@ -163,12 +162,13 @@ class WorkspaceRunLeaseTests(WebRunFixture, TestCase):
         eligible = self.submit("eligible")
         self.assertEqual(claim_workspace_run().run_id, eligible.pk)
 
-    def test_deployment_choice_and_legacy_rows_are_isolated(self):
+    def test_legacy_rows_cannot_join_worker_leases(self):
         run = self.submit()
-        with self.settings(WORKSPACE_EXECUTOR="runtime"):
-            self.assertIsNone(claim_workspace_run())
-            self.assertEqual(self.post(operationId="legacy").status_code, 202)
-        legacy = AgentRun.objects.exclude(pk=run.pk).get()
+        from .testing import create_session
+        legacy = AgentRun.objects.create(
+            workspace=self.workspace, user=self.user, modelConfig=self.model, prompt="old",
+            session=create_session(workspace=self.workspace, owner=self.user),
+        )
         self.assertEqual(legacy.allocation_state, "legacy")
         self.assertIsNone(claim_workspace_run(legacy.pk))
         with self.assertRaises(WorkspaceLeaseLost):
@@ -178,8 +178,8 @@ class WorkspaceRunLeaseTests(WebRunFixture, TestCase):
             AgentRun.objects.filter(pk=legacy.pk).update(
                 status="running", lease_token=lease.token, lease_expires_at=lease.expires_at,
             )
-        with self.settings(WORKSPACE_EXECUTOR="runtime"):
-            self.assert_fenced(lease)
+        AgentRun.objects.filter(pk=run.pk).update(lease_expires_at=timezone.now())
+        self.assert_fenced(lease)
 
 
 @override_settings(WORKSPACE_EXECUTOR="worker")

@@ -1,31 +1,18 @@
-import io
 import copy
 from pathlib import Path
 import json
-import urllib.error
-from unittest.mock import patch
 
 from django.test import SimpleTestCase
 
-from app_core.runtime_client import (
-    TranscriptRuntimeError,
-    request_transcript_page,
-    request_transcript_patches,
-    request_transcript_content,
+from app_core.transcript_validation import (
+    _validate_transcript_conflict,
+    validate_transcript_page,
+    validate_transcript_patches,
+    validate_transcript_content_range,
 )
 
 
-def _http_conflict(payload: dict) -> urllib.error.HTTPError:
-    return urllib.error.HTTPError(
-        url="http://runtime/internal/transcript/page",
-        code=409,
-        msg="Conflict",
-        hdrs=None,
-        fp=io.BytesIO(json.dumps(payload).encode()),
-    )
-
-
-class TranscriptRuntimeClientTests(SimpleTestCase):
+class TranscriptValidationTests(SimpleTestCase):
     def test_page_rejects_malformed_block_types(self):
         samples = json.loads((Path(__file__).parent / "generated/transcript_block.samples.json").read_text(encoding="utf-8"))
         request = {"sessionId": "s", "projectionVersion": "v", "sourceHighWater": "1"}
@@ -34,8 +21,7 @@ class TranscriptRuntimeClientTests(SimpleTestCase):
                     "projectionGeneration": "g", "sourceHighWater": "1", "blocks": [sample],
                     "olderCursor": None, "hasOlder": False,
                     "resumeCursors": [{"streamId": "workspace-transcript.v1", "cursor": "1"}]}
-            with patch("app_core.runtime_client._request_transcript_read", return_value=page):
-                self.assertEqual(request_transcript_page(request), page)
+            self.assertEqual(validate_transcript_page(page, request), page)
             paths = [("blockId",), ("orderKey",), ("orderKey", "sourceSequence")]
             paths += [("body", key) for key in ("callId", "toolName", "requestId", "noticeType") if key in sample["body"]]
             for path in paths:
@@ -45,13 +31,12 @@ class TranscriptRuntimeClientTests(SimpleTestCase):
                     for key in path[:-1]:
                         child = child[key]
                     child[path[-1]] = value
-                    with self.subTest(kind=sample["body"]["kind"], path=path, value=value), \
-                            patch("app_core.runtime_client._request_transcript_read", return_value=invalid):
+                    with self.subTest(kind=sample["body"]["kind"], path=path, value=value):
                         with self.assertRaisesRegex(RuntimeError, "transcript_page_response_invalid"):
-                            request_transcript_page(request)
+                            validate_transcript_page(invalid, request)
 
     def test_block_semantics_remain_stricter_than_generated_json_types(self):
-        from app_core.runtime_client import _valid_transcript_block, TRANSCRIPT_PAGE_MAX_INLINE_BYTES
+        from app_core.transcript_validation import _valid_transcript_block, TRANSCRIPT_PAGE_MAX_INLINE_BYTES
         sample = {"blockId": "b", "blockRevision": "1",
                   "orderKey": {"sourceSequence": "1", "ordinal": 0},
                   "body": {"kind": "userText", "content": {"inlineContent": "中", "sourceRef": None}}}
@@ -68,14 +53,14 @@ class TranscriptRuntimeClientTests(SimpleTestCase):
             self.assertEqual(_valid_transcript_block(block), accepted)
 
     def test_core_serialized_samples_pass_the_consumers_contract(self):
-        from app_core.runtime_client import _valid_transcript_block
+        from app_core.transcript_validation import _valid_transcript_block
         samples = json.loads((Path(__file__).parent / "generated/transcript_block.samples.json").read_text(encoding="utf-8"))
         self.assertGreater(len(samples), 0)
         for sample in samples:
             self.assertTrue(_valid_transcript_block(sample), sample["body"]["kind"])
 
     def test_block_wire_names_null_fields_and_unknown_fields_are_strict(self):
-        from app_core.runtime_client import _valid_transcript_block
+        from app_core.transcript_validation import _valid_transcript_block
         content = {"inlineContent": "hello", "sourceRef": None}
         bodies = [
             {"kind": "userText", "content": content},
@@ -104,8 +89,7 @@ class TranscriptRuntimeClientTests(SimpleTestCase):
             renamed["block_id"] = renamed.pop("blockId")
             self.assertFalse(_valid_transcript_block(renamed))
 
-    @patch("app_core.runtime_client.urllib.request.urlopen")
-    def test_content_range_preserves_text_and_rejects_identity_or_continuation_drift(self, urlopen):
+    def test_content_range_preserves_text_and_rejects_identity_or_continuation_drift(self):
         request = {
             "schema": "transcript.content.range.read.v1", "sessionId": "session-1",
             "projectionVersion": "transcript.projection.v1", "projectionGeneration": "generation-1",
@@ -114,18 +98,14 @@ class TranscriptRuntimeClientTests(SimpleTestCase):
         }
         result = {key: value for key, value in request.items() if key not in {"schema", "offset", "maxBytes"}}
         result.update(schema="transcript.content.range.v1", startOffset="0", endOffset="3", content="中", hasMore=True)
-        response = urlopen.return_value.__enter__.return_value
-        response.read.return_value = json.dumps(result).encode()
-        self.assertEqual(request_transcript_content(request), result)
+        self.assertEqual(validate_transcript_content_range(result, request), result)
         for changes in ({"sessionId": "foreign"}, {"revision": "2"}, {"endOffset": "4"},
                         {"hasMore": False}, {"unknown": True}, {"content": "", "endOffset": "0"}):
             with self.subTest(changes=changes):
-                response.read.return_value = json.dumps({**result, **changes}).encode()
                 with self.assertRaisesRegex(RuntimeError, "transcript_content_response_invalid"):
-                    request_transcript_content(request)
+                    validate_transcript_content_range({**result, **changes}, request)
 
-    @patch("app_core.runtime_client.urllib.request.urlopen")
-    def test_page_accepts_a_tool_summary_reference(self, urlopen):
+    def test_page_accepts_a_tool_summary_reference(self):
         request = {
             "schema": "runtime.transcript.page.read.v1",
             "sessionId": "session-1",
@@ -166,13 +146,10 @@ class TranscriptRuntimeClientTests(SimpleTestCase):
                 {"streamId": "workspace-transcript.v1", "cursor": "1"}
             ],
         }
-        response = urlopen.return_value.__enter__.return_value
-        response.read.return_value = json.dumps(page).encode()
 
-        self.assertEqual(request_transcript_page(request), page)
+        self.assertEqual(validate_transcript_page(page, request), page)
 
-    @patch("app_core.runtime_client.urllib.request.urlopen")
-    def test_page_response_rejects_a_malformed_nested_block(self, urlopen):
+    def test_page_response_rejects_a_malformed_nested_block(self):
         request = {
             "schema": "runtime.transcript.page.read.v1",
             "sessionId": "session-1",
@@ -181,8 +158,7 @@ class TranscriptRuntimeClientTests(SimpleTestCase):
             "sourceHighWater": "1",
             "olderCursor": None,
         }
-        response = urlopen.return_value.__enter__.return_value
-        response.read.return_value = json.dumps(
+        page = (
             {
                 "schema": "transcript.page.v1",
                 "sessionId": "session-1",
@@ -207,13 +183,12 @@ class TranscriptRuntimeClientTests(SimpleTestCase):
                     {"streamId": "workspace-transcript.v1", "cursor": "1"}
                 ],
             }
-        ).encode()
+        )
 
         with self.assertRaisesRegex(RuntimeError, "transcript_page_response_invalid"):
-            request_transcript_page(request)
+            validate_transcript_page(page, request)
 
-    @patch("app_core.runtime_client.urllib.request.urlopen")
-    def test_page_not_ready_conflict_is_exact_and_bound_to_the_request(self, urlopen):
+    def test_page_not_ready_conflict_is_exact_and_bound_to_the_request(self):
         request = {
             "schema": "runtime.transcript.page.read.v1",
             "sessionId": "session-1",
@@ -228,14 +203,9 @@ class TranscriptRuntimeClientTests(SimpleTestCase):
             "sourceHighWater": "9",
             "projectedHighWater": "4",
         }
-        urlopen.side_effect = _http_conflict(payload)
+        self.assertEqual(_validate_transcript_conflict(payload, request), payload)
 
-        with self.assertRaises(TranscriptRuntimeError) as raised:
-            request_transcript_page(request)
-        self.assertEqual(raised.exception.payload, payload)
-
-    @patch("app_core.runtime_client.urllib.request.urlopen")
-    def test_malformed_or_unbound_not_ready_conflict_is_not_forwarded(self, urlopen):
+    def test_malformed_or_unbound_not_ready_conflict_is_not_forwarded(self):
         request = {
             "schema": "runtime.transcript.patch.read.v1",
             "sessionId": "session-1",
@@ -244,7 +214,7 @@ class TranscriptRuntimeClientTests(SimpleTestCase):
             "afterSourceHighWater": "4",
             "throughSourceHighWater": "9",
         }
-        urlopen.side_effect = _http_conflict(
+        payload = (
             {
                 "error": "transcript_projection_not_ready",
                 "projectionGeneration": "other-generation",
@@ -253,11 +223,9 @@ class TranscriptRuntimeClientTests(SimpleTestCase):
             }
         )
 
-        with self.assertRaisesRegex(RuntimeError, "transcript_runtime_request_failed"):
-            request_transcript_patches(request)
+        self.assertIsNone(_validate_transcript_conflict(payload, request))
 
-    @patch("app_core.runtime_client.urllib.request.urlopen")
-    def test_view_invalidation_conflict_rejects_unknown_fields(self, urlopen):
+    def test_view_invalidation_conflict_rejects_unknown_fields(self):
         request = {
             "schema": "runtime.transcript.page.read.v1",
             "sessionId": "session-1",
@@ -266,12 +234,11 @@ class TranscriptRuntimeClientTests(SimpleTestCase):
             "sourceHighWater": "9",
             "olderCursor": None,
         }
-        urlopen.side_effect = _http_conflict(
+        payload = (
             {"error": "transcript_view_invalidated", "retry": True}
         )
 
-        with self.assertRaisesRegex(RuntimeError, "transcript_runtime_request_failed"):
-            request_transcript_page(request)
+        self.assertIsNone(_validate_transcript_conflict(payload, request))
 
 
 class TranscriptEnvelopeTests(SimpleTestCase):
@@ -319,15 +286,14 @@ class TranscriptEnvelopeTests(SimpleTestCase):
         self.assertFalse(valid_transcript_structure("pageRequest", {**request, "olderCursor": False}))
 
     def test_serialized_responses_keep_semantic_guards(self):
-        from app_core.runtime_client import _validate_transcript_conflict
+        from app_core.transcript_validation import _validate_transcript_conflict
         samples = json.loads((Path(__file__).parent / "generated/transcript_envelopes.samples.json").read_text(encoding="utf-8"))
-        cases = [(request_transcript_page, "page", {**samples["pageRequest"][0], "sourceHighWater": "1"}),
-                 (request_transcript_patches, "patches", samples["patchRequest"][0]),
-                 (request_transcript_content, "content", samples["contentRequest"][0])]
+        cases = [(validate_transcript_page, "page", {**samples["pageRequest"][0], "sourceHighWater": "1"}),
+                 (validate_transcript_patches, "patches", samples["patchRequest"][0]),
+                 (validate_transcript_content_range, "content", samples["contentRequest"][0])]
         for read, name, request in cases:
             response = samples[name][0]
-            with patch("app_core.runtime_client._request_transcript_read", return_value=response):
-                self.assertEqual(read(request), response)
+            self.assertEqual(read(response, request), response)
             mutations = [{**response, "sessionId": "foreign"}]
             if name == "page":
                 mutations.append({**response, "hasOlder": True})
@@ -336,9 +302,8 @@ class TranscriptEnvelopeTests(SimpleTestCase):
             else:
                 mutations.append({**response, "endOffset": "2"})
             for invalid in mutations:
-                with patch("app_core.runtime_client._request_transcript_read", return_value=invalid):
-                    with self.assertRaises(RuntimeError):
-                        read(request)
+                with self.assertRaises(RuntimeError):
+                    read(invalid, request)
         conflict = samples["projectionNotReady"][0]
         request = samples["patchRequest"][0]
         self.assertEqual(_validate_transcript_conflict(conflict, request), conflict)
@@ -346,18 +311,18 @@ class TranscriptEnvelopeTests(SimpleTestCase):
 
     def test_response_envelopes_reject_missing_extra_and_wrong_field_names(self):
         cases = [
-            (request_transcript_page,
+            (validate_transcript_page,
              {"sessionId": "s", "projectionVersion": "v", "sourceHighWater": "0"},
              {"schema": "transcript.page.v1", "sessionId": "s", "projectionVersion": "v",
               "projectionGeneration": "g", "sourceHighWater": "0", "blocks": [],
               "olderCursor": None, "hasOlder": False, "resumeCursors": []}),
-            (request_transcript_patches,
+            (validate_transcript_patches,
              {"sessionId": "s", "projectionVersion": "v", "projectionGeneration": "g",
               "afterSourceHighWater": "0", "throughSourceHighWater": "0"},
              {"schema": "transcript.patch.page.v1", "sessionId": "s", "projectionVersion": "v",
               "projectionGeneration": "g", "throughSourceHighWater": "0", "patches": [],
               "nextSourceHighWater": "0", "hasMore": False}),
-            (request_transcript_content,
+            (validate_transcript_content_range,
              {"sessionId": "s", "projectionVersion": "v", "projectionGeneration": "g",
               "refId": "r", "revision": "1", "byteLength": "1", "offset": "0", "maxBytes": 1},
              {"schema": "transcript.content.range.v1", "sessionId": "s", "projectionVersion": "v",
@@ -365,8 +330,7 @@ class TranscriptEnvelopeTests(SimpleTestCase):
               "startOffset": "0", "endOffset": "1", "content": "x", "hasMore": False}),
         ]
         for read, request, response in cases:
-            with patch("app_core.runtime_client._request_transcript_read", return_value=response):
-                self.assertEqual(read(request), response)
+            self.assertEqual(read(response, request), response)
             invalid = [{**response, "unknown": True}]
             for key in response:
                 missing = dict(response)
@@ -376,8 +340,6 @@ class TranscriptEnvelopeTests(SimpleTestCase):
             renamed["session_id"] = renamed.pop("sessionId")
             invalid.append(renamed)
             for value in invalid:
-                with self.subTest(reader=read.__name__, value=value), patch(
-                    "app_core.runtime_client._request_transcript_read", return_value=value
-                ):
+                with self.subTest(reader=read.__name__, value=value):
                     with self.assertRaises(RuntimeError):
-                        read(request)
+                        read(value, request)

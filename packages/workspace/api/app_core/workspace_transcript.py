@@ -1,16 +1,17 @@
 """Project the worker's ordered Session log for Web snapshots, patches and content."""
 import json
 
-from django.conf import settings
 from django.db.models import Exists, OuterRef, Q
 
 from .material_receipts import CITABLE_TOOLS
 from .models import SessionEvent
-from .runtime_client import TranscriptRuntimeError, WORKSPACE_TRANSCRIPT_STREAM_ID
+from .transcript_validation import TranscriptRuntimeError, WORKSPACE_TRANSCRIPT_STREAM_ID
 from .workspace_chat import MESSAGE_FIELDS, partial_answer, sealed_chat_history
 
 
 # A page stays inside the Web contract even when every body needs escaping.
+MAX_CONTENT_RANGE_BYTES = 65_536
+MAX_CONTENT_REFERENCES = 128
 _PAGE_SIZE = 16
 _INLINE_BYTES = 4096
 _DELTA = "assistant_text_delta"
@@ -27,10 +28,8 @@ def worker_generation(session_id):
 
 def _identity(body):
     session_id = body["sessionId"]
-    if settings.WORKSPACE_EXECUTOR != "worker":
-        return None
     if not sealed_chat_history(session_id):
-        _invalid()
+        raise RuntimeError("transcript_history_unavailable")
     generation = worker_generation(session_id)
     if body["projectionGeneration"] not in (None, generation):
         _invalid()
@@ -164,10 +163,8 @@ def _block(event):
     }
 
 
-def read_transcript_page(body, read_history):
+def read_transcript_page(body):
     identity = _identity(body)
-    if identity is None:
-        return read_history(body)
     water = body["sourceHighWater"]
     events = _visible(body["sessionId"], water)
     cursor = body["olderCursor"]
@@ -189,10 +186,8 @@ def read_transcript_page(body, read_history):
     }
 
 
-def read_transcript_patches(body, read_history):
+def read_transcript_patches(body):
     identity = _identity(body)
-    if identity is None:
-        return read_history(body)
     if body["projectionGeneration"] is None:
         _invalid()
     through = body["throughSourceHighWater"]
@@ -242,22 +237,20 @@ def _range(binding, data, offset, limit):
     }
 
 
-def read_transcript_content(body, read_history):
+def read_transcript_content(body):
     identity = _identity(body)
-    if identity is None:
-        return read_history(body)
     reference = {field: body[field] for field in ("refId", "revision", "byteLength")}
     data = _reference_bytes(body["sessionId"], reference)
     return _range(identity | reference, data, int(body["offset"]), body["maxBytes"])
 
 
-async def stream_worker_content(session_id, version, generation, references, cap):
+async def stream_transcript_content(session_id, version, generation, references, cap):
     from .http.stream_response import stream_database_call
-    from .transcript_content_relay import MAX_CONTENT_RANGE_BYTES
 
     binding = {"sessionId": session_id, "projectionVersion": version, "projectionGeneration": generation}
-    if await stream_database_call(_identity)(binding) is None:
+    if generation != worker_generation(session_id):
         _invalid()
+    await stream_database_call(_identity)(binding)
     for reference in references:
         data = await stream_database_call(_reference_bytes)(session_id, reference)
         offset = 0

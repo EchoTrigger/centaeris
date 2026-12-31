@@ -55,8 +55,7 @@ class WorkspaceAdmissionAuthorizationTests(OperationFixture, TestCase):
         self.grant = self.run.authorization
 
     def test_accepts_only_business_policy_and_keeps_input_checks(self):
-        self.profile.assert_not_called()
-        self.schedule.assert_not_called()
+        self.assertFalse(AgentRun.objects.exclude(allocation_state="neverAllocated").exists())
         self.assertIsNone(self.run.environment.environment_profile)
         self.assertEqual(self.grant.payload["schema"], WORKSPACE_ADMISSION_SCHEMA)
         self.assertEqual(self.grant.payload["environmentPolicy"], {

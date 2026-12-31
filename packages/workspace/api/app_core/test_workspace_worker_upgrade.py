@@ -11,13 +11,12 @@ from django.test import TestCase, override_settings
 
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .models import AgentRun, AgentRunEnvironmentRelease, ModelRunLog, Session
-from .platform_reconciler import main
-from .runtime_client import TranscriptRuntimeError
+from .transcript_validation import TranscriptRuntimeError
 from .runtime_schema_test_helpers import isolate_runtime_schema
 from .session_event import project_committed_agent_run
 from .test_hosted_operations import OperationFixture
 from .testing import create_session
-from .transcript_content_relay import stream_transcript_content
+from .workspace_transcript import stream_transcript_content
 from .workspace_chat import append_locked
 from .workspace_run_lease import claim_workspace_run
 
@@ -63,13 +62,7 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
             self.assertIsNone(cursor.fetchone()[0])
         self.assertEqual(claim_workspace_run().run_id, receipt["agentRunId"])
         self.assertIsNone(claim_workspace_run())
-        self.schedule.assert_not_called()
-
-    @patch.dict("os.environ", {"WORKSPACE_EXECUTOR": "worker"}, clear=True)
-    def test_obsolete_reconciler_does_not_start(self):
-        with patch("app_core.platform_reconciler.run") as poll:
-            main()
-            poll.assert_not_called()
+        self.assertEqual(AgentRun.objects.get().allocation_state, "neverAllocated")
 
     def test_failure_does_not_retire_or_replay_pending_work(self):
         with connection.cursor() as cursor:
@@ -131,7 +124,7 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
         self.assertEqual((receipt.promptTokens, receipt.completionTokens, receipt.totalTokens), (8, 2, 12))
         self.assertEqual(list(run.events.order_by("sequence").values()), before)
         path = f"/api/sessions/{session.pk}/transcript"
-        with patch("app_core.runtime_client._request_transcript_read", side_effect=AssertionError("old executor")):
+        with patch("urllib.request.urlopen", side_effect=AssertionError("old executor")):
             page = self.client.get(path).json()
             ref = page["blocks"][-1]["body"]["content"]["sourceRef"]
             content = self.client.get(path + "/content", {
@@ -141,7 +134,7 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
             run.events.filter(payload__type="assistant_message").delete()
             with self.assertRaisesRegex(CommandError, "history=1"):
                 prepare()
-            self.assertEqual(self.client.get(path).status_code, 409)
+            self.assertEqual(self.client.get(path).status_code, 503)
 
     def test_historical_child_scope_content_and_retention(self):
         session = create_session(workspace=self.workspace, owner=self.user)
@@ -215,15 +208,15 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
             self.assertEqual(self.client.get(detail).status_code, 503)
             cursor.execute("UPDATE runtime.subagent_job_bindings SET child_session_id='other'")
             self.assertEqual(self.client.get(listing).status_code, 503)
-            with self.assertLogs("app_core.http.workspaces", level="ERROR"), patch(
-                    "app_core.session_deletion.request_json") as old:
+            with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network")) as old:
                 self.assertEqual(self.client.delete(base).status_code, 503)
                 old.assert_not_called()
             self.assertIsNone(Session.objects.get(pk=session.pk).purgedAt)
+            self.assertIsNone(Session.objects.get(pk=session.pk).purgeRequestedAt)
             self.assertEqual(run.events.count(), 4)
 
     async def test_stale_generation_never_opens_a_legacy_stream(self):
-        with patch("app_core.transcript_content_relay.create_transcript_content_client") as legacy:
+        with patch("httpx.AsyncClient") as legacy:
             with self.assertRaises(TranscriptRuntimeError):
                 await anext(stream_transcript_content("session", 1, "retired", [], 1024))
             legacy.assert_not_called()

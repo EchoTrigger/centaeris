@@ -14,7 +14,7 @@ from .test_hosted_operations import OperationFixture
 from .testing import deliver_chat_answer
 from .transcript_contract import valid_transcript_structure
 from .presentation_stream import PresentationScope, parse_cursor
-from .runtime_client import _valid_transcript_page_content, _valid_transcript_patch_content
+from .transcript_validation import _valid_transcript_page_content, _valid_transcript_patch_content
 from .workspace_chat import append_text, begin_chat_locked, finish_chat
 from .workspace_run_lease import WorkspaceLeaseLost, claim_workspace_run, guard_workspace_run
 
@@ -68,7 +68,7 @@ class WorkspaceRunPresentationTests(OperationFixture, TransactionTestCase):
         accepted = self.post().json()
         session = accepted["sessionId"]
         run = accepted["agentRunId"]
-        with patch("app_core.runtime_client._request_transcript_read", side_effect=AssertionError("unexpected Runtime")):
+        with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected Runtime")):
             lease = claim_workspace_run(run)
             self.assertEqual(begin_chat(lease), [{"role": "user", "content": "hello"}])
             append_text(lease, "你")
@@ -167,7 +167,7 @@ class WorkspaceRunPresentationTests(OperationFixture, TransactionTestCase):
         append_text(lease, text)
         deliver_chat_answer(lease, text)
         finish_chat(lease, True)
-        with patch("app_core.runtime_client._request_transcript_read", side_effect=AssertionError("unexpected Runtime")):
+        with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected Runtime")):
             frames, page, _ = self._messages(session)
             self.assertEqual("".join(frame["range"]["content"] for frame in frames if frame["kind"] == "content"), text)
             ref = page["blocks"][-1]["body"]["content"]["sourceRef"]
@@ -189,7 +189,7 @@ class WorkspaceRunPresentationTests(OperationFixture, TransactionTestCase):
         session_id = accepted.json()["sessionId"]
         run_id = accepted.json()["agentRunId"]
         base = f"/api/sessions/{session_id}"
-        with patch("app_core.runtime_client._request_transcript_read", side_effect=AssertionError("unexpected Runtime read")):
+        with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected Runtime read")):
             first, cursor = self.refresh(session_id)
             self.assertEqual(first[-1]["agentRun"]["status"], "queued")
             page = next(frame["page"] for frame in first if frame["kind"] == "snapshot")
@@ -217,8 +217,7 @@ class WorkspaceRunPresentationTests(OperationFixture, TransactionTestCase):
                 self.assertEqual(final[-1]["agentRun"]["status"], "cancelled")
                 self.assertIsNotNone(final[-1]["agentRun"]["completedAt"])
                 self.assertFalse(any(frame.get("activity") == "preserving" for frame in final))
-        self.profile.assert_not_called()
-        self.schedule.assert_not_called()
+        self.assertFalse(AgentRun.objects.exclude(allocation_state="neverAllocated").exists())
 
     def test_stale_or_nonexistent_cursor_does_not_acknowledge_a_blank_page(self):
         session_id = self.create().json()["sessionId"]
@@ -233,16 +232,18 @@ class WorkspaceRunPresentationTests(OperationFixture, TransactionTestCase):
             self.assertEqual(response.json(), {"error": "transcript_view_invalidated"})
 
     def test_history_without_its_projection_is_not_reported_as_an_empty_session(self):
-        with override_settings(WORKSPACE_EXECUTOR="runtime"):
-            accepted = self.post()
-        run = AgentRun.objects.get(pk=accepted.json()["agentRunId"])
+        from .testing import create_session
+        run = AgentRun.objects.create(
+            workspace=self.workspace, user=self.user, modelConfig=self.model, prompt="unsealed",
+            session=create_session(workspace=self.workspace, owner=self.user), status="completed",
+        )
         SessionEvent.objects.create(
             eventId="prior-event", workspace=self.workspace, session=run.session, agent_run=run,
             sequence=1, agent_run_sequence=1, projects_to_agent_run_stream=True, createdAtMs=1,
             payload={"type": "model_request_started", "turnId": run.turn_id, "payload": {}},
         )
         path = f"/api/sessions/{run.session_id}/transcript"
-        with patch("app_core.http.workspaces.request_transcript_page", side_effect=RuntimeError("offline")):
+        with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network")):
             for params in ({}, {"sourceHighWater": "0", "projectionGeneration": "old"}):
                 response = self.client.get(path, params)
                 self.assertEqual(response.status_code, 503)
