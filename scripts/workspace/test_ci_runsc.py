@@ -79,7 +79,7 @@ else:
     record()
     if args[0] == "info":
         if "{{.Driver}}" in args:
-            print("overlay2")
+            print("overlayfs" if os.environ["GATE_FAIL"] == "builder-index" and "centaeris-builder" in endpoint else "overlay2")
         elif "{{json .DriverStatus}}" in args:
             print(json.dumps([["Backing Filesystem", "xfs"], ["Supports d_type", "true"]]))
         else:
@@ -97,6 +97,9 @@ else:
             raise SystemExit(67)
         if "{{.Id}}" in args and os.environ["GATE_FAIL"] == "image-mismatch" and endpoint == "unix:///var/run/docker.sock":
             print("different-runtime-image")
+            raise SystemExit
+        if "{{.Id}}" in args:
+            print("sha256:" + "a" * 64)
             raise SystemExit
         print("AGPL-3.0-only" if "licenses" in args[args.index("--format") + 1] else "fixture-revision")
 '''
@@ -193,6 +196,12 @@ node() { printf '%s\\n' fixture-revision; }
                     self.assertEqual(sum(event["args"][:2] == ["image", "load"] for event in events), 1)
                     self.assertTrue(all(event["endpoint"] == "unix:///run/centaeris-builder/docker.sock"
                                         for event in events if event["action"] == "build"))
+
+    def test_builder_using_a_different_image_store_is_rejected_before_build(self):
+        result, events = self._run_release_gate("builder-index")
+        self.assertEqual(result.returncode, 69, result.stderr)
+        self.assertIn("classic overlay2 on the CI builder", result.stderr)
+        self.assertFalse(any(event["action"] in {"build", "up", "down"} for event in events))
 
     def test_transferred_image_mismatch_stops_before_startup(self):
         result, events = self._run_release_gate("image-mismatch")

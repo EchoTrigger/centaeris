@@ -39,11 +39,18 @@ if docker volume ls -q | grep -q '^centaeris-workspace_'; then
   exit 65
 fi
 
+builder=(docker --host unix:///run/centaeris-builder/docker.sock)
+# This disposable CI host must expose config digests through .Id on both
+# engines. A containerd-backed builder may return an OCI index digest instead.
+if [[ "$("${builder[@]}" info --format '{{.Driver}}')" != overlay2 ]]; then
+  echo "fresh-start gate requires classic overlay2 on the CI builder" >&2
+  exit 69
+fi
+
 umask 077
 fixture_directory="$(mktemp -d)"
 env_file="$fixture_directory/compose.env"
 compose=(docker compose --parallel 1 --env-file "$env_file")
-builder=(docker --host unix:///run/centaeris-builder/docker.sock)
 builder_compose=("${builder[@]}" compose --parallel 1 --env-file "$env_file")
 
 cleanup() {
@@ -107,12 +114,15 @@ for name in sys.argv[1:]:
     print(services[name]["image"])
 ' "${built_services[@]}")"
 mapfile -t built_images <<< "$built_image_names"
+declare -A expected
 for image in "${built_images[@]}"; do
-  "${builder[@]}" image inspect --format '{{.Id}}' "$image" >/dev/null
+  digest="$("${builder[@]}" image inspect --format '{{.Id}}' "$image")"
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 66
+  expected[$image]="$digest"
 done
 "${builder[@]}" image save "${built_images[@]}" | docker image load
 for image in "${built_images[@]}"; do
-  if [[ "$("${builder[@]}" image inspect --format '{{.Id}}' "$image")" != "$(docker image inspect --format '{{.Id}}' "$image")" ]]; then
+  if [[ "${expected[$image]}" != "$(docker image inspect --format '{{.Id}}' "$image")" ]]; then
     echo "runtime image differs from the ext4 build: $image" >&2
     exit 66
   fi
