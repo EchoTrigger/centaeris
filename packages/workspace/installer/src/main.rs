@@ -4,6 +4,8 @@ mod docker_storage;
 mod host;
 mod instance;
 mod probe;
+#[cfg(test)]
+mod upgrade;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};

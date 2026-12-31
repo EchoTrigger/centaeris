@@ -1,0 +1,170 @@
+//! Validate offline evidence before admitting an existing installation.
+use super::*;
+use std::collections::BTreeMap;
+
+fn variables(env: &str) -> Result<BTreeMap<&str, &str>> {
+    let mut fields = BTreeMap::new();
+    for line in env.lines().filter(|s| !s.is_empty() && !s.starts_with('#')) {
+        let (name, value) = line.split_once('=').ok_or("invalid installation setting")?;
+        require(
+            !name.is_empty() && fields.insert(name, value).is_none(),
+            "duplicate or missing installation setting",
+        )?;
+    }
+    Ok(fields)
+}
+
+pub fn installation_id(env: &str) -> Result<&str> {
+    variables(env)?
+        .get("CENTAERIS_INSTALLATION_ID")
+        .copied()
+        .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| "invalid installation identity".into())
+}
+
+pub fn validate_source(
+    saved: &Value,
+    observed: &Value,
+    candidate: &Value,
+    env: &str,
+    started: &str,
+) -> Result<()> {
+    let source = &saved["package"];
+    require(
+        source == observed && saved["env"] == env && installation_id(env)? == started,
+        "restore the matching installation, environment and start record",
+    )?;
+    require(
+        source["schema"] == 1
+            && source["project"] == PROJECT
+            && source["files"]["host/execution_agent"].is_string()
+            && source["files"]["host/environment_host_supervisor"].is_string(),
+        "expected an installation with the legacy execution service",
+    )?;
+    require(
+        ["daemon", "dataRoot", "project", "schema"]
+            .iter()
+            .all(|key| source[key] == candidate[key])
+            && source["directory"] != candidate["directory"],
+        "use a separate release directory on the existing Docker host",
+    )?;
+    Ok(())
+}
+
+pub fn require_stopped(unit: &str) -> Result<()> {
+    let state = variables(unit)?;
+    require(
+        state.get("ActiveState") == Some(&"inactive")
+            && matches!(state.get("UnitFileState"), Some(&"disabled" | &"masked")),
+        "stop and disable the legacy supervisor before upgrading",
+    )
+}
+
+/// Keep durable application identities while dropping settings absent from the new release.
+pub fn carry_forward(original: &str, generated: &str) -> Result<String> {
+    let saved = variables(original)?;
+    let next = variables(generated)?;
+    let mut output = String::new();
+    for (name, value) in next {
+        let value = match name {
+            "POSTGRES_PASSWORD" | "AGENT_RUN_AUTHORIZATION_SIGNING_KEY" | "INTERNAL_API_TOKEN" => {
+                require(
+                    !value.is_empty() && saved.get(name) != Some(&value),
+                    "expected new execution credentials",
+                )?;
+                value
+            }
+            _ => saved
+                .get(name)
+                .copied()
+                .ok_or("incompatible installation configuration")?,
+        };
+        output.push_str(&format!("{name}={value}\n"));
+    }
+    require(
+        installation_id(original)? == installation_id(&output)?,
+        "unexpected installation identifier",
+    )?;
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn upgrade_requires_the_exact_stopped_source_and_original_host() {
+        let old = json!({
+            "schema": 1, "daemon":"host", "dataRoot":"/data", "directory":"/old",
+            "project":PROJECT, "files":{"host/execution_agent":"a", "host/environment_host_supervisor":"b"}
+        });
+        let mut next = old.clone();
+        next["directory"] = "/new".into();
+        let id = "a".repeat(64);
+        let env = format!("CENTAERIS_INSTALLATION_ID={id}\n");
+        let saved = json!({"package":old,"env":env});
+        let check = |source: &Value, candidate: &Value, contents: &str, started: &str| {
+            validate_source(&saved, source, candidate, contents, started)
+        };
+        check(&old, &next, &env, &id).unwrap();
+        assert!(check(&old, &next, &env, "wrong instance").is_err());
+        assert!(check(&old, &next, &format!("{env}EDITED=1\n"), &id).is_err());
+        assert!(check(&old, &old, &env, &id).is_err());
+        for key in ["schema", "project", "daemon", "dataRoot"] {
+            let mut foreign = next.clone();
+            foreign[key] = "unknown".into();
+            assert!(check(&old, &foreign, &env, &id).is_err());
+        }
+        let mut changed = old.clone();
+        changed["files"]["host/execution_agent"] = "changed".into();
+        assert!(check(&changed, &next, &env, &id).is_err());
+    }
+
+    #[test]
+    fn upgrade_preserves_encrypted_data_keys_and_drops_retired_settings() {
+        let original = format!(
+            "CENTAERIS_INSTALLATION_ID={}\nRUNTIME_PORT=9000\nPOSTGRES_PASSWORD=old\nINTERNAL_API_TOKEN=old\nAGENT_RUN_AUTHORIZATION_SIGNING_KEY=old\nCREDENTIAL_ENCRYPTION_KEY=padded=\nARTIFACT_S3_SECRET_ACCESS_KEY=durable\n",
+            "a".repeat(64)
+        );
+        let template = original
+            .replace("=old", "=fresh")
+            .replace("RUNTIME_PORT=9000\n", "")
+            .replace("=durable", "=new")
+            .replace("=padded=", "=other=")
+            .replace(&"a".repeat(64), &"b".repeat(64));
+        let merged = carry_forward(&original, &template).unwrap();
+        let fields = variables(&merged).unwrap();
+        assert_eq!(fields["CREDENTIAL_ENCRYPTION_KEY"], "padded=");
+        assert_eq!(fields["ARTIFACT_S3_SECRET_ACCESS_KEY"], "durable");
+        for key in [
+            "POSTGRES_PASSWORD",
+            "INTERNAL_API_TOKEN",
+            "AGENT_RUN_AUTHORIZATION_SIGNING_KEY",
+        ] {
+            assert_eq!(fields[key], "fresh");
+        }
+        assert!(!fields.contains_key("RUNTIME_PORT"));
+        assert_eq!(fields["CENTAERIS_INSTALLATION_ID"], "a".repeat(64));
+        assert!(carry_forward(&original, &original).is_err());
+        assert!(carry_forward(&original, &format!("{template}UNKNOWN=1\n")).is_err());
+    }
+
+    #[test]
+    fn ambiguous_or_missing_state_is_not_stopped() {
+        require_stopped("ActiveState=inactive\nUnitFileState=disabled").unwrap();
+        require_stopped("UnitFileState=masked\nActiveState=inactive").unwrap();
+        for state in [
+            "",
+            "ActiveState=inactive",
+            "UnitFileState=disabled",
+            "ActiveState=inactive\nUnitFileState=enabled",
+            "ActiveState=active\nUnitFileState=disabled",
+            "ActiveState=active\nActiveState=inactive\nUnitFileState=disabled",
+        ] {
+            assert!(require_stopped(state).is_err());
+        }
+        assert!(installation_id("CENTAERIS_INSTALLATION_ID=short").is_err());
+        assert!(installation_id(&format!("CENTAERIS_INSTALLATION_ID={}", "z".repeat(64))).is_err());
+    }
+}
