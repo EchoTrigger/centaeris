@@ -12,7 +12,7 @@ from django.utils import timezone
 
 from .agent_run_authorization_factory import create_agent_run_authorization
 from .models import (
-    AgentRun, AgentRunEnvironmentRelease, ModelRunLog, Session, WorkspaceSnapshotObject, WorkspaceSnapshotUpload,
+    AgentRun, AgentRunEnvironmentRelease, ModelRunLog, Session, SessionEvent, WorkspaceSnapshotObject, WorkspaceSnapshotUpload,
 )
 from .transcript_validation import TranscriptRuntimeError
 from .runtime_schema_test_helpers import isolate_runtime_schema
@@ -20,7 +20,7 @@ from .session_event import project_committed_agent_run
 from .test_hosted_operations import OperationFixture
 from .testing import create_session
 from .workspace_transcript import stream_transcript_content
-from .workspace_chat import append_locked
+from .workspace_chat import append_locked, sealed_chat_history
 from .workspace_run_lease import claim_workspace_run
 
 
@@ -169,6 +169,43 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
         for _ in range(2):
             self.assertEqual(prepare(), "workspace_worker_ready")
             self.assertEqual((row.values().get(), list(objects.values())), before)
+
+    def test_legacy_turns_must_follow_their_recorded_boundaries(self):
+        def sealed(*, changes=None):
+            session = create_session(workspace=self.workspace, owner=self.user)
+            run = AgentRun.objects.create(workspace=self.workspace, session=session, user=self.user,
+                                          modelConfig=self.model, prompt="before", status="completed")
+            facts = (
+                ("agent_run_started", run.turn_id, {"userObjective": run.prompt}),
+                ("user_message", run.turn_id, {"messageId": "before", "text": run.prompt}),
+                ("turn_supplement", "turn-123-a-1", {"messageId": "more", "message": "more"}),
+                ("agent_run_execution_ended", run.turn_id,
+                 {"outcome": "lost", "retryable": True, "lastCheckpointId": "checkpoint"}),
+                ("agent_run_execution_started", run.turn_id, {}),
+                ("model_request_started", "turn-124-a-2", {}),
+                ("assistant_message", "turn-124-a-2", {"messageId": "answer", "modelMarkdown": "ok", "status": "done"}),
+                ("agent_run_execution_ended", run.pk, {"outcome": "completed"}),
+                ("agent_run_completed", run.pk, {"doneReason": "finalized"}),
+            )
+            for i, (kind, turn, data) in enumerate(facts, 1):
+                event_id = f"event:{run.pk}:{i}"
+                SessionEvent.objects.create(
+                    eventId=event_id, session=session, agent_run=run, workspace=self.workspace,
+                    sequence=i, agent_run_sequence=i, createdAtMs=1,
+                    projects_to_agent_run_stream=kind not in (
+                        "agent_run_execution_started", "agent_run_execution_ended", "model_request_started"),
+                    payload={"schemaVersion": "session.event.v1", "eventVersion": 1, "eventId": event_id,
+                             "sessionId": session.pk, "agentRunId": run.pk, "turnId": (changes or {}).get(i, turn),
+                             "sequence": i, "createdAtMs": 1, "type": kind, "payload": data},
+                )
+            return sealed_chat_history(session.pk)
+
+        self.assertTrue(sealed())
+        self.assertTrue(sealed(changes={4: "turn-123-a-1"}))
+        for i, invalid in ((4, "unknown"), (6, "unbound"), (7, "turn-123-a-1"),
+                           (8, "turn-124-a-2"), (9, "turn-124-a-2")):
+            with self.subTest(sequence=i):
+                self.assertFalse(sealed(changes={i: invalid}))
 
     def test_sealed_history_is_preserved_and_old_claims_cannot_resume(self):
         session = create_session(workspace=self.workspace, owner=self.user)

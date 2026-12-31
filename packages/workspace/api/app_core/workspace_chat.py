@@ -1,6 +1,7 @@
 """Commit Web chat facts under the Session and Run locks held by the lease guard."""
 from itertools import groupby
 from operator import attrgetter
+import re
 
 from django.db import connection, transaction
 from django.db.models import Case, F, Max, When
@@ -81,7 +82,8 @@ def _valid_message(kind, data):
             and len(set(refs)) == len(refs))
 
 
-_PUBLIC_HISTORY = (*MESSAGE_FIELDS, "agent_run_started", *TERMINAL_STATES)
+_TURN_BOUNDARIES = ("model_request_started", "agent_run_execution_ended")
+_HISTORY_EVENTS = (*MESSAGE_FIELDS, "agent_run_started", *TERMINAL_STATES, *_TURN_BOUNDARIES)
 
 
 def _sealed_turn(records, session_id):
@@ -89,6 +91,7 @@ def _sealed_turn(records, session_id):
     user_seen = False
     answer_status = None
     terminal = None
+    turn = None
     for row in records:
         kind = row.kind
         if row.agent_run_sequence is None and kind == "tool_call_closure":
@@ -98,17 +101,40 @@ def _sealed_turn(records, session_id):
                 or kind in ("tombstone", "host_event_input", "assistant_text_delta")
                 or row.agent_run.session_id != session_id or row.workspace_id != row.agent_run.workspace_id):
             return False
-        if kind not in _PUBLIC_HISTORY:
+        if kind not in _HISTORY_EVENTS:
             continue
         event = row.wire
         data = event.get("payload")
-        if (not row.projects_to_agent_run_stream or not isinstance(data, dict) or event != {
-            "schemaVersion": "session.event.v1", "eventVersion": 1, "eventId": row.pk,
-            "sessionId": session_id, "agentRunId": row.agent_run_id, "turnId": row.agent_run.turn_id,
-            "sequence": row.sequence, "createdAtMs": row.createdAtMs, "type": kind, "payload": data,
-        }):
+        # A legacy run can span several model turns. Its final execution
+        # boundary and terminal event belong to the run itself.
+        if not isinstance(data, dict) or (turn == row.agent_run_id and kind not in TERMINAL_STATES):
             return False
         if kind == "agent_run_started":
+            turn = row.agent_run.turn_id
+        elif kind == "agent_run_execution_ended":
+            checkpoint = data.get("lastCheckpointId")
+            if (data.get("outcome") == "lost" and data.get("retryable") is True
+                    and isinstance(checkpoint, str) and checkpoint.strip()):
+                if event.get("turnId") not in (turn, row.agent_run.turn_id):
+                    return False
+                turn = event["turnId"]
+            else:
+                turn = row.agent_run_id
+        elif (user_seen and kind in ("model_request_started", "turn_supplement")
+              and isinstance(event.get("turnId"), str)
+              and re.fullmatch(r"turn-[0-9a-f]{1,32}-[0-9a-f]{1,8}-[0-9a-f]{1,16}", event["turnId"])):
+            turn = event["turnId"]
+        if row.projects_to_agent_run_stream == (kind in _TURN_BOUNDARIES) or event != {
+            "schemaVersion": "session.event.v1", "eventVersion": 1, "eventId": row.pk,
+            "sessionId": session_id, "agentRunId": row.agent_run_id, "turnId": turn,
+            "sequence": row.sequence, "createdAtMs": row.createdAtMs, "type": kind, "payload": data,
+        }:
+            return False
+        if kind == "agent_run_started":
+            continue
+        if kind in _TURN_BOUNDARIES:
+            if not user_seen:
+                return False
             continue
         if kind == "user_message":
             if user_seen:
@@ -139,7 +165,7 @@ def sealed_chat_history(session_id):
         "agent_run_id", "agent_run__session_id", "agent_run__workspace_id", "agent_run__turn_id",
         "agent_run__status", "agent_run_sequence", "workspace_id", "sequence", "createdAtMs",
         "projects_to_agent_run_stream",
-    ).annotate(kind=F("payload__type"), wire=Case(When(payload__type__in=_PUBLIC_HISTORY, then="payload")))
+    ).annotate(kind=F("payload__type"), wire=Case(When(payload__type__in=_HISTORY_EVENTS, then="payload")))
     # Exhaust the server-side cursor before releasing the admission savepoint,
     # even when a rejected turn stops consuming its own records early.
     sealed = True
