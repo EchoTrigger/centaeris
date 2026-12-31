@@ -2,16 +2,16 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
 from threading import Barrier
-from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.db import connection, connections, transaction
 from django.test import TransactionTestCase
 from django.utils import timezone
 
-from . import model_adapter
+from .model_quota_dispatch import settle_model_attempt
+from .test_quota_dispatch import create_model, create_run, reserve
 from .model_usage import model_attempt, record_usage
-from .models import AgentRun, ModelConfig, ModelRunLog, Session, Workspace, WorkspaceMembership
+from .models import ModelConfig, ModelRunLog, Session, Workspace, WorkspaceMembership
 
 
 class ModelUsageTests(TransactionTestCase):
@@ -21,44 +21,28 @@ class ModelUsageTests(TransactionTestCase):
         user = get_user_model().objects.create_user(username="model-usage")
         workspace = Workspace.objects.create(name="Model usage", createdBy=user)
         self.member = WorkspaceMembership.objects.create(workspace=workspace, user=user)
-        self.run = AgentRun.objects.create(
-            workspace=workspace, session=Session.objects.create(workspace=workspace, owner=user),
-            user=user, modelConfig=ModelConfig.objects.create(), prompt="fixture",
-        )
+        self.run = create_run(create_model(workspace), user)
         self.attempt = model_attempt(self.run)
 
     def test_lost_write_acknowledgement_does_not_turn_a_success_into_a_second_failure(self):
-        persist = model_adapter._record_model_log
-
-        def lose_ack(*args, **kwargs):
-            persist(*args, **kwargs)
-            raise ConnectionError("acknowledgement lost")
-
-        response = {"text": "done", "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 12}}
-        with (
-            patch.object(model_adapter, "call_model", return_value=response) as provider,
-            patch.object(model_adapter, "_record_model_log", side_effect=lose_ack) as writer,
-        ):
-            with self.assertRaises(ConnectionError):
-                model_adapter.run_model(self.run.pk, self.run.modelConfig_id, {})
-        provider.assert_called_once()
-        writer.assert_called_once()
+        admitted = reserve(self.attempt)
+        usage = {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 12}
+        settle_model_attempt(admitted, status="success", usage=usage)
+        # A worker that missed the ACK can replay only the same receipt.
+        settle_model_attempt(admitted, status="success", usage=usage)
+        with self.assertRaisesRegex(ValueError, "model_receipt_conflict"):
+            settle_model_attempt(admitted, status="error", error="provider_timeout")
         log = ModelRunLog.objects.get()
         self.assertEqual((log.status, log.promptTokens, log.completionTokens, log.totalTokens), ("success", 8, 2, 12))
         self.assertEqual((log.workspaceId, log.userId), (self.run.workspace_id, self.run.user_id))
 
-    def test_receipt_failure_preserves_original_provider_error(self):
-        failure = model_adapter.ModelProviderError("provider_timeout", usage={"prompt_tokens": 8})
-        with (
-            patch.object(model_adapter, "call_model", side_effect=failure),
-            patch.object(model_adapter, "_record_model_log", side_effect=ConnectionError),
-            self.assertLogs(model_adapter.logger, level="ERROR") as errors,
-        ):
-            with self.assertRaises(model_adapter.ModelProviderError) as caught:
-                model_adapter.run_model(self.run.pk, self.run.modelConfig_id, {})
-        self.assertIs(caught.exception, failure)
-        self.assertEqual(errors.records[-1].transitionReason, "model_failure_log_unavailable")
-        self.assertFalse(ModelRunLog.objects.exists())
+    def test_failed_receipt_replay_preserves_original_provider_error(self):
+        admitted = reserve(self.attempt)
+        settle_model_attempt(admitted, status="error", error="provider_timeout", usage={"prompt_tokens": 8})
+        with self.assertRaisesRegex(ValueError, "model_receipt_conflict"):
+            settle_model_attempt(admitted, status="error", error="provider_unavailable", usage={"prompt_tokens": 8})
+        log = ModelRunLog.objects.get()
+        self.assertEqual((log.status, log.error, log.promptTokens), ("error", "provider_timeout", 8))
 
     def test_receipt_preserves_independent_counters_and_original_owner_after_revocation(self):
         now = timezone.now()
@@ -98,16 +82,13 @@ class ModelUsageTests(TransactionTestCase):
 
     def test_rejects_wrong_model_unknown_run_and_deleted_session(self):
         wrong_model = ModelConfig.objects.create()
-        with patch.object(model_adapter, "call_model") as provider:
-            for run_id, config in [(self.run.pk, wrong_model.pk), ("missing", self.run.modelConfig_id)]:
-                with self.subTest(run_id=run_id), self.assertRaisesRegex(
-                    model_adapter.ModelProviderError, "model_dispatch_authority_denied",
-                ):
-                    model_adapter.run_model(run_id, config, {})
-            Session.objects.filter(pk=self.run.session_id).update(status="deleted", deletedAt=timezone.now())
-            with self.assertRaisesRegex(model_adapter.ModelProviderError, "model_dispatch_authority_denied"):
-                model_adapter.run_model(self.run.pk, self.run.modelConfig_id, {})
-            provider.assert_not_called()
+        for attempt in (replace(self.attempt, model_config_id=wrong_model.pk),
+                        replace(self.attempt, agent_run_id="missing")):
+            with self.subTest(attempt=attempt), self.assertRaisesRegex(ValueError, "model_authority_denied"):
+                reserve(attempt)
+        Session.objects.filter(pk=self.run.session_id).update(status="deleted", deletedAt=timezone.now())
+        with self.assertRaisesRegex(ValueError, "model_authority_denied"):
+            reserve(self.attempt)
         self.assertFalse(ModelRunLog.objects.exists())
 
     def test_invalid_counter_or_raw_error_does_not_create_a_receipt(self):
