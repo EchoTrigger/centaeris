@@ -11,17 +11,10 @@ services:
       WEB_ORIGIN: http://127.0.0.1:43108
     volumes:
       - ./scripts/workspace/platform-mcp-live-run.py:/app/scripts/workspace/platform-mcp-live-run.py:ro
-  runtime:
-    image: centaeris-platform-mcp-e2e-runtime:local
-    environment:
-      WORKSPACE_GENERAL_IMAGE: centaeris-platform-mcp-e2e-general:local
-  workspace-general:
-    image: centaeris-platform-mcp-e2e-general:local
+  chat-worker:
+    image: centaeris-platform-mcp-e2e-api:local
   document-processor:
     image: centaeris-platform-mcp-e2e-processor:local
-  worker:
-    image: centaeris-platform-mcp-e2e-worker:local
-    environment:
   material-worker:
     image: centaeris-platform-mcp-e2e-api:local
     environment:
