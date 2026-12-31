@@ -1,6 +1,7 @@
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { FrameTooLarge, maxFrameBytes, reply, runInput, type Reply, type Request } from './protocol.js';
+import { LocalExecution } from './local-execution.js';
 import { runAgent } from './runner.js';
 
 const command = z.discriminatedUnion('op', [
@@ -21,8 +22,10 @@ class WorkerChannel {
   reply?: (reply: Reply) => void;
   private tail = Promise.resolve();
 
-  exchange(id: string, request: Request, signal = this.signal) {
-    const result = this.tail.then(() => new Promise<Reply>((resolve, reject) => {
+  readonly local = new LocalExecution(this.signal);
+
+  private sendRequest(id: string, request: Request, signal: AbortSignal) {
+    return new Promise<Reply>((resolve, reject) => {
       if (signal.aborted && request.op !== 'settle') {
         reject(Error('Cancelled'));
         return;
@@ -33,7 +36,19 @@ class WorkerChannel {
         if (reply.ok) resolve(reply);
         else reject(Error('Request denied'));
       };
-    }));
+    });
+  }
+
+  exchange(id: string, request: Request, signal = this.signal) {
+    const result = this.tail.then(async () => {
+      const response = await this.sendRequest(id, request, signal);
+      if (!response.local) return response;
+      if (request.op !== 'beginTool') throw Error('Unexpected local grant');
+      const callId = request.callId;
+      const outcome = await this.local.perform(response.local, async () =>
+        (await this.sendRequest(id, { op: 'authorizeLocal', callId }, signal)).authorized === true);
+      return this.sendRequest(id, { op: 'finishLocal', callId, outcome }, signal);
+    });
     this.tail = result.then(() => {}, () => {});
     return result;
   }
@@ -49,7 +64,7 @@ try {
     if (message.op === 'run' && !current) {
       const run = new WorkerChannel();
       runs.set(id, run);
-      runAgent(message, (request, signal) => run.exchange(id, request, signal), run.signal).then(
+      runAgent(message, (request, signal) => run.exchange(id, request, signal), run.signal).finally(() => run.local.close()).then(
         () => send({ id, op: 'done', ok: true }),
         () => send({ id, op: 'done', ok: false }),
       ).finally(() => runs.delete(id));

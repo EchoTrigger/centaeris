@@ -150,6 +150,8 @@ async def run(node, tools):
     env = {k: v for k, v in os.environ.items() if k.upper() in {
         "PATH", "SYSTEMROOT", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
     }}
+    if settings.WORKSPACE_LOCAL_ROOT:
+        env["WORKSPACE_LOCAL_ROOT"] = settings.WORKSPACE_LOCAL_ROOT
     env.update(OPENAI_AGENTS_DONT_LOG_MODEL_DATA="1", OPENAI_AGENTS_DONT_LOG_TOOL_DATA="1")
     process = await asyncio.create_subprocess_exec(
         node, str(WORKER), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,

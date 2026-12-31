@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -162,6 +163,9 @@ WORKSPACE_EXECUTOR = os.environ.get("WORKSPACE_EXECUTOR", "runtime")
 if WORKSPACE_EXECUTOR not in {"runtime", "worker"}:
     raise RuntimeError("WORKSPACE_EXECUTOR must be runtime or worker")
 
+WORKSPACE_LOCAL_ROOT = os.environ.get("WORKSPACE_LOCAL_ROOT", "")
+if WORKSPACE_LOCAL_ROOT and not re.fullmatch(r"(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+", WORKSPACE_LOCAL_ROOT):
+    raise RuntimeError("WORKSPACE_LOCAL_ROOT must be an absolute Linux toolchain path")
 RUNTIME_URL = required_env("RUNTIME_URL")
 WEB_ORIGIN = required_env("WEB_ORIGIN")
 _extra_web_origins = os.environ.get("WEB_EXTRA_ORIGINS", "")

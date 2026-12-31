@@ -3,12 +3,26 @@ import asyncio
 import json
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from .management.commands import run_chat_worker as worker
 
 
 class ChatWorkerTests(IsolatedAsyncioTestCase):
+    async def test_worker_receives_only_configured_toolchain_and_no_host_secrets(self):
+        process = SimpleNamespace(returncode=0, wait=AsyncMock())
+        ambient = {"WORKSPACE_LOCAL_ROOT": "/untrusted", "DATABASE_URL": "private", "OPENAI_API_KEY": "private"}
+        for root in ("", "/opt/centaeris/local"):
+            with (self.subTest(root=root), patch.dict(worker.os.environ, ambient, clear=True),
+                  patch.object(worker.settings, "WORKSPACE_LOCAL_ROOT", root),
+                  patch.object(worker.asyncio, "create_subprocess_exec", return_value=process) as spawn,
+                  patch.object(worker.Supervisor, "serve", new_callable=AsyncMock)):
+                await worker.run("node", True)
+                env = spawn.await_args.kwargs["env"]
+                self.assertEqual(env.get("WORKSPACE_LOCAL_ROOT"), root or None)
+                self.assertNotIn("DATABASE_URL", env)
+                self.assertNotIn("OPENAI_API_KEY", env)
+
     async def test_lease_loss_during_retrieval_discards_the_late_result(self):
         lease = SimpleNamespace(token="held")
         inbox = asyncio.Queue()

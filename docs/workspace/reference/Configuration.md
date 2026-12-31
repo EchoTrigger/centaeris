@@ -482,6 +482,42 @@ settle the original request. A replacement worker resumes from recorded
 responses and tool results. If the outcome of a write is unknown, the
 worker looks up the original operation and never repeats the write.
 
+### On-demand local commands
+
+Leave `WORKSPACE_LOCAL_ROOT` unset to disable local tools. To enable
+them, set it on the Worker host to the absolute path of a trusted,
+read-only [toolchain](../../../scripts/workspace/local-compute/Srt.md).
+Use a dedicated, unprivileged Linux x86-64 account with a systemd user
+manager, delegated cgroup v2 CPU, memory and PID controllers, and
+unprivileged user namespaces. The chat Worker needs no Docker socket.
+Keep the Worker, its dependencies and the toolchain outside `/tmp` and
+outside locations writable by the account or guest.
+
+The Worker uses Anthropic sandbox-runtime with bubblewrap and seccomp.
+Commands share the Linux kernel. Use a separate compute host or VM for
+workloads that require an independent kernel boundary. The document
+processor retains its own isolation settings.
+
+A chat, a material search or a download can complete without a guest.
+`exec_command` starts one on first use. It has no external network,
+a private memory-backed workspace and the admitted CPU, memory and process
+limits. The workspace is capped by the smaller storage and workspace limit.
+The chat worker runs commands serially within a Run. It releases the guest
+when the Run ends. Only published files survive. To continue in a new
+Run, attach the saved version.
+
+A command can stage one authorized personal attachment as `input` plus
+its extension and publish one named output from the workspace root.
+The Worker pipe accepts up to 2 MiB each way for these files. Direct
+attachment delivery through `publish_artifact` keeps its existing limits.
+
+Local plugins use a static stdio MCP tool directory or a matching
+`PreToolUse` or `PostToolUse` handler for a local tool. Use self-contained
+Python or Bash scripts from the enabled package. Discovery never starts
+an untrusted process. The Worker checks the live MCP contract and asks
+the host to authorize the call again before execution. Denied or failed
+tools return control to the Agent. An unresolved write cannot be retried.
+
 ## Storage and concurrency
 
 - Compose shares one storage-root anchor between API/GC configuration and their
