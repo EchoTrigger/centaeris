@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -11,6 +12,32 @@ from unittest.mock import patch
 from compose import ROOT, ROLES, generate, source, write
 from package import daemon_reference, export_oci
 from verify import digest, verify
+
+
+class BuildTests(unittest.TestCase):
+    def test_default_build_renders_every_image_without_deployment_credentials(self):
+        sys.path.insert(0, str(ROOT / "scripts/workspace"))
+        try:
+            import build
+        finally:
+            sys.path.pop(0)
+        checked = []
+        run = subprocess.run
+        revision = "a" * 40
+
+        def verify(args, *, cwd, env, check):
+            self.assertEqual(args[-2], "build")
+            role = args[-1]
+            result = run([*args[:-2], "config", "--format", "json"], cwd=cwd, env=env,
+                         check=check, text=True, capture_output=True)
+            services = json.loads(result.stdout)["services"]
+            self.assertEqual(services[role]["build"]["labels"]["io.centaeris.source.revision"], revision)
+            checked.append(role)
+
+        with patch.object(sys, "argv", ["build.py"]), patch.object(build, "source_revision", return_value=revision), \
+                patch("subprocess.run", side_effect=verify):
+            build.main()
+        self.assertEqual(checked, list(ROLES))
 
 
 class DaemonReferenceTests(unittest.TestCase):

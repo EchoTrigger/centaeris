@@ -14,7 +14,6 @@ chmod 755 dist/rustfs-cli/rc
 cargo build --release --locked --manifest-path packages/workspace/installer/Cargo.toml
 node scripts/write-third-party-licenses.mjs dist/installer-licenses
 python3 scripts/workspace/distribution/test_distribution.py
-python3 -c 'from scripts.workspace.distribution.compose import template; print(template())' >dist/build.env
-python3 scripts/workspace/build.py --env-file dist/build.env
+python3 scripts/workspace/build.py
 python3 scripts/workspace/distribution/package.py
 python3 scripts/workspace/distribution/smoke.py
