@@ -54,15 +54,15 @@ def collect_workspace_snapshot_gc(cutoff, dry_run: bool, *, legacy_files_only=Fa
     report = _collect_purged_workspace_snapshot_gc(cutoff, dry_run, legacy_files_only=legacy_files_only)
     # The retired executor cannot attest to live roots. Retain every version
     # for surviving owners. Only a committed purge authorizes reclamation.
-    if settings.WORKSPACE_EXECUTOR == "worker":
-        return report
+    worker = settings.WORKSPACE_EXECUTOR == "worker"
     root = _local_storage_root()
     if root is not None:
-        from .workspace_snapshot_reachability_gc import collect_reachable_workspace_gc
-        collect_reachable_workspace_gc(root, cutoff, dry_run, report, legacy_files_only=legacy_files_only)
+        if not worker:
+            from .workspace_snapshot_reachability_gc import collect_reachable_workspace_gc
+            collect_reachable_workspace_gc(root, cutoff, dry_run, report, legacy_files_only=legacy_files_only)
         if not dry_run and not legacy_files_only:
             _settle_unlinked_claims(root, report)
-    if not legacy_files_only:
+    if not legacy_files_only and not worker:
         from .workspace_directory import collect_unregistered_directories
         collect_unregistered_directories(cutoff, dry_run, report)
     return report

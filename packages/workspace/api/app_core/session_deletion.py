@@ -59,6 +59,10 @@ def purge_worker_session_locked(session):
 
 
 def purge_session_runtime(session):
+    # Historical owners retain their data until their old execution tree can
+    # be accounted for. Never send them to an inactive service.
+    if settings.WORKSPACE_EXECUTOR == "worker":
+        raise RuntimeError("session_purge_requires_drained_runtime")
     try:
         receipt = request_json(
             "/internal/sessions/purge",

@@ -61,6 +61,7 @@ class _Subagent(_Receipt):
 
 def _worker_children(session, job_id):
     from .models import ChatChild
+    from .retired_sessions import historical_children
 
     rows = ChatChild.objects.select_related("parent").filter(
         parent__session=session, parent__workspace_id=session.workspace_id, parent__user_id=session.owner_id,
@@ -76,10 +77,14 @@ def _worker_children(session, job_id):
         }
 
     if job_id is None:
+        agents = [*historical_children(session, None), *(agent(item) for item in rows)]
         return {"schema": "workspace.session.subagents.v1", "sessionId": session.pk,
-                "agents": [agent(item) for item in rows]}
+                "agents": sorted(agents, key=lambda item: (item["createdAtMs"], item["runtimeJobId"]))}
     task = rows.filter(pk=job_id).first()
     if task is None:
+        previous = historical_children(session, job_id)
+        if previous:
+            return previous
         raise LookupError("session_subagent_not_found")
     messages = []
     for role, content, at in (("user", task.prompt, task.created_at), ("assistant", task.result, task.updated_at)):
@@ -93,7 +98,12 @@ def _worker_children(session, job_id):
 
 def read_session_subagents(session, runtime_job_id: str | None = None) -> dict:
     if settings.WORKSPACE_EXECUTOR == "worker":
-        return _worker_children(session, runtime_job_id)
+        result = _worker_children(session, runtime_job_id)
+        try:
+            (_Subagent if runtime_job_id is not None else _Subagents).model_validate(result)
+        except ValidationError as error:
+            raise RuntimeError("session_subagent_response_invalid") from error
+        return result
     detail = runtime_job_id is not None
     body = {
         "schema": "runtime.session.subagent.read.v1" if detail else "runtime.session.subagents.read.v1",

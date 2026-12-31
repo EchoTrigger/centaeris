@@ -1,5 +1,7 @@
 """Cut over a PostgreSQL database without starting its previous executors."""
+import hashlib
 from io import StringIO
+import json
 from unittest.mock import patch
 
 from django.core.management import call_command
@@ -8,7 +10,7 @@ from django.db import IntegrityError, connection, transaction
 from django.test import TestCase, override_settings
 
 from .agent_run_authorization_factory import create_agent_run_authorization
-from .models import AgentRun, AgentRunEnvironmentRelease
+from .models import AgentRun, AgentRunEnvironmentRelease, ModelRunLog, Session
 from .platform_reconciler import main
 from .runtime_client import TranscriptRuntimeError
 from .runtime_schema_test_helpers import isolate_runtime_schema
@@ -109,6 +111,13 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
                 prepare()
             cursor.execute("INSERT INTO runtime.agent_run_cleanup_receipts VALUES (%s,NULL,%s,1,%s,true,false)",
                            [run.pk, run.environment_id, run.authorization.digest])
+            receipt = ModelRunLog.objects.create(agentRunId=run.pk, modelConfig=self.model, status="pending")
+            with self.assertRaisesRegex(CommandError, "modelCalls=1"):
+                prepare()
+            receipt.refresh_from_db()
+            self.assertEqual(receipt.status, "pending")
+            ModelRunLog.objects.filter(pk=receipt.pk).update(status="success", promptTokens=8,
+                                                            completionTokens=2, totalTokens=12)
             before = list(run.events.order_by("sequence").values())
             for _ in range(2):
                 self.assertEqual(prepare(), "workspace_worker_ready")
@@ -118,6 +127,8 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
                     cursor.execute(sql)
             cursor.execute("SELECT * FROM runtime.runtime_jobs")
             self.assertEqual(cursor.fetchall(), [("old", "succeeded", None, None)])
+        receipt.refresh_from_db()
+        self.assertEqual((receipt.promptTokens, receipt.completionTokens, receipt.totalTokens), (8, 2, 12))
         self.assertEqual(list(run.events.order_by("sequence").values()), before)
         path = f"/api/sessions/{session.pk}/transcript"
         with patch("app_core.runtime_client._request_transcript_read", side_effect=AssertionError("old executor")):
@@ -131,6 +142,85 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
             with self.assertRaisesRegex(CommandError, "history=1"):
                 prepare()
             self.assertEqual(self.client.get(path).status_code, 409)
+
+    def test_historical_child_scope_content_and_retention(self):
+        session = create_session(workspace=self.workspace, owner=self.user)
+        run = AgentRun.objects.create(workspace=self.workspace, session=session, user=self.user,
+                                      modelConfig=self.model, prompt="before", status="running")
+        create_agent_run_authorization(run, image_digest="sha256:" + "a" * 64)
+        append_locked(run,
+            ("agent_run_started", {"userObjective": run.prompt}),
+            ("user_message", {"messageId": "before", "text": run.prompt}),
+            ("assistant_message", {"messageId": "answer", "modelMarkdown": "ok", "status": "done"}),
+            ("agent_run_completed", {"doneReason": "finalized"}))
+        project_committed_agent_run(run, expected_status="completed")
+        AgentRunEnvironmentRelease.objects.create(
+            agent_run=run, environment=run.environment, controller_epoch=1,
+            controller_lease_digest="sha256:" + "0" * 64, authorization_digest=run.authorization.digest,
+        )
+        packet = {
+            "run_context": {"sessionId": session.pk, "branchId": "child", "turnId": "first",
+                            "parentTurnId": run.turn_id, "parentAgentRef": {"agentRunId": run.pk},
+                            "agentRef": {"agentId": "agent"}},
+            "task_brief": {"objective": "Inspect"},
+        }
+        metadata = {"schema": "agent_tool_work_packet_v1", "sessionId": session.pk, "parentTurnId": run.turn_id,
+                    "childTurnId": "first", "childSessionId": "child", "subagentId": "agent",
+                    "runtimeJobId": "subagent.run:old", "toolCallId": "tool"}
+        with connection.cursor() as cursor:
+            cursor.execute(_RUNTIME)
+            cursor.execute("""
+                ALTER TABLE runtime.runtime_jobs ADD session_id text, ADD job_kind text,
+                    ADD payload_ref text, ADD branch_id text, ADD created_at_ms bigint, ADD updated_at_ms bigint;
+                CREATE TABLE runtime.subagent_job_bindings(job_id text, parent_agent_run_id text, child_session_id text);
+                CREATE TABLE runtime.external_context_objects(object_id text, schema_version text, object_kind text,
+                    source_provider_id text, source_tool_name text, content text, metadata_json text);
+                CREATE TABLE runtime.session_message_history_heads(session_id text, message_id text, position bigint,
+                    current_record_id text, is_original_user_request boolean, retired boolean);
+                CREATE TABLE runtime.session_message_history_entries(session_id text, record_id text, entry_json text);
+            """)
+            cursor.execute("INSERT INTO runtime.agent_run_cleanup_receipts VALUES (%s,NULL,%s,1,%s,true,false)",
+                           [run.pk, run.environment_id, run.authorization.digest])
+            cursor.execute("INSERT INTO runtime.runtime_jobs VALUES ('subagent.run:old','succeeded',NULL,NULL,"
+                           "%s,'subagent.run','packet',%s,1,2)", [session.pk, run.turn_id])
+            cursor.execute("INSERT INTO runtime.subagent_job_bindings VALUES ('subagent.run:old',%s,'child')", [run.pk])
+            cursor.execute("INSERT INTO runtime.external_context_objects VALUES ('packet','external_context.v1',"
+                           "'subagent_work_packet','centaeris.core','spawn_agent',%s,%s)",
+                           [json.dumps(packet), json.dumps(metadata)])
+            for pos, (role, msg, text) in enumerate((
+                    ("User", "msg:child:first:driver_user", "Inspect"), ("System", "system", "private"),
+                    ("Assistant", "answer", "Result"), ("User", "msg:child:other:driver_user", "other"),
+                    ("Assistant", "other-answer", "Other result")), 1):
+                meta = {"message_semantic_kind": "user_request"} if role == "User" else {}
+                original = {"message_id": msg, "created_at_ms": pos, "role": role, "content": text, "metadata": meta}
+                semantics = {"kind": "plain"}
+                wire = json.dumps([original, semantics], sort_keys=True, separators=(",", ":"))
+                ref = "sha256:" + hashlib.sha256(b"centaeris.session_history_entry.v1\x00" + wire.encode()).hexdigest()
+                entry = {"recordId": ref, "modelSemantics": semantics,
+                         "message": {"messageId": msg, "role": role, "content": text, "createdAtMs": pos, "metadata": meta}}
+                cursor.execute("INSERT INTO runtime.session_message_history_heads VALUES ('child',%s,%s,%s,%s,false)",
+                               [msg, pos, ref, role == "User"])
+                cursor.execute("INSERT INTO runtime.session_message_history_entries VALUES ('child',%s,%s)",
+                               [ref, json.dumps(entry)])
+            self.assertEqual(prepare(), "workspace_worker_ready")
+            base = f"/api/sessions/{session.pk}"
+            listing = base + "/subagents"
+            detail = listing + "/subagent.run%3Aold"
+            self.assertEqual(self.client.get(listing).json()["agents"][0]["prompt"], "Inspect")
+            result = self.client.get(detail)
+            self.assertEqual(result.status_code, 200, result.content)
+            self.assertEqual([m["content"] for m in result.json()["messages"]], ["Inspect", "Result"])
+            cursor.execute("UPDATE runtime.session_message_history_entries "
+                           "SET entry_json=replace(entry_json,'Result','tampered')")
+            self.assertEqual(self.client.get(detail).status_code, 503)
+            cursor.execute("UPDATE runtime.subagent_job_bindings SET child_session_id='other'")
+            self.assertEqual(self.client.get(listing).status_code, 503)
+            with self.assertLogs("app_core.http.workspaces", level="ERROR"), patch(
+                    "app_core.session_deletion.request_json") as old:
+                self.assertEqual(self.client.delete(base).status_code, 503)
+                old.assert_not_called()
+            self.assertIsNone(Session.objects.get(pk=session.pk).purgedAt)
+            self.assertEqual(run.events.count(), 4)
 
     async def test_stale_generation_never_opens_a_legacy_stream(self):
         with patch("app_core.transcript_content_relay.create_transcript_content_client") as legacy:

@@ -10,8 +10,9 @@ from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
 
 from app_core.models import (
-    AgentRun, EnvironmentMaintenanceOperation, SessionEnvironment, WorkspaceSnapshotUpload,
+    AgentRun, EnvironmentMaintenanceOperation, ModelRunLog, SessionEnvironment, WorkspaceSnapshotUpload,
 )
+from app_core.retired_sessions import FENCE, UNRELEASED, fence_state
 from app_core.workspace_chat import sealed_chat_history
 from app_core.workspace_run_lease import _admitted
 
@@ -19,7 +20,6 @@ from app_core.workspace_run_lease import _admitted
 _TERMINAL = ("completed", "failed", "cancelled")
 _DRAINED = ("status IN ('succeeded','failed','dead_lettered','cancelled') "
             "AND lease_owner IS NULL AND lease_expires_at_ms IS NULL")
-_FENCE = "workspace_runtime_jobs_retired"
 
 
 def _count(cursor, query):
@@ -59,28 +59,15 @@ def _legacy_checks(cursor):
                           WHERE t.allocation_execution_id=i.execution_id AND t.instance_id=i.instance_id
                             AND t.environment_id=i.environment_id AND t.state='destroyed')
             )"""),
-        "releases": _count(cursor, """
-            public.app_core_agentrun r
-            WHERE r.allocation_state='legacy' AND r."preAdmissionCancelledAt" IS NULL
-              AND NOT EXISTS(
-                SELECT FROM runtime.agent_run_cleanup_receipts c
-                JOIN public.app_core_agentrunenvironmentrelease p
-                  ON p.agent_run_id=c.agent_run_id AND p.environment_id=c.environment_id
-                  AND p.authorization_digest=c.authorization_digest AND p.controller_epoch>=c.controller_epoch
-                JOIN public.app_core_agentrunauthorization g
-                  ON g.agent_run_id=c.agent_run_id AND g.digest=c.authorization_digest
-                WHERE c.agent_run_id=r.id AND c.environment_id=r.environment_id AND c.cleanup_complete
-            )"""),
+        "releases": _count(cursor, UNRELEASED),
     }
 
 
 def _fence(cursor):
-    cursor.execute("SELECT convalidated FROM pg_constraint "
-                   "WHERE conrelid='runtime.runtime_jobs'::regclass AND conname=%s", [_FENCE])
-    existing = cursor.fetchone()
+    existing = fence_state(cursor)
     if existing is None:
-        cursor.execute(f"ALTER TABLE runtime.runtime_jobs ADD CONSTRAINT {_FENCE} CHECK ({_DRAINED})")
-    elif not existing[0]:
+        cursor.execute(f"ALTER TABLE runtime.runtime_jobs ADD CONSTRAINT {FENCE} CHECK ({_DRAINED})")
+    elif not existing:
         raise CommandError("workspace_worker_invalid_runtime_fence")
 
 
@@ -101,6 +88,7 @@ class Command(BaseCommand):
                 "runs": AgentRun.objects.exclude(status__in=_TERMINAL).exclude(
                     pk__in=_admitted(cancelling=True),
                 ).count(),
+                "modelCalls": ModelRunLog.objects.filter(status="pending", agentRunId__in=old).count(),
                 "controllers": SessionEnvironment.objects.filter(controller_released=False).count(),
                 "maintenance": EnvironmentMaintenanceOperation.objects.filter(state="active").count(),
                 "uploads": WorkspaceSnapshotUpload.objects.filter(state__in=("streaming", "staged")).count(),
