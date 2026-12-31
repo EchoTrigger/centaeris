@@ -1,5 +1,8 @@
 # Session environments
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/development/SessionEnvironments.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 Every Session has a stable logical environment. Each AgentRun captures that
 environment; child work Sessions receive their own. The environment is the
 execution context, and an AgentRun is one use of it. `perRun` and `retained`
@@ -108,7 +111,7 @@ its accepted Jobs. Missing or failed collection is `notObserved`; nested phase
 intervals must not be added together. These timings explain delays independently
 of the sustained physical-concurrency acceptance gate.
 
-The native [host supervisor](../../packages/workspace/executor/deploy/README.md)
+The native [host supervisor](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/packages/workspace/executor/deploy/README.md)
 owns process launch, task journals and output. It attests the Docker/runc target,
 runs commands with the profile's identity and security configuration, and
 loads fixed helpers from a protected root-owned installation path and seals

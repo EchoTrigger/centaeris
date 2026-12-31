@@ -1,5 +1,8 @@
 # Benchmark execution through Session environments
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/architecture/BenchmarkExecution.md).
+> For current setup and contracts, use the [Workspace documentation](../../README.md).
+
 Harbor uses the same Session environment as ordinary Workspace execution. An
 immutable `runtime.environment_profile.v1` selects the image digest,
 `workspaceRoot`, numeric `user`, `network` and resource declarations. A task image
@@ -19,7 +22,7 @@ incarnation, OCI security settings and cgroup membership before launching work.
 Commands, filesystem transfers, hooks and MCP use its common task protocol.
 The reviewed static helper is launched from a sealed descriptor. Workloads have
 no host control socket, journal, Docker socket or writable host cgroup mount.
-See [supervisor installation](../../../packages/workspace/executor/deploy/README.md).
+See [supervisor installation](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/packages/workspace/executor/deploy/README.md).
 
 Docker enforces CPU, memory and PID limits. `workspaceBytes` declares the workspace
 capacity used by admission and bounds expanded file, input and recovery data.
@@ -72,7 +75,7 @@ the Run's own task scope before verification takes the controller.
 Filesystem transfers use a bounded length-prefixed metadata header followed by
 raw bytes. The receiver checks the declared length and SHA-256 before publishing
 a file or result. Large verifier artifacts do not expand into JSON byte arrays.
-See the [controller guide](../../../scripts/harbor/workspace-benchmark.md) for
+See the [controller guide](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/scripts/harbor/workspace-benchmark.md) for
 task selection, image locking and native verifier evidence.
 
 ## Runtime backends
