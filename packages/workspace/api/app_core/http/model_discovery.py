@@ -13,7 +13,7 @@ from pydantic import Field
 from app_core.credentials import CredentialDecryptionError, decrypt_credential_secret
 from app_core.identity import locked_actor
 from app_core.model_access_admin import AccessError, save_model_access
-from app_core.model_adapter import ModelProviderError, credential_for_provider
+from app_core.model_adapter.common import ModelProviderError, credential_for_provider
 from app_core.model_background import discover_models
 from app_core.models import (
     MODEL_API_IDS, ModelConfig, ModelEndpointValidationError, ModelProvider,

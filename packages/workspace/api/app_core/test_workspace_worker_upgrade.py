@@ -56,6 +56,11 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
     def test_fresh_install_and_pending_worker_survive_retry(self):
         self.assertEqual(prepare(), "workspace_worker_ready")
         receipt = self.post().json()
+        queued = AgentRun.objects.get(pk=receipt["agentRunId"])
+        self.assertEqual(queued.allocation_state, "neverAllocated")
+        self.assertEqual(queued.status, "queued")
+        self.assertEqual(self.post().json(), receipt)
+        self.assertEqual(AgentRun.objects.filter(session=queued.session).count(), 1)
         self.assertEqual(prepare(), "workspace_worker_ready")
         with connection.cursor() as cursor:
             cursor.execute("SELECT to_regnamespace('runtime')")

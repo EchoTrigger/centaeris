@@ -61,10 +61,6 @@ from app_core.plugin_inspection import request_workspace_hook_catalog
 from app_core.workspace_skills import request_workspace_skill_catalog, request_workspace_skill_detail
 from app_core.transcript_validation import TranscriptRuntimeError
 from app_core.chat_inputs import respond, supplement
-from app_core.runtime_client import (
-    request_execution_profile,
-    schedule_agent_run_lifecycle,
-)
 from app_core.session_event import (
     committed_session_terminal_state,
     project_committed_agent_run,
@@ -1347,15 +1343,14 @@ def _message_selection(request, workspace, payload, grant):
 
 
 def _accept_session_message(request, membership, session, payload, prompt, attachment_refs,
-                            execution_profile, digest, *, grant):
+                            digest, *, grant):
     """Accept a message in the caller's transaction after authority/session locks."""
     workspace = membership.workspace
     model, thinking_mode, shared_source_ids = _message_selection(request, workspace, payload, grant)
     if not can_select_shared_sources(membership, shared_source_ids):
         raise AgentSessionCreationError(404, "source_not_found")
-    local_admission = settings.WORKSPACE_EXECUTOR == "worker"
     agent_run = AgentRun.objects.create(
-        allocation_state="neverAllocated" if local_admission else "legacy",
+        allocation_state="neverAllocated",
         workspace=workspace,
         session=session,
         user=request.user,
@@ -1372,7 +1367,7 @@ def _accept_session_message(request, membership, session, payload, prompt, attac
     create_agent_run_authorization(
         agent_run,
         message_asset_refs=attachment_refs,
-        image_digest=None if local_admission else execution_profile["imageDigest"],
+        image_digest=None,
         personal_library=True,
         shared_source_ids=shared_source_ids,
     )
@@ -1397,19 +1392,6 @@ def _accept_session_message(request, membership, session, payload, prompt, attac
         from app_core.session_titles import enqueue_session_title
         enqueue_session_title(session, agent_run)
     return agent_run, receipt
-
-
-def _schedule_accepted_agent_run(agent_run):
-    try:
-        schedule_agent_run_lifecycle(agent_run)
-    except Exception:
-        logger.exception(
-            "Workspace AgentRun lifecycle scheduling is pending reconciliation",
-            extra={"agentRunId": agent_run.id},
-        )
-        AgentRun.objects.filter(id=agent_run.id, status="queued").update(
-            transitionReason="agent_run_lifecycle_schedule_pending"
-        )
 
 
 MESSAGE_FORM_REQUIRED_FIELDS = ("operationId",)
@@ -1524,14 +1506,7 @@ def create_session_message(
         _message_selection(request, workspace, payload, grant)
     except AgentSessionCreationError as error:
         return Status(error.status, {"error": error.code})
-    execution_profile = None
-    if settings.WORKSPACE_EXECUTOR == "runtime":
-        try:
-            execution_profile = request_execution_profile()
-        except RuntimeError:
-            logger.exception("Runtime execution profile is unavailable")
-            return Status(503, {"error": "runtime_execution_profile_unavailable"})
-    elif grant is not None:
+    if grant is not None:
         return Status(403, {"error": "delegation_scope_forbidden"})
     stored = []
     if uploads:
@@ -1602,12 +1577,11 @@ def create_session_message(
                     return Status(404, {"error": "session_not_found"})
                 if session.purgeRequestedAt is not None:
                     return Status(409, {"error": "session_delete_pending"})
-                if settings.WORKSPACE_EXECUTOR == "worker":
-                    from app_core.workspace_run_lease import cancel_revoked_workspace_runs
-                    try:
-                        cancel_revoked_workspace_runs(session)
-                    except (RuntimeError, DatabaseError) as error:
-                        raise AgentSessionCreationError(503, "agent_run_cancel_unavailable") from error
+                from app_core.workspace_run_lease import cancel_revoked_workspace_runs
+                try:
+                    cancel_revoked_workspace_runs(session)
+                except (RuntimeError, DatabaseError) as error:
+                    raise AgentSessionCreationError(503, "agent_run_cancel_unavailable") from error
                 if session.agent_runs.filter(status__in={"queued", "running"}).exists():
                     return Status(409, {"error": "session_has_active_agent_run"})
                 # Cleanup publishes the final workspace under this same Session
@@ -1621,11 +1595,10 @@ def create_session_message(
                     return Status(409, {"error": "session_workspace_preservation_blocked"})
                 if pending_preservation.exists():
                     return Status(409, {"error": "session_workspace_preservation_pending"})
-                if settings.WORKSPACE_EXECUTOR == "worker":
-                    if payload.tail_action is not None:
-                        return Status(409, {"error": "chat_input_unsupported"})
-                    if not sealed_chat_history(session.pk):
-                        return Status(409, {"error": "chat_history_unsupported"})
+                if payload.tail_action is not None:
+                    return Status(409, {"error": "chat_input_unsupported"})
+                if not sealed_chat_history(session.pk):
+                    return Status(409, {"error": "chat_history_unsupported"})
                 linked_attachment_refs = set(
                     session.assetLinks.filter(id__in=attachment_refs).values_list(
                         "id",
@@ -1636,7 +1609,7 @@ def create_session_message(
                     return Status(403, {"error": "attachment_not_accessible"})
             agent_run, receipt = _accept_session_message(
                 request, membership, session, payload, prompt, attachment_refs,
-                execution_profile, digest, grant=grant,
+                digest, grant=grant,
             )
     except AcceptedOperationReplay as replay:
         _delete_stored_upload_batch(stored)
@@ -1657,8 +1630,6 @@ def create_session_message(
         except RuntimeError as cleanup_error:
             raise cleanup_error from database_error
         raise
-    if agent_run.allocation_state == "legacy":
-        _schedule_accepted_agent_run(agent_run)
     return Status(
         202,
         serialize_operation(receipt),

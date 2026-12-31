@@ -9,7 +9,6 @@ from app_core.http.login_sessions import router as login_sessions_router
 from app_core.http.installation import router as installation_router
 from app_core.http.federation import router as federation_router
 from app_core.http.sso import router as sso_router
-from app_core.http.assistant_connectors import internal_router as internal_assistant_connectors_router
 from app_core.http.artifacts import router as artifacts_router
 from app_core.http.chat_policy import router as chat_policy_router
 from app_core.http.feature_access import router as feature_access_router
@@ -18,11 +17,7 @@ from app_core.http.citations import router as citations_router
 from app_core.http.downloads import router as downloads_router
 from app_core.http.errors import install_error_handlers
 from app_core.http.health import router as health_router
-from app_core.http.environment_profiles import router as environment_profiles_router
-from app_core.http.internal import router as internal_router
-from app_core.http.material_inputs import router as material_inputs_router
-from app_core.http.internal_model import router as internal_model_router
-from app_core.http.jobs import router as jobs_router
+from app_core.http.material_processor import router as processor_router
 from app_core.http.library import router as library_router
 from app_core.http.sources import router as sources_router
 from app_core.http.streaming import router as streaming_router
@@ -36,7 +31,6 @@ from app_core.http.session_subagents import router as session_subagents_router
 from app_core.http.workspace_profile import router as workspace_profile_router
 from app_core.http.workspace_resources import plugin_upload_router
 from app_core.http.environment_settings import router as environment_settings_router
-from app_core.http.environment_maintenance import router as environment_maintenance_router
 
 
 api = NinjaAPI(
@@ -56,7 +50,6 @@ api.add_router("/api", installation_router)
 api.add_router("/api", business_apps_router)
 api.add_router("/api", sso_router)
 api.add_router("/api", federation_router)
-api.add_router("/api", jobs_router)
 api.add_router("/api", plugin_upload_router)
 api.add_router("/api", workspaces_router)
 api.add_router("/api", session_subagents_router)
@@ -76,12 +69,7 @@ api.add_router("/api", office_preview_router)
 api.add_router("/api", streaming_router)
 api.add_router("/api", presentation_router)
 api.add_router("/api", trash_router)
-api.add_router("/internal", internal_router)
-api.add_router("/internal", material_inputs_router)
-api.add_router("/internal", environment_profiles_router)
-api.add_router("/internal", environment_maintenance_router)
-api.add_router("/internal", internal_model_router)
-api.add_router("/internal", internal_assistant_connectors_router)
+api.add_router("/internal", processor_router)
 
 from app_core.http.workspace_resources import router as workspace_resources_router
 api.add_router("/api", workspace_resources_router)

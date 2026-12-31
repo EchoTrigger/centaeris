@@ -8,10 +8,10 @@ from pydantic import Field
 
 from app_core.model_access_admin import AccessError, locked_access, save_model_access
 from app_core.model_background import diagnose
-from app_core.model_adapter import (
+from app_core.credentials import encrypt_credential_secret
+from app_core.model_adapter.common import (
     ModelProviderError,
     credential_for_provider,
-    encrypt_credential_secret,
     safe_model_error_reason,
 )
 from app_core.models import (
