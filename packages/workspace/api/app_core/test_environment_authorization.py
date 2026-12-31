@@ -2,9 +2,9 @@ import copy
 import json
 from pathlib import Path
 
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TransactionTestCase
 
-from .test_hosted_operations import OperationFixture
+from .test_execution_publication_fencing import ExecutionPublicationFixture
 
 
 class EnvironmentAuthorizationContractTests(SimpleTestCase):
@@ -26,34 +26,37 @@ class EnvironmentAuthorizationContractTests(SimpleTestCase):
                 sign_environment_authorization(missing, "test-key")
 
 
-class EnvironmentAuthorizationAdmissionTests(OperationFixture, TestCase):
-    def test_start_binds_the_fixed_environment_without_rewriting_original_grant(self):
-        from .models import AgentRun
-        from .testing import fenced_start_fixture
-        from .environment_lifecycle import controller_lease_digest
+class EnvironmentAuthorizationAdmissionTests(ExecutionPublicationFixture, TransactionTestCase):
+    serialized_rollback = True
+
+    def test_historical_environment_is_bound_without_rewriting_the_original_grant(self):
+        from .environment_authorization import build_environment_authorization
+        from .environment_lifecycle import acquire_environment_controller, controller_lease_digest
+        from .testing import create_session
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
-        result = self.post().json()
-        run = AgentRun.objects.get(pk=result["agentRunId"])
-        original = copy.deepcopy((run.authorization.payload, run.authorization.digest, run.authorization.signature))
-        first = fenced_start_fixture(run)
-        self.assertEqual(first["schema"], "workspace.agent_run.start.v1")
-        binding = first["environmentAuthorization"]["payload"]
-        self.assertEqual(binding, {"schema": "workspace.environment_authorization.v1",
+
+        run = self.run
+        original = copy.deepcopy((self.authorization.payload, self.authorization.digest, self.authorization.signature))
+        authority = acquire_environment_controller(run.pk, self.owner)
+        run.refresh_from_db()
+        first = build_environment_authorization(run, self.authorization, authority)
+        self.assertEqual(first["payload"], {
+            "schema": "workspace.environment_authorization.v1",
             "environmentId": run.environment_id, "sessionId": run.session_id,
-            "agentRunId": run.pk, "agentRunAuthorizationDigest": run.authorization.digest,
+            "agentRunId": run.pk, "agentRunAuthorizationDigest": self.authorization.digest,
             "executionMode": "perRun", "controllerId": run.pk,
-            "controllerEpoch": run.environment.controller_epoch, "controllerPurpose": 'execute',
-            "controllerLeaseDigest": controller_lease_digest(
-                run.environment.controller_lease_owner)})
+            "controllerEpoch": run.environment.controller_epoch, "controllerPurpose": "execute",
+            "controllerLeaseDigest": controller_lease_digest(self.owner),
+        })
         with CaptureQueriesContext(connection) as queries:
-            self.assertEqual(fenced_start_fixture(run), first)
+            run.refresh_from_db()
+            self.assertEqual(build_environment_authorization(run, self.authorization, authority), first)
         self.assertTrue(queries)
-        self.assertTrue(all(query["sql"].lstrip().upper().startswith("SELECT") for query in queries),
-                        "rebuilding an execution authorization must remain read-only")
-        run.authorization.refresh_from_db()
-        self.assertEqual((run.authorization.payload, run.authorization.digest, run.authorization.signature), original)
-        foreign = AgentRun.objects.get(pk=self.post(operationId="foreign-submit").json()["agentRunId"])
-        run.environment = foreign.environment
-        with self.assertRaises((ValueError, RuntimeError)):
-            fenced_start_fixture(run)
+        self.assertTrue(all(query["sql"].lstrip().upper().startswith("SELECT") for query in queries))
+        self.authorization.refresh_from_db()
+        self.assertEqual((self.authorization.payload, self.authorization.digest, self.authorization.signature), original)
+        foreign = create_session(workspace=self.workspace, owner=self.user)
+        run.environment = foreign.current_environment
+        with self.assertRaisesMessage(ValueError, "environment_controller_authorization_binding_invalid"):
+            build_environment_authorization(run, self.authorization, authority)
