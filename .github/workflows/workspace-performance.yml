@@ -5,36 +5,26 @@ on:
   pull_request:
     paths:
       - .github/workflows/workspace-performance.yml
-      - scripts/workspace/core-source*.mjs
-      - scripts/workspace/rust-toolchain.test.mjs
-      - Cargo.lock
-      - Cargo.toml
-      - rust-toolchain.toml
-      - docs/workspace/eval/fixtures/performance-repair-v1.json
-      - packages/cli/runtime/src/message_log.rs
-      - packages/cli/runtime/src/message_log/**
-      - packages/core/src/session/observation_log.rs
-      - packages/workspace/runtime/Cargo.toml
-      - packages/workspace/runtime/src/postgres_store.rs
-      - packages/workspace/runtime/src/postgres_store/**
+      - perf/**
+      - packages/workspace/api/app_core/model_usage.py
+      - packages/workspace/api/app_core/models.py
+      - packages/workspace/api/app_core/workspace_chat.py
+      - packages/workspace/api/app_core/migrations/**
+      - packages/workspace/postgres/Dockerfile
+      - uv.lock
       - scripts/workspace/performance-eval*.mjs
   push:
     branches:
       - main
     paths:
       - .github/workflows/workspace-performance.yml
-      - scripts/workspace/core-source*.mjs
-      - scripts/workspace/rust-toolchain.test.mjs
-      - Cargo.lock
-      - Cargo.toml
-      - rust-toolchain.toml
-      - docs/workspace/eval/fixtures/performance-repair-v1.json
-      - packages/cli/runtime/src/message_log.rs
-      - packages/cli/runtime/src/message_log/**
-      - packages/core/src/session/observation_log.rs
-      - packages/workspace/runtime/Cargo.toml
-      - packages/workspace/runtime/src/postgres_store.rs
-      - packages/workspace/runtime/src/postgres_store/**
+      - perf/**
+      - packages/workspace/api/app_core/model_usage.py
+      - packages/workspace/api/app_core/models.py
+      - packages/workspace/api/app_core/workspace_chat.py
+      - packages/workspace/api/app_core/migrations/**
+      - packages/workspace/postgres/Dockerfile
+      - uv.lock
       - scripts/workspace/performance-eval*.mjs
 
 permissions:
@@ -60,12 +50,37 @@ jobs:
         with:
           node-version: 22.21.0
 
-      - name: Install pinned Rust toolchain
-        shell: bash
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: 3.12.10
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: 0.11.6
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Check historical measurement contracts
+        run: node --test scripts/workspace/performance-eval-artifact.test.mjs
+      - name: Start PostgreSQL with the search extension
         run: |
-          rustup show active-toolchain
-          node --test scripts/workspace/rust-toolchain.test.mjs
-
-      - name: Run observation storage evaluation
-        shell: bash
-        run: node scripts/workspace/performance-eval.mjs
+          docker build -t centaeris-postgres:ci -f packages/workspace/postgres/Dockerfile .
+          docker run --detach --name postgres-test -p 127.0.0.1:55432:5432 \
+            -e POSTGRES_DB=centaeris -e POSTGRES_USER=centaeris -e POSTGRES_PASSWORD=centaeris \
+            centaeris-postgres:ci
+          for attempt in {1..30}; do
+            if docker exec postgres-test pg_isready -h 127.0.0.1 -U centaeris -d centaeris; then exit 0; fi
+            sleep 1
+          done
+          docker logs postgres-test
+          exit 1
+      - name: Check PostgreSQL response and receipt growth after replay
+        env:
+          CENTAERIS_ALLOW_POSTGRES_TEST_RESET: "1"
+          TEST_POSTGRES_HOST: 127.0.0.1
+        run: uv run --frozen --package api python -B perf/harness/observation_storage.py --output "$RUNNER_TEMP/growth.json"
+      - name: Save measured storage and SQL counts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: workspace-postgres-growth
+          path: ${{ runner.temp }}/growth.json
+          if-no-files-found: warn
