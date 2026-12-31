@@ -41,20 +41,7 @@ def smoke(folder):
                                        text=True, timeout=360).strip()
 
     def check_chat_worker():
-        compose("exec", "-T", "chat-worker", "python", "-c", """
-from pathlib import Path
-import time
-
-for _ in range(20):
-    for proc in Path("/proc").glob("[0-9]*/comm"):
-        try:
-            if proc.read_text().strip() == "node":
-                raise SystemExit(0)
-        except FileNotFoundError:
-            continue
-    time.sleep(1)
-raise SystemExit("No chat worker process after first installation")
-""")
+        compose("exec", "-T", "chat-worker", "python", "/app/scripts/workspace/distribution/check_chat_worker.py")
 
     cookies = str(folder / "cookies")
     origin = "http://localhost:6767"
