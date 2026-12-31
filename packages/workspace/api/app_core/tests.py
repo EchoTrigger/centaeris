@@ -1,19 +1,13 @@
 import hashlib
-import asyncio
 import io
 import json
-import shutil
 import tempfile
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import patch
 
-import httpx
 from asgiref.sync import async_to_sync
 from botocore.exceptions import EndpointConnectionError
-from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.core.files.storage import FileSystemStorage, default_storage
@@ -31,7 +25,8 @@ from .assets import (
     source_object_is_granted,
     tombstone_stored_object,
 )
-from .artifact_storage import ArtifactLocator, ArtifactObjectMissing
+from .artifact_storage import ArtifactLocator, ArtifactObjectMissing, ArtifactStorageIntegrityError
+from .artifact_publish import ArtifactPublishError, publish_input_artifact
 from .artifact_storage_test_fixtures import install_artifact_client
 from .http.serialization import serialize_artifact as serializeArtifact
 from .http.serialization import serialize_session
@@ -84,13 +79,18 @@ from .runtime_contract import (
     authorization_signature,
     validate_agent_run_authorization_payload,
 )
-from .deferred_input import resolve_deferred_input
+from .deferred_input import DeferredInputBindingError, resolve_deferred_input, resolved_input_storage
+from .supplement_inputs import verified_copy
 from .agent_run_authorization_factory import (
     create_agent_run_authorization as create_agent_run_authorization_with_image,
 )
 from .chat_dispatch import ChatDispatch
 from .test_quota_dispatch import create_model
-from .workspace_run_lease import claim_workspace_run
+from .test_input_publication import CALL, DATA, InputPublicationFixture
+from .workspace_chat import append_locked
+from .workspace_run_lease import cancel_workspace_run, claim_workspace_run, guard_workspace_run
+from .transcript_validation import TranscriptRuntimeError
+from .chat_inputs import queued, recheck_inputs, supplement
 from .session_event import (
     project_committed_agent_run,
     rebuild_agent_run_citation_projection,
@@ -216,7 +216,8 @@ def append_session_records(agent_run, items) -> None:
 
 
 def plugin_projection_fixture(test, name, resources, *, workspace=None):
-    """Read real shared or workspace package metadata; mock only Runtime inspection."""
+    """Produce a package with verified declarations and a matching tree digest."""
+    from .plugin_tree import measure_tree
     temporary = tempfile.TemporaryDirectory(prefix="workspace-plugin-projection-")
     test.addCleanup(temporary.cleanup)
     root = Path(temporary.name)
@@ -241,6 +242,7 @@ def plugin_projection_fixture(test, name, resources, *, workspace=None):
             digest.update(len(data).to_bytes(8, "big"))
             digest.update(data)
         package[contribution].append({"path": path, "digest": f"sha256:{digest.hexdigest()}"})
+    package["packageDigest"], _, _ = measure_tree(package_root, (), lambda _: False)
     shared = [] if workspace is not None else [package]
     (root / "catalog.snapshot.json").write_text(json.dumps({
         "schema": "plugin_activation_snapshot_v1",
@@ -256,6 +258,21 @@ def plugin_projection_fixture(test, name, resources, *, workspace=None):
 @override_settings(INTERNAL_API_TOKEN="test-internal-token")
 class ApiVerticalSliceTests(TransactionTestCase):
     serialized_rollback = True
+
+    def start_web_run(self, user, workspace, *, started=True):
+        self.client.force_login(user)
+        model = create_model(workspace)
+        response = self.client.post(
+            f"/api/workspaces/{workspace.pk}/sessions/new/messages",
+            data=json.dumps({"operationId": "first", "text": "hello", "modelConfigRef": model.pk}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 202, response.content)
+        run_id = response.json()["agentRunId"]
+        if started:
+            dispatch = ChatDispatch(claim_workspace_run(run_id))
+            dispatch.start(tools=False)
+        return AgentRun.objects.get(pk=run_id)
 
     def test_me_returns_json_unauthorized_instead_of_redirecting_to_django_login(self):
         response = self.client.get("/api/me")
@@ -298,7 +315,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
         workspace.members.add(user)
         model = create_model(workspace)
 
-
         loginResponse = self.client.post(
             "/api/login",
             data=json.dumps({"email": "admin@example.com", "password": "password"}),
@@ -310,7 +326,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(workspaceResponse.status_code, 200)
         self.assertEqual(workspaceResponse.json()["workspaces"][0]["id"], workspace.id)
 
-        modelsResponse = self.client.get("/api/models")
+        modelsResponse = self.client.get("/api/models", {"workspaceId": workspace.pk})
         self.assertEqual(modelsResponse.status_code, 200)
         self.assertEqual(modelsResponse.json()["models"][0]["id"], model.id)
 
@@ -372,21 +388,8 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         workspace = Workspace.objects.create(name="PG cursor", createdBy=user)
         workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="pg-cursor-model", displayName="PG cursor model"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="resume from Postgres",
-            status="running",
-        )
-        create_agent_run_authorization(agent_run)
-        append_started(agent_run)
-        self.client.force_login(user)
+        agent_run = self.start_web_run(user, workspace)
+        session = agent_run.session
 
         active = self.client.get(
             f"/api/sessions/{session.id}/transcript/active-agent-run",
@@ -550,7 +553,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
         run = AgentRun.objects.get(workspace=workspace)
         self.assertEqual(run.agent_instructions, "Use primary sources.")
 
-
     def test_active_transcript_run_projects_committed_terminal_before_worker_transition(self):
         user = User.objects.create_user(
             username="terminal-window@example.com", password="password"
@@ -672,97 +674,42 @@ class ApiVerticalSliceTests(TransactionTestCase):
 
 
 
-    def test_agent_run_cancel_requests_durable_runtime_cancellation(self):
+    def test_cancellation_before_worker_claim_is_durable_without_forging_history(self):
         user = User.objects.create_user(
             username="cancel-request@example.com", password="password"
         )
         workspace = Workspace.objects.create(name="Cancel request", createdBy=user)
         workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="cancel-request-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="cancel me",
-            status="running",
-        )
-        create_agent_run_authorization(agent_run)
-        self.client.force_login(user)
-
-        with patch(
-            "app_core.http.workspaces.request_agent_run_cancellation",
-            return_value={
-                "schema": "runtime.agent_run.cancel.result.v1",
-                "agentRunId": agent_run.id,
-                "disposition": "requested",
-                "terminalState": None,
-            },
-        ) as cancel:
-            response = self.client.post(
-                f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/cancel"
-            )
-
-        self.assertEqual(response.status_code, 202)
-        self.assertEqual(
-            response.json(),
-            {
-                "agentRunId": agent_run.id,
-                "status": "running",
-                "disposition": "requested",
-            },
-        )
-        cancel.assert_called_once()
+        agent_run = self.start_web_run(user, workspace, started=False)
+        response = self.client.post(f"/api/sessions/{agent_run.session_id}/agent-runs/{agent_run.id}/cancel")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            "agentRunId": agent_run.id, "status": "cancelled", "disposition": "terminal",
+        })
         agent_run.refresh_from_db()
-        self.assertEqual(agent_run.transitionReason, "agent_run_cancel_requested")
+        self.assertEqual(agent_run.status, "cancelled")
+        self.assertIsNotNone(agent_run.preAdmissionCancelledAt)
+        self.assertFalse(agent_run.events.exists())
+        self.assertIsNone(claim_workspace_run(agent_run.pk))
 
-    def test_active_agent_run_supplement_uses_durable_runtime_admission(self):
+    def test_active_agent_run_supplement_uses_durable_workspace_admission(self):
         user = User.objects.create_user(
             username="supplement-request@example.com", password="password"
         )
         workspace = Workspace.objects.create(name="Supplement request", createdBy=user)
         workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="supplement-request-model", displayName="Fake"
+        agent_run = self.start_web_run(user, workspace)
+        session = agent_run.session
+        response = self.client.post(
+            f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/supplements",
+            data=json.dumps(
+                {
+                    "supplementId": "supplement-1",
+                    "message": "check the cancellation edge",
+                }
+            ),
+            content_type="application/json",
         )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="inspect runtime",
-            status="running",
-        )
-        create_agent_run_authorization(agent_run)
-        self.client.force_login(user)
-
-        with patch(
-            "app_core.http.workspaces.request_agent_run_supplement",
-            return_value={
-                "schema": "runtime.agent_run.supplement.result.v1",
-                "accepted": True,
-                "disposition": "accepted",
-                "agentRunId": agent_run.id,
-                "sessionId": session.id,
-                "supplementId": "supplement-1",
-                "queuedCount": 1,
-                "queueRevision": 1,
-            },
-        ) as supplement:
-            response = self.client.post(
-                f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/supplements",
-                data=json.dumps(
-                    {
-                        "supplementId": "supplement-1",
-                        "message": "check the cancellation edge",
-                    }
-                ),
-                content_type="application/json",
-            )
 
         self.assertEqual(response.status_code, 202)
         self.assertEqual(
@@ -775,11 +722,11 @@ class ApiVerticalSliceTests(TransactionTestCase):
                 "queuedCount": 1,
             },
         )
-        supplement.assert_called_once_with(
-            agent_run, "supplement-1", "check the cancellation edge", []
-        )
+        self.assertEqual(queued(agent_run), [
+            {"supplementId": "supplement-1", "message": "check the cancellation edge", "attachments": []},
+        ])
 
-        with patch("app_core.http.workspaces.request_agent_run_supplement") as rejected:
+        with patch("app_core.http.workspaces.supplement") as rejected:
             malformed = self.client.post(
                 f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/supplements",
                 data=json.dumps(
@@ -802,8 +749,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(oversized_id.status_code, 400)
         rejected.assert_not_called()
 
-        agent_run.status = "completed"
-        agent_run.save(update_fields=["status"])
+        cancel_workspace_run(agent_run)
         inactive = self.client.post(
             f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/supplements",
             data=json.dumps(
@@ -882,50 +828,10 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         workspace = Workspace.objects.create(name="Cancel race", createdBy=user)
         workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="cancel-race-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="cancel me",
-            status="running",
-        )
-        create_agent_run_authorization(agent_run)
-        append_started(agent_run)
-        append_session_records(
-            agent_run,
-            [
-                session_record(
-                    agent_run,
-                    3,
-                    "agent_run_interrupted",
-                    {
-                        "reasonType": "cancelled",
-                        "message": "Run cancelled by user.",
-                        "retryable": False,
-                    },
-                )
-            ],
-        )
-        self.client.force_login(user)
-
-        with patch(
-            "app_core.http.workspaces.request_agent_run_cancellation",
-            return_value={
-                "schema": "runtime.agent_run.cancel.result.v1",
-                "agentRunId": agent_run.id,
-                "disposition": "terminal",
-                "terminalState": "cancelled",
-            },
-        ):
-            response = self.client.post(
-                f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/cancel"
-            )
-
+        agent_run = self.start_web_run(user, workspace)
+        session = agent_run.session
+        cancel_workspace_run(agent_run)
+        response = self.client.post(f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/cancel")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json(),
@@ -936,20 +842,13 @@ class ApiVerticalSliceTests(TransactionTestCase):
             },
         )
 
-        # A projected terminal run must still reach runtime for waiter cleanup.
-        with patch(
-            "app_core.http.workspaces.request_agent_run_cancellation",
-            return_value={"disposition": "terminal", "terminalState": "cancelled"},
-        ) as cancel:
-            repeated = self.client.post(
-                f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/cancel"
-            )
-        cancel.assert_called_once()
+        repeated = self.client.post(f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/cancel")
+        self.assertEqual(agent_run.events.filter(payload__type="agent_run_interrupted").count(), 1)
         self.assertEqual(repeated.status_code, 200)
         self.assertEqual(repeated.json(), response.json())
         with patch(
-            "app_core.http.workspaces.request_agent_run_cancellation",
-            side_effect=RuntimeError("runtime unavailable"),
+            "app_core.http.workspaces.cancel_workspace_run",
+            side_effect=RuntimeError("cancellation unavailable"),
         ):
             unavailable = self.client.post(
                 f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/cancel"
@@ -1044,21 +943,8 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
         workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="fake-model", displayName="Fake"
-        )
-        activeSession = create_session(
-            workspace=workspace, owner=user, title="Active"
-        )
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=activeSession,
-            user=user,
-            modelConfig=model,
-            prompt="hello",
-        )
-        self.client.force_login(user)
-
+        agent_run = self.start_web_run(user, workspace)
+        activeSession = agent_run.session
         activeList = self.client.get(f"/api/workspaces/{workspace.id}/sessions")
         unsupportedFilter = self.client.get(
             f"/api/workspaces/{workspace.id}/sessions?banana=1"
@@ -1081,66 +967,34 @@ class ApiVerticalSliceTests(TransactionTestCase):
             {"error": "session_metadata_invalid"},
         )
 
-        with patch(
-            "app_core.http.workspaces.request_agent_run_cancellation",
-            return_value={
-                "schema": "runtime.agent_run.cancel.result.v1",
-                "agentRunId": agent_run.id,
-                "disposition": "requested",
-                "terminalState": None,
-            },
-        ) as cancel:
-            deleted = self.client.delete(f"/api/sessions/{activeSession.id}")
-        self.assertEqual(deleted.status_code, 503)
-        self.assertEqual(deleted.json(), {"error": "session_delete_cancel_pending"})
+        with patch("app_core.http.workspaces.cancel_workspace_run") as cancel:
+            pending = self.client.delete(f"/api/sessions/{activeSession.id}")
+        self.assertEqual(pending.status_code, 503)
+        self.assertEqual(pending.json(), {"error": "session_delete_cancel_pending"})
         cancel.assert_called_once()
-        agent_run.refresh_from_db()
-        self.assertEqual(agent_run.transitionReason, "agent_run_cancel_requested")
         activeSession.refresh_from_db()
+        self.assertIsNone(activeSession.purgeRequestedAt)
+
+        with patch("app_core.http.workspaces.purge_worker_session_locked", side_effect=RuntimeError("pending")):
+            pending = self.client.delete(f"/api/sessions/{activeSession.id}")
+        self.assertEqual(pending.status_code, 503)
+        self.assertEqual(pending.json(), {"error": "session_delete_purge_unavailable"})
+        activeSession.refresh_from_db()
+        agent_run.refresh_from_db()
+        self.assertEqual(agent_run.status, "running")
         self.assertEqual(activeSession.status, "active")
         self.assertIsNone(activeSession.deletedAt)
         self.assertIsNone(activeSession.purgedAt)
-        self.assertIsNotNone(activeSession.purgeRequestedAt)
-        with patch("app_core.http.workspaces.request_execution_profile") as profile:
-            rejected = self.client.post(
-                f"/api/workspaces/{workspace.id}/sessions/{activeSession.pk}/messages",
-                data=json.dumps({"operationId": "message-after-delete-intent", "text": "new work",
-                    "modelConfigRef": model.pk}), content_type="application/json",
-            )
-        self.assertEqual(rejected.status_code, 409, rejected.content)
-        self.assertEqual(rejected.json(), {"error": "session_delete_pending"})
-        profile.assert_not_called()
-        self.assertEqual(activeSession.agent_runs.count(), 1)
-        cannot_restore = self.client.post(f"/api/sessions/{activeSession.pk}/restore")
-        self.assertEqual(cannot_restore.status_code, 410)
-        self.assertEqual(cannot_restore.json(), {"error": "session_expired"})
+        self.assertIsNone(activeSession.purgeRequestedAt)
+        self.assertTrue(agent_run.events.filter(payload__type="user_message").exists())
 
-        agent_run.status = "cancelled"
-        agent_run.save(update_fields=["status", "updatedAt"])
-        with patch(
-            "app_core.http.workspaces.purge_session_runtime",
-            side_effect=RuntimeError("session_purge_liabilities_pending"),
-        ):
-            pending = self.client.delete(f"/api/sessions/{activeSession.id}")
-        self.assertEqual(pending.status_code, 503)
-        activeSession.refresh_from_db()
-        self.assertEqual(activeSession.status, "active")
-        self.assertIsNone(activeSession.purgedAt)
-
-        def runtime_commits_purge(session):
-            at = timezone.now()
-            Session.objects.filter(pk=session.pk).update(
-                status="deleted", deletedAt=at, deletedBy=user, purgedAt=at,
-            )
-
-        with patch(
-            "app_core.http.workspaces.purge_session_runtime",
-            side_effect=runtime_commits_purge,
-        ) as purge:
-            deleted = self.client.delete(f"/api/sessions/{activeSession.id}")
+        deleted = self.client.delete(f"/api/sessions/{activeSession.id}")
         self.assertEqual(deleted.status_code, 200)
         self.assertEqual(deleted.json(), {"deleted": True})
-        purge.assert_called_once()
+        agent_run.refresh_from_db()
+        self.assertEqual(agent_run.status, "cancelled")
+        self.assertFalse(agent_run.prompt)
+        self.assertFalse(agent_run.events.filter(payload__type="user_message").exists())
         activeSession.refresh_from_db()
         self.assertEqual(activeSession.status, "deleted")
         self.assertIsNotNone(activeSession.deletedAt)
@@ -1158,11 +1012,11 @@ class ApiVerticalSliceTests(TransactionTestCase):
             self.client.get(f"/api/sessions/{activeSession.id}/transcript").status_code,
             404,
         )
-        with patch("app_core.http.workspaces.purge_session_runtime") as purge:
+        with patch("app_core.http.workspaces.purge_worker_session_locked") as purge:
             repeated = self.client.delete(f"/api/sessions/{activeSession.id}")
         self.assertEqual(repeated.status_code, 200)
         self.assertEqual(repeated.json(), {"deleted": True})
-        purge.assert_called_once()
+        purge.assert_not_called()
         self.assertEqual(
             [
                 session["id"]
@@ -1175,11 +1029,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
         pending_restore = self.client.post(f"/api/sessions/{activeSession.id}/restore")
         self.assertEqual(pending_restore.status_code, 410)
         self.assertEqual(pending_restore.json(), {"error": "session_expired"})
-        agent_run.status = "cancelled"
-        agent_run.save(update_fields=["status", "updatedAt"])
-        restored = self.client.post(f"/api/sessions/{activeSession.id}/restore")
-        self.assertEqual(restored.status_code, 410)
-        self.assertEqual(restored.json(), {"error": "session_expired"})
         self.assertEqual(
             self.client.delete(f"/api/workspaces/{workspace.id}/sessions").status_code,
             405,
@@ -1206,7 +1055,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         workspace.members.add(owner, other)
         session = create_session(workspace=workspace, owner=owner)
         Session.objects.filter(pk=session.pk).update(purgeRequestedAt=timezone.now())
-        with patch("app_core.http.workspaces.purge_session_runtime") as purge:
+        with patch("app_core.http.workspaces.purge_worker_session_locked") as purge:
             self.client.force_login(other)
             self.assertEqual(self.client.delete(f"/api/sessions/{session.id}").status_code, 404)
             unavailable = self.client.post(
@@ -1227,25 +1076,23 @@ class ApiVerticalSliceTests(TransactionTestCase):
         session = create_session(workspace=workspace, owner=owner)
         self.client.force_login(owner)
         url = f"/api/sessions/{session.pk}/trash"
-        with patch("app_core.http.workspaces.purge_session_runtime") as purge:
+        with patch("app_core.http.workspaces.purge_worker_session_locked") as purge:
             self.assertEqual(self.client.delete(url).status_code, 409)
         purge.assert_not_called()
         session.status, session.deletedAt = "deleted", timezone.now()
         session.save(update_fields=["status", "deletedAt"])
-        with patch("app_core.http.workspaces.purge_session_runtime", side_effect=RuntimeError("pending")):
+        with patch("app_core.http.workspaces.purge_worker_session_locked", side_effect=RuntimeError("pending")):
             self.assertEqual(self.client.delete(url).status_code, 503)
         session.refresh_from_db()
         self.assertIsNone(session.purgedAt)
-        self.assertIsNotNone(session.purgeRequestedAt)
-        self.assertEqual(self.client.post(f"/api/sessions/{session.pk}/restore").status_code, 410)
-        with patch("app_core.http.workspaces.purge_session_runtime") as purge:
-            response = self.client.delete(url)
+        self.assertIsNone(session.purgeRequestedAt)
+        self.assertEqual(session.status, "deleted")
+        response = self.client.delete(url)
         self.assertEqual(response.status_code, 200)
-        purge.assert_called_once()
-        self.assertEqual(purge.call_args.args[0].pk, session.pk)
-        session.purgedAt = timezone.now()
-        session.save(update_fields=["purgedAt"])
-        with patch("app_core.http.workspaces.purge_session_runtime") as purge:
+        session.refresh_from_db()
+        self.assertIsNotNone(session.purgedAt)
+        self.assertEqual(self.client.post(f"/api/sessions/{session.pk}/restore").status_code, 410)
+        with patch("app_core.http.workspaces.purge_worker_session_locked") as purge:
             self.assertEqual(self.client.delete(url).status_code, 410)
         purge.assert_not_called()
 
@@ -1257,15 +1104,16 @@ class ApiVerticalSliceTests(TransactionTestCase):
         session = create_session(workspace=workspace, owner=owner)
         self.client.force_login(owner)
 
-        def delete_after_early_validation():
-            with patch("app_core.http.workspaces.purge_session_runtime", side_effect=RuntimeError("pending")):
-                deletion = self.client.delete(f"/api/sessions/{session.pk}")
-            self.assertEqual(deletion.status_code, 503)
-            return {"schema": "runtime.execution_profile.v1", "imageDigest": "sha256:" + "a" * 64}
+        from .http.workspaces import _message_selection
+        from .session_deletion import record_session_purge_intent
 
-        with patch("app_core.http.workspaces.request_execution_profile", side_effect=delete_after_early_validation), patch(
-            "app_core.http.workspaces.schedule_agent_run_lifecycle",
-        ) as schedule:
+        def delete_after_early_validation(*args):
+            selected = _message_selection(*args)
+            with transaction.atomic():
+                record_session_purge_intent(Session.objects.select_for_update().get(pk=session.pk))
+            return selected
+
+        with patch("app_core.http.workspaces._message_selection", side_effect=delete_after_early_validation):
             response = self.client.post(
                 f"/api/workspaces/{workspace.pk}/sessions/{session.pk}/messages",
                 data=json.dumps({"operationId": "submit-before-delete-intent", "text": "new work",
@@ -1273,7 +1121,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
             )
         self.assertEqual(response.status_code, 409, response.content)
         self.assertEqual(response.json(), {"error": "session_delete_pending"})
-        schedule.assert_not_called()
         self.assertFalse(session.agent_runs.exists())
 
     def test_session_project_groups_first_message_without_becoming_a_source_folder(self):
@@ -1502,7 +1349,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             ],
         }
         self.client.force_login(owner)
-        with patch("app_core.http.workspaces.request_transcript_page", return_value=page) as request_page:
+        with patch("app_core.http.workspaces.read_transcript_page", return_value=page) as request_page:
             response = self.client.get(f"/api/sessions/{session.id}/transcript")
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json(), page)
@@ -1518,7 +1365,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             },
         )
 
-        with patch("app_core.http.workspaces.request_transcript_page", return_value=page) as request_page:
+        with patch("app_core.http.workspaces.read_transcript_page", return_value=page) as request_page:
             frozen_tail = self.client.get(
                 f"/api/sessions/{session.id}/transcript",
                 {"projectionGeneration": "generation-1", "sourceHighWater": "2"},
@@ -1527,7 +1374,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertIsNone(request_page.call_args.args[0]["olderCursor"])
         self.assertEqual(request_page.call_args.args[0]["sourceHighWater"], "2")
 
-        with patch("app_core.http.workspaces.request_transcript_page", return_value=page) as request_page:
+        with patch("app_core.http.workspaces.read_transcript_page", return_value=page) as request_page:
             older = self.client.get(
                 f"/api/sessions/{session.id}/transcript",
                 {
@@ -1547,7 +1394,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             "projectedHighWater": "1",
         }
         with patch(
-            "app_core.http.workspaces.request_transcript_page",
+            "app_core.http.workspaces.read_transcript_page",
             side_effect=TranscriptRuntimeError(not_ready_payload),
         ):
             not_ready = self.client.get(
@@ -1562,7 +1409,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(not_ready.headers["Cache-Control"], "no-store")
 
         workspace.members.remove(owner)
-        with patch("app_core.http.workspaces.request_transcript_page") as revoked_runtime:
+        with patch("app_core.http.workspaces.read_transcript_page") as revoked_reader:
             revoked = self.client.get(
                 f"/api/sessions/{session.id}/transcript",
                 {
@@ -1572,13 +1419,13 @@ class ApiVerticalSliceTests(TransactionTestCase):
                 },
             )
         self.assertEqual(revoked.status_code, 404)
-        revoked_runtime.assert_not_called()
+        revoked_reader.assert_not_called()
 
         self.client.force_login(stranger)
-        with patch("app_core.http.workspaces.request_transcript_page") as denied_runtime:
+        with patch("app_core.http.workspaces.read_transcript_page") as denied_reader:
             denied = self.client.get(f"/api/sessions/{session.id}/transcript")
         self.assertEqual(denied.status_code, 404)
-        denied_runtime.assert_not_called()
+        denied_reader.assert_not_called()
 
     def test_transcript_content_rejects_unversioned_spill_and_reauthorizes(self):
         owner = User.objects.create_user(username="content-owner@example.com", password="password")
@@ -1717,7 +1564,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         finally:
             default_storage.delete(storage_key)
 
-    def test_transcript_text_range_delegates_to_core_after_membership_check(self):
+    def test_transcript_text_range_rechecks_membership_before_reading(self):
         owner = User.objects.create_user(username="text-reader@example.com", password="password")
         workspace = Workspace.objects.create(name="Text", createdBy=owner)
         workspace.members.add(owner)
@@ -1725,13 +1572,13 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.client.force_login(owner)
         query = {"projectionGeneration": "generation-1", "refId": "session-event:answer:modelMarkdown",
                  "revision": "1", "byteLength": "70000", "offset": "0"}
-        with patch("app_core.http.workspaces.request_transcript_content", return_value={"content": "正文"}) as read:
+        with patch("app_core.http.workspaces.read_transcript_content", return_value={"content": "正文"}) as read:
             response = self.client.get(f"/api/sessions/{session.id}/transcript/content", query)
             self.assertEqual(response.status_code, 200, response.content)
             self.assertEqual(read.call_args.args[0]["sessionId"], session.id)
             self.assertEqual(read.call_args.args[0]["refId"], query["refId"])
         workspace.members.remove(owner)
-        with patch("app_core.http.workspaces.request_transcript_content") as read:
+        with patch("app_core.http.workspaces.read_transcript_content") as read:
             response = self.client.get(f"/api/sessions/{session.id}/transcript/content", query)
             self.assertEqual(response.status_code, 404)
             read.assert_not_called()
@@ -1758,7 +1605,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             "hasMore": False,
         }
         self.client.force_login(owner)
-        with patch("app_core.http.workspaces.request_transcript_patches", return_value=payload) as request_patches:
+        with patch("app_core.http.workspaces.read_transcript_patches", return_value=payload) as request_patches:
             response = self.client.get(
                 f"/api/sessions/{session.id}/transcript/patches",
                 {
@@ -1864,26 +1711,10 @@ class ApiVerticalSliceTests(TransactionTestCase):
         owner = User.objects.create_user(username="active-transcript@example.com", password="password")
         workspace = Workspace.objects.create(name="Active transcript", createdBy=owner)
         workspace.members.add(owner)
-        model = ModelConfig.objects.create(displayName="Active transcript")
-        session = create_session(workspace=workspace, owner=owner)
-        run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=owner,
-            modelConfig=model,
-            prompt="hello",
-            status="running",
-        )
-        append_started(run)
-        authorization = create_agent_run_authorization(run)
-        supplement = {"supplementId": "refresh-steer", "sequence": 1, "message": "直接给结果",
-            "attachments": [{"inputRef": "image-one", "displayName": "one.png", "contentType": "image/png"}],
-            "createdAtMs": 3, "claimToken": None, "claimLeaseOwner": None}
-        with connection.cursor() as cursor:
-            cursor.execute("INSERT INTO runtime.runtime_turn_supplement_queues VALUES("
-                "%s,%s,%s,%s,1,2,1,%s,'{}',NULL,3)",
-                [run.id, "lifecycle:" + run.id, session.id, authorization.digest, json.dumps([supplement])])
-        self.client.force_login(owner)
+        run = self.start_web_run(owner, workspace)
+        session = run.session
+        supplement(run, "refresh-steer", "直接给结果", [{"inputRef": "image-one"}])
+        before = queued(run)
 
         response = self.client.get(
             f"/api/sessions/{session.id}/transcript/active-agent-run",
@@ -1907,19 +1738,13 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         self.assertEqual(response.headers["Cache-Control"], "no-store")
 
-        # A read must not claim or consume a queued input. A stale authorization
-        # binding must not disclose it, even within the same Session.
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT entries_json FROM runtime.runtime_turn_supplement_queues WHERE agent_run_id=%s", [run.id])
-            self.assertEqual(json.loads(cursor.fetchone()[0]), [supplement])
-            cursor.execute("UPDATE runtime.runtime_turn_supplement_queues SET authorization_digest='stale' WHERE agent_run_id=%s", [run.id])
-        self.assertEqual(self.client.get(f"/api/sessions/{session.id}/transcript/active-agent-run",
-            {"sourceHighWater": "2"}).json()["pendingSupplements"], [])
+        # A read must not claim or consume a queued input.
+        self.assertEqual(queued(run), before)
 
         from .http.response_schema import ActiveTranscriptAgentRunEnvelope
         ActiveTranscriptAgentRunEnvelope.model_validate(response.json())
         self.assertEqual(self.client.get(f"/api/sessions/{session.id}/transcript/active-agent-run",
-            {"sourceHighWater": "3"}).status_code, 400)
+            {"sourceHighWater": "4"}).status_code, 400)
 
         stranger = User.objects.create_user(username="foreign-steer@example.test")
         workspace.members.add(stranger)
@@ -1935,436 +1760,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         self.assertEqual(revoked.status_code, 404)
 
-
-    def test_artifact_publisher_streams_bytes_and_is_publication_idempotent(self):
-        s3 = install_artifact_client(self)
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="fake-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        firstRun = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="one",
-        )
-        authorization = create_agent_run_authorization(firstRun)
-        content = bytes([0, 159, 146, 150])
-
-        def payload(callId="call_1", filename="report.bin", value=content):
-            publicationId = (
-                "pub_"
-                + hashlib.sha256(
-                    json.dumps([firstRun.id, callId], separators=(",", ":")).encode()
-                ).hexdigest()
-            )
-            metadata = {
-                "schema": "artifact.publication.v1",
-                "publicationId": publicationId,
-                "agentRunId": firstRun.id,
-                "authorizationDigest": authorization.digest,
-                "toolCallId": callId,
-                "filename": filename,
-                "sizeBytes": len(value),
-                "sha256": f"sha256:{hashlib.sha256(value).hexdigest()}",
-            }
-            encoded = json.dumps(metadata, separators=(",", ":")).encode()
-            return metadata, len(encoded).to_bytes(4, "big") + encoded + value
-
-        metadata, body = payload()
-        headers = {"HTTP_X_INTERNAL_TOKEN": "test-internal-token"}
-
-        def publication_status(authorization_digest=authorization.digest):
-            return self.client.post(
-                "/internal/artifacts/status",
-                data=json.dumps({
-                    "schema": "artifact.publication.status.v1",
-                    **{key: metadata[key] for key in (
-                        "publicationId", "agentRunId", "toolCallId",
-                    )},
-                    "authorizationDigest": authorization_digest,
-                }),
-                content_type="application/json",
-                **headers,
-            )
-
-        absent = publication_status()
-        self.assertEqual(absent.status_code, 404, absent.content)
-        self.assertEqual(absent.json(), {"error": "artifact_publication_not_found"})
-        # A rejected upload must remain retryable and must never reach the library.
-        corrupt = self.client.post(
-            "/internal/artifacts/publish",
-            data=body[:-1] + bytes([body[-1] ^ 1]),
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(corrupt.status_code, 409, corrupt.content)
-        self.assertEqual(corrupt.json()["error"], "artifact_integrity_mismatch")
-        staging = Artifact.objects.get()
-        self.assertEqual(staging.status, "staging")
-        self.assertNotIn(staging.storageKey, s3.objects)
-        self.assertFalse(UserLibraryObject.objects.exists())
-        staged = publication_status()
-        self.assertEqual(staged.status_code, 202, staged.content)
-        self.assertEqual(staged.json(), {
-            "schema": "artifact.publication.staging.v1",
-            "publicationId": metadata["publicationId"],
-        })
-
-        with patch.object(s3, "get_object", wraps=s3.get_object) as opened:
-            first = self.client.post(
-                "/internal/artifacts/publish",
-                data=body,
-                content_type="application/octet-stream",
-                **headers,
-            )
-        self.assertEqual(opened.call_count, 1)
-        self.assertEqual(first.status_code, 201, first.content)
-        artifactRef = first.json()["artifactRef"]
-        self.assertEqual(first.json()["publicationId"], metadata["publicationId"])
-        self.assertNotIn("storageKey", first.json())
-        self.assertNotIn("storageVersionId", first.json())
-        self.assertNotIn("path", first.json())
-
-        repeated = self.client.post(
-            "/internal/artifacts/publish",
-            data=body,
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(repeated.status_code, 201)
-        self.assertEqual(repeated.json()["artifactRef"], artifactRef)
-        status = publication_status()
-        self.assertEqual(status.status_code, 200, status.content)
-        self.assertEqual(status.json(), first.json())
-        from .artifact_storage import ArtifactStorageIntegrityError
-
-        with patch(
-            "app_core.artifact_publish.verify_artifact_bytes",
-            side_effect=ArtifactStorageIntegrityError("artifact_storage_integrity_mismatch"),
-        ):
-            corrupt_receipt = publication_status()
-        self.assertEqual(corrupt_receipt.status_code, 409, corrupt_receipt.content)
-        self.assertEqual(corrupt_receipt.json(), {"error": "artifact_storage_integrity_mismatch"})
-
-        duplicateMetadata, duplicateBody = payload("call_2")
-        duplicate = self.client.post(
-            "/internal/artifacts/publish",
-            data=duplicateBody,
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(duplicate.status_code, 201)
-        self.assertEqual(duplicate.json()["artifactRef"], artifactRef)
-        self.assertNotEqual(
-            duplicateMetadata["publicationId"], metadata["publicationId"]
-        )
-        self.assertEqual(Artifact.objects.count(), 1)
-        self.assertEqual(ArtifactPublication.objects.count(), 2)
-
-        changedMetadata, changedBody = payload("call_3", value=b"changed")
-        conflict = self.client.post(
-            "/internal/artifacts/publish",
-            data=changedBody,
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(conflict.status_code, 409)
-        self.assertEqual(conflict.json()["error"], "artifact_filename_conflict")
-        self.assertFalse(
-            ArtifactPublication.objects.filter(
-                publicationId=changedMetadata["publicationId"]
-            ).exists()
-        )
-
-        wrongDigest = dict(metadata, authorizationDigest=f"sha256:{'a' * 64}")
-        encoded = json.dumps(wrongDigest, separators=(",", ":")).encode()
-        denied = self.client.post(
-            "/internal/artifacts/publish",
-            data=len(encoded).to_bytes(4, "big") + encoded + content,
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(denied.status_code, 403)
-        denied_status = publication_status(wrongDigest["authorizationDigest"])
-        self.assertEqual(denied_status.status_code, 403, denied_status.content)
-        self.assertEqual(denied_status.json(), {"error": "artifact_scope_mismatch"})
-
-        artifact_id = artifactRef.split(":", 1)[1]
-        libraries = UserLibraryObject.objects.filter(
-            owner=user,
-            objectKind="savedArtifact",
-        )
-        self.assertEqual(libraries.count(), 1)
-        library = libraries.get()
-        self.assertEqual(
-            library.sha256, f"sha256:{hashlib.sha256(content).hexdigest()}"
-        )
-        self.assertEqual(library.status, "ready")
-        self.assertTrue(default_storage.exists(library.storageKey))
-        with default_storage.open(library.storageKey, "rb") as saved:
-            self.assertEqual(saved.read(), content)
-        self.assertTrue(library.storageKey.startswith(f"users/{user.id}/library/"))
-        self.assertTrue(
-            UserLibraryLink.objects.filter(
-                libraryObject=library,
-                sourceKind="artifact",
-                sourceRefId=artifact_id,
-            ).exists()
-        )
-        self.assertFalse(
-            SessionAssetLink.objects.filter(userLibraryObject=library).exists()
-        )
-
-    def test_artifact_publisher_reuses_existing_library_copy_on_replay(self):
-        install_artifact_client(self)
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(id="fake-model", displayName="Fake")
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="replay",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        content = bytes([0, 159, 146, 150])
-        publicationId = "pub_" + hashlib.sha256(
-            json.dumps([agent_run.id, "call_1"], separators=(",", ":")).encode()
-        ).hexdigest()
-        metadata = {
-            "schema": "artifact.publication.v1",
-            "publicationId": publicationId,
-            "agentRunId": agent_run.id,
-            "authorizationDigest": authorization.digest,
-            "toolCallId": "call_1",
-            "filename": "report.bin",
-            "sizeBytes": len(content),
-            "sha256": f"sha256:{hashlib.sha256(content).hexdigest()}",
-        }
-        encoded = json.dumps(metadata, separators=(",", ":")).encode()
-        body = len(encoded).to_bytes(4, "big") + encoded + content
-        headers = {"HTTP_X_INTERNAL_TOKEN": "test-internal-token"}
-        first = self.client.post(
-            "/internal/artifacts/publish",
-            data=body,
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(first.status_code, 201, first.content)
-        library_ids = list(
-            UserLibraryObject.objects.filter(
-                owner=user,
-                objectKind="savedArtifact",
-            ).values_list("id", flat=True)
-        )
-        self.assertEqual(len(library_ids), 1)
-        replay = self.client.post(
-            "/internal/artifacts/publish",
-            data=body,
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(replay.status_code, 201, replay.content)
-        self.assertEqual(
-            UserLibraryObject.objects.filter(
-                owner=user,
-                objectKind="savedArtifact",
-            ).count(),
-            1,
-        )
-        self.assertEqual(
-            list(
-                UserLibraryObject.objects.filter(
-                    owner=user,
-                    objectKind="savedArtifact",
-                ).values_list("id", flat=True)
-            ),
-            library_ids,
-        )
-        status = self.client.post(
-            "/internal/artifacts/status",
-            data=json.dumps(
-                {
-                    "schema": "artifact.publication.status.v1",
-                    "publicationId": publicationId,
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "toolCallId": "call_1",
-                }
-            ),
-            content_type="application/json",
-            **headers,
-        )
-        self.assertEqual(status.status_code, 200)
-
-    def test_artifact_publisher_leaves_transient_storage_failure_retryable(self):
-        s3 = install_artifact_client(self)
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="fake-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="hello",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        content = b"report"
-        publicationId = (
-            "pub_"
-            + hashlib.sha256(
-                json.dumps([agent_run.id, "call_1"], separators=(",", ":")).encode()
-            ).hexdigest()
-        )
-        metadata = {
-            "schema": "artifact.publication.v1",
-            "publicationId": publicationId,
-            "agentRunId": agent_run.id,
-            "authorizationDigest": authorization.digest,
-            "toolCallId": "call_1",
-            "filename": "report.bin",
-            "sizeBytes": len(content),
-            "sha256": f"sha256:{hashlib.sha256(content).hexdigest()}",
-        }
-        encoded = json.dumps(metadata, separators=(",", ":")).encode()
-        body = len(encoded).to_bytes(4, "big") + encoded + content
-        with patch.object(s3, "put_object", side_effect=EndpointConnectionError(endpoint_url="http://rustfs")):
-            response = self.client.post(
-                "/internal/artifacts/publish",
-                data=body,
-                content_type="application/octet-stream",
-                HTTP_X_INTERNAL_TOKEN="test-internal-token",
-            )
-        self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json(), {"error": "artifact_storage_unavailable_before_dispatch"})
-        artifact = Artifact.objects.get(agent_run=agent_run)
-        self.assertEqual(artifact.status, "staging")
-        self.assertNotIn(artifact.storageKey, s3.objects)
-        self.assertEqual(
-            ArtifactPublication.objects.get(publicationId=publicationId).status,
-            "staging",
-        )
-        self.assertEqual(
-            UserLibraryObject.objects.filter(
-                owner=user, objectKind="savedArtifact"
-            ).count(),
-            0,
-        )
-        retry = self.client.post(
-            "/internal/artifacts/publish",
-            data=body,
-            content_type="application/octet-stream",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-        self.assertEqual(retry.status_code, 201, retry.content)
-        artifact.refresh_from_db()
-        self.assertEqual(artifact.status, "published")
-        self.assertEqual(
-            UserLibraryObject.objects.filter(
-                owner=user, objectKind="savedArtifact"
-            ).count(),
-            1,
-        )
-
-    def test_artifact_publish_leaves_publication_staging_when_library_copy_fails(self):
-        install_artifact_client(self)
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(id="fake-model", displayName="Fake")
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="library-fail",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        content = b"library-report"
-        publicationId = (
-            "pub_"
-            + hashlib.sha256(
-                json.dumps([agent_run.id, "call_1"], separators=(",", ":")).encode()
-            ).hexdigest()
-        )
-        metadata = {
-            "schema": "artifact.publication.v1",
-            "publicationId": publicationId,
-            "agentRunId": agent_run.id,
-            "authorizationDigest": authorization.digest,
-            "toolCallId": "call_1",
-            "filename": "report.bin",
-            "sizeBytes": len(content),
-            "sha256": f"sha256:{hashlib.sha256(content).hexdigest()}",
-        }
-        encoded = json.dumps(metadata, separators=(",", ":")).encode()
-        body = len(encoded).to_bytes(4, "big") + encoded + content
-        with patch(
-            "app_core.artifact_publish.default_storage.save",
-            side_effect=OSError("library disk failed"),
-        ):
-            response = self.client.post(
-                "/internal/artifacts/publish",
-                data=body,
-                content_type="application/octet-stream",
-                HTTP_X_INTERNAL_TOKEN="test-internal-token",
-            )
-        self.assertEqual(response.status_code, 500)
-        artifact = Artifact.objects.get(agent_run=agent_run)
-        self.assertEqual(artifact.status, "staging")
-        with ArtifactLocator.from_artifact(artifact).open(len(content)) as staged:
-            self.assertEqual(staged.read(), content)
-        self.assertEqual(
-            ArtifactPublication.objects.get(publicationId=publicationId).status,
-            "staging",
-        )
-        self.assertEqual(
-            UserLibraryObject.objects.filter(
-                owner=user, objectKind="savedArtifact"
-            ).count(),
-            0,
-        )
-        retry = self.client.post(
-            "/internal/artifacts/publish",
-            data=body,
-            content_type="application/octet-stream",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-        self.assertEqual(retry.status_code, 201, retry.content)
-        artifact.refresh_from_db()
-        self.assertEqual(artifact.status, "published")
-        self.assertEqual(
-            ArtifactPublication.objects.get(publicationId=publicationId).status,
-            "published",
-        )
-        self.assertEqual(
-            UserLibraryObject.objects.filter(
-                owner=user, objectKind="savedArtifact"
-            ).count(),
-            1,
-        )
 
     def test_agent_run_authorization_is_immutable_and_strict(self):
         user = User.objects.create_user(
@@ -2439,19 +1834,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         with self.assertRaisesRegex(ValueError, "agent_run_authorization_schema_mismatch"):
             validate_agent_run_authorization_payload(unknownPayload)
 
-    @patch("app_core.http.workspaces.request_workspace_hook_catalog")
-    @patch("app_core.http.workspaces.request_workspace_mcp_catalog")
-    def test_workspace_plugin_enablement_freezes_only_the_next_agent_run(
-        self, mcp_catalog, hook_catalog
-    ):
-        mcp_catalog.return_value = {
-            "schema": "workspace.mcp.catalog.result.v1",
-            "plugins": [{"pluginName": "banana", "servers": []}],
-        }
-        hook_catalog.return_value = {
-            "schema": "workspace.hook.catalog.result.v1",
-            "plugins": [{"pluginName": "banana", "hooks": []}],
-        }
+    def test_workspace_plugin_enablement_freezes_only_the_next_agent_run(self):
         user = User.objects.create_user(
             username="plugin-member@example.com", password="password"
         )
@@ -2536,11 +1919,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             ["banana"],
         )
 
-    @patch("app_core.http.workspaces.request_workspace_hook_catalog")
-    @patch("app_core.http.workspaces.request_workspace_mcp_catalog")
-    def test_workspace_member_can_list_but_cannot_toggle_plugins(
-        self, mcp_catalog, hook_catalog
-    ):
+    def test_workspace_member_can_list_but_cannot_toggle_plugins(self):
         owner = User.objects.create_user(
             username="plugin-owner@example.com", password="password"
         )
@@ -2562,20 +1941,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
             user=member,
             role="member",
         )
-        mcp_catalog.return_value = {
-            "schema": "workspace.mcp.catalog.result.v1",
-            "plugins": [
-                {"pluginName": package["name"], "servers": []}
-                for package in load_plugin_catalog()["packages"]
-            ],
-        }
-        hook_catalog.return_value = {
-            "schema": "workspace.hook.catalog.result.v1",
-            "plugins": [
-                {"pluginName": package["name"], "hooks": []}
-                for package in load_plugin_catalog()["packages"]
-            ],
-        }
         self.client.force_login(member)
 
         listed = self.client.get(f"/api/workspaces/{workspace.id}/plugins")
@@ -2592,11 +1957,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             WorkspacePluginEnablement.objects.filter(workspace=workspace).exists()
         )
 
-    @patch("app_core.http.workspaces.request_workspace_hook_catalog")
-    @patch("app_core.http.workspaces.request_workspace_mcp_catalog")
-    def test_workspace_plugin_projects_mcp_and_bearer_state_without_secret(
-        self, mcp_catalog, hook_catalog
-    ):
+    def test_workspace_plugin_projects_mcp_and_bearer_state_without_secret(self):
         user = User.objects.create_superuser(
             username="mcp-admin@example.com",
             email="mcp-admin@example.com",
@@ -2604,8 +1965,15 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         workspace = Workspace.objects.create(name="MCP workspace", createdBy=user)
         workspace.members.add(user)
+        from .chat_mcp import _contract_digest
+        tools = [{
+            "sourceName": "search_article", "name": "banana_search", "description": "Search bananas.",
+            "inputSchema": {"type": "object"}, "concurrencySafe": True, "scopes": ["banana:read"],
+        }]
         plugin_projection_fixture(self, "banana", [("mcpServers", "mcp.json", {
             "schema": "mcp_servers_v1", "servers": [{
+                "lifecycle": "auto", "startupTimeoutMs": 15000, "toolTimeoutMs": 60000,
+                "tools": tools, "modelContractDigest": _contract_digest("banana-source", tools),
                 "id": "banana-source", "transport": {"type": "streamableHttp",
                     "url": "https://banana.invalid/mcp", "bearerCredentialRef": "banana-token"},
             }],
@@ -2619,44 +1987,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
             created_by=user,
             updated_by=user,
         )
-        mcp_catalog.return_value = {
-            "schema": "workspace.mcp.catalog.result.v1",
-            "plugins": [
-                {
-                    "pluginName": "banana",
-                    "servers": [
-                        {
-                            "id": "banana-source",
-                            "modelContractDigest": f"sha256:{'c' * 64}",
-                            "transport": {
-                                "type": "streamableHttp",
-                                "endpoint": "https://banana.invalid/mcp",
-                            },
-                            "auth": {
-                                "type": "bearer",
-                                "credentialRef": "banana-token",
-                            },
-                            "startupTimeoutMs": 15000,
-                            "toolTimeoutMs": 60000,
-                            "tools": [
-                                {
-                                    "sourceName": "search_article",
-                                    "name": "banana_search",
-                                    "description": "Search bananas.",
-                                    "inputSchema": {"type": "object"},
-                                    "concurrencySafe": True,
-                                    "scopes": ["banana:read"],
-                                }
-                            ],
-                        }
-                    ],
-                },
-            ],
-        }
-        hook_catalog.return_value = {
-            "schema": "workspace.hook.catalog.result.v1",
-            "plugins": [{"pluginName": "banana", "hooks": []}],
-        }
         self.client.force_login(user)
 
         response = self.client.get(f"/api/workspaces/{workspace.id}/plugins/banana")
@@ -2674,11 +2004,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         self.assertNotIn("test-secret", response.content.decode("utf-8"))
 
-    @patch("app_core.http.workspaces.request_workspace_hook_catalog")
-    @patch("app_core.http.workspaces.request_workspace_mcp_catalog")
-    def test_workspace_plugin_projects_safe_hook_metadata(
-        self, mcp_catalog, hook_catalog
-    ):
+    def test_workspace_plugin_projects_safe_hook_metadata(self):
         user = User.objects.create_user(
             username="hook-owner@example.com", password="password"
         )
@@ -2689,26 +2015,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
                 "matcher": "write", "program": "hooks/private-guard", "args": ["private-hook-argument"],
                 "timeoutMs": 5000}],
         })], workspace=workspace)
-        mcp_catalog.return_value = {
-            "schema": "workspace.mcp.catalog.result.v1",
-            "plugins": [{"pluginName": "wiki", "servers": []}],
-        }
-        hook_catalog.return_value = {
-            "schema": "workspace.hook.catalog.result.v1",
-            "plugins": [
-                {
-                    "pluginName": "wiki",
-                    "hooks": [
-                        {
-                            "id": "guard_write",
-                            "event": "PreToolUse",
-                            "matcher": "write",
-                            "timeoutMs": 5000,
-                        }
-                    ],
-                }
-            ],
-        }
         self.client.force_login(user)
 
         response = self.client.get(f"/api/workspaces/{workspace.id}/plugins/wiki")
@@ -2718,7 +2024,9 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(plugin["errors"], [])
         self.assertEqual(plugin["displayName"], "Wiki")
         self.assertEqual((plugin["scope"], plugin["writable"]), ("workspace", True))
-        self.assertEqual(plugin["hooks"], hook_catalog.return_value["plugins"][0]["hooks"])
+        self.assertEqual(plugin["hooks"], [
+            {"id": "guard_write", "event": "PreToolUse", "matcher": "write", "timeoutMs": 5000},
+        ])
         self.assertNotIn("program", response.content.decode("utf-8"))
         self.assertNotIn("args", response.content.decode("utf-8"))
 
@@ -2807,7 +2115,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         settled = self.client.get(f"/api/sessions/{session.id}/context-usage")
         self.assertFalse(settled.json()["contextUsage"]["isCompacting"])
 
-    def test_workspace_skills_use_runtime_catalog_and_do_not_expose_plugin_paths(self):
+    def test_workspace_skills_do_not_expose_plugin_paths(self):
         user = User.objects.create_user(
             username="skill-member@example.com", password="password"
         )
@@ -2950,6 +2258,94 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         self.assertEqual(response.status_code, 404)
         self.assertEqual(SessionEvent.objects.filter(agent_run=agent_run).count(), 0)
+
+
+class ArtifactPublicationAcceptanceTests(InputPublicationFixture, TransactionTestCase):
+    serialized_rollback = True
+
+    def intent(self, call=CALL):
+        with guard_workspace_run(self.lease) as run:
+            append_locked(run, ("tool_call", {
+                "callId": call, "toolName": "publish_artifact", "providerId": "workspace",
+                "displayTarget": "publish_artifact", "normalizedInput": {"input_ref": self.ref},
+            }))
+
+    def publish(self, call=CALL):
+        return publish_input_artifact(self.lease, call, self.ref, recheck_inputs)
+
+    def test_artifact_publisher_streams_bytes_and_is_publication_idempotent(self):
+        with self.assertRaisesRegex(ArtifactPublishError, "artifact_scope_mismatch"):
+            self.publish()
+        self.intent()
+        with patch.object(self.store, "get_object", wraps=self.store.get_object) as opened:
+            first = self.publish()
+        opened.assert_called_once()
+        self.assertTrue({"storageKey", "storageVersionId", "path"}.isdisjoint(first))
+        self.assertEqual(first["sha256"], "sha256:" + hashlib.sha256(DATA).hexdigest())
+        self.assertEqual(first["sizeBytes"], len(DATA))
+        self.assertEqual(self.publish(), first)
+        with patch("app_core.artifact_publish.verify_artifact_bytes",
+                   side_effect=ArtifactStorageIntegrityError("artifact_storage_integrity_mismatch")):
+            with self.assertRaisesRegex(ArtifactPublishError, "artifact_storage_integrity_mismatch"):
+                self.publish()
+        second_call = "workspace:" + "2" * 64
+        self.intent(second_call)
+        duplicate = self.publish(second_call)
+        self.assertEqual(duplicate["artifactRef"], first["artifactRef"])
+        self.assertNotEqual(duplicate["publicationId"], first["publicationId"])
+        self.assertEqual(Artifact.objects.count(), 1)
+        self.assertEqual(ArtifactPublication.objects.filter(status="published").count(), 2)
+        saved = UserLibraryObject.objects.get(owner=self.user, objectKind="savedArtifact")
+        self.assertEqual(saved.status, "ready")
+        self.assertTrue(saved.storageKey.startswith(f"users/{self.user.pk}/library/"))
+        with default_storage.open(saved.storageKey, "rb") as content:
+            self.assertEqual(content.read(), DATA)
+        self.assertEqual(UserLibraryLink.objects.get(sourceKind="artifact").libraryObject_id, saved.pk)
+
+    def test_artifact_publisher_reuses_existing_library_copy_on_replay(self):
+        self.intent()
+        first = self.publish()
+        item = UserLibraryObject.objects.get(objectKind="savedArtifact")
+        with patch.object(self.store, "put_object") as upload, patch.object(default_storage, "save") as save:
+            self.assertEqual(self.publish(), first)
+        upload.assert_not_called()
+        save.assert_not_called()
+        self.assertEqual(UserLibraryObject.objects.get(objectKind="savedArtifact").pk, item.pk)
+        self.assertEqual(ArtifactPublication.objects.get().publicationId, first["publicationId"])
+
+    def test_artifact_publisher_leaves_transient_storage_failure_retryable(self):
+        self.intent()
+        with patch.object(self.store, "put_object", side_effect=EndpointConnectionError(endpoint_url="http://rustfs")):
+            with self.assertRaisesRegex(ArtifactPublishError, "artifact_storage_unavailable_before_dispatch"):
+                self.publish()
+        artifact = Artifact.objects.get()
+        self.assertEqual(artifact.status, "staging")
+        self.assertNotIn(artifact.storageKey, self.store.objects)
+        self.assertEqual(ArtifactPublication.objects.get().status, "staging")
+        self.assertFalse(UserLibraryObject.objects.filter(objectKind="savedArtifact").exists())
+        receipt = self.publish()
+        artifact.refresh_from_db()
+        self.assertEqual(artifact.status, "published")
+        self.assertEqual(ArtifactPublication.objects.get().publicationId, receipt["publicationId"])
+
+    def test_artifact_publish_leaves_publication_staging_when_library_copy_fails(self):
+        self.intent()
+        with patch("app_core.artifact_publish.default_storage.save", side_effect=OSError("library unavailable")):
+            with self.assertRaisesRegex(OSError, "library unavailable"):
+                self.publish()
+        artifact = Artifact.objects.get()
+        self.assertEqual(artifact.status, "staging")
+        with ArtifactLocator.from_artifact(artifact).open(len(DATA)) as staged:
+            self.assertEqual(staged.read(), DATA)
+        self.assertEqual(ArtifactPublication.objects.get().status, "staging")
+        self.assertFalse(UserLibraryObject.objects.filter(objectKind="savedArtifact").exists())
+        with patch.object(self.store, "put_object") as upload:
+            self.publish()
+        upload.assert_not_called()
+        artifact.refresh_from_db()
+        self.assertEqual(artifact.status, "published")
+        self.assertEqual(ArtifactPublication.objects.get().status, "published")
+        self.assertEqual(UserLibraryObject.objects.filter(objectKind="savedArtifact").count(), 1)
 
 
 class McpBearerCredentialAcceptanceTests(TestCase):
@@ -5104,21 +4500,8 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
             ]
         )
 
-        resolved = self.client.post(
-            "/internal/agent-runs/resolve-input",
-            data=json.dumps(
-                {
-                    "schema": "runtime.deferred_input.resolve.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": agent_run.authorization.digest,
-                    "inputRef": link.id,
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(resolved.status_code, 409)
-        self.assertEqual(resolved.json(), {"error": "stale_generation"})
+        with self.assertRaisesRegex(DeferredInputResolutionError, "stale_generation"):
+            resolve_deferred_input(agent_run, link.id, agent_run.authorization.digest)
 
     def test_session_upload_rejects_oversize_before_storage(self):
         self.client.force_login(self.member)
@@ -5159,7 +4542,7 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
         self.assertEqual(response.json(), {"error": "attachment_too_large"})
         self.assertFalse(SessionAssetLink.objects.filter(session=self.session).exists())
 
-    def test_authorized_input_read_uses_bound_async_storage_stream(self):
+    def test_authorized_input_read_checks_bound_storage_bytes(self):
         content = b"authorized source bytes"
         link = self.prepare_allowed_source_input(content)
         agent_run = AgentRun.objects.create(
@@ -5170,92 +4553,21 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
             prompt="stream input",
         )
         authorization = create_agent_run_authorization(agent_run)
-        resolved = self.client.post(
-            "/internal/agent-runs/resolve-input",
-            data=json.dumps(
-                {
-                    "schema": "runtime.deferred_input.resolve.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "inputRef": link.id,
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        ).json()["resolvedInput"]
-
-        response = self.client.post(
-            "/internal/agent-runs/read-input",
-            data=json.dumps(
-                {
-                    "schema": "runtime.deferred_input.read.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "inputRef": link.id,
-                    "sourceVersion": resolved["sourceVersion"],
-                    "sha256": resolved["sha256"],
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.is_async)
-        self.assertEqual(response["Content-Length"], str(len(content)))
-        self.assertEqual(response["X-Content-Sha256"], resolved["sha256"])
-        self.assertEqual(response["X-Source-Version"], resolved["sourceVersion"])
-        self.assertEqual(streaming_response_bytes(response), content)
-
-        descriptor = {
-            name: resolved[name]
-            for name in [
-                "inputRef",
-                "virtualPath",
-                "sizeBytes",
-                "sha256",
-                "sourceVersion",
-            ]
-        }
-        validation = self.client.post(
-            "/internal/agent-runs/validate-inputs",
-            data=json.dumps(
-                {
-                    "schema": "runtime.projected_input.validate.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "inputs": [descriptor],
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(validation.status_code, 200)
-        self.assertEqual(
-            validation.json(),
-            {
-                "schema": "runtime.projected_input.validate.v1",
-                "inputs": [{"inputRef": link.id, "state": "active"}],
-            },
-        )
-        descriptor["sizeBytes"] = 64 * 1024 * 1024 + 1
-        invalid = self.client.post(
-            "/internal/agent-runs/validate-inputs",
-            data=json.dumps(
-                {
-                    "schema": "runtime.projected_input.validate.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "inputs": [descriptor],
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(invalid.status_code, 400)
-        self.assertEqual(
-            invalid.json(), {"error": "projected_input_validation_invalid"}
-        )
+        resolved, source = resolved_input_storage(agent_run, link.pk, authorization.digest)
+        self.assertEqual(resolved["inputRef"], link.pk)
+        self.assertEqual(resolved["sha256"], self.allowedObject.sha256)
+        self.assertEqual(resolved["sizeBytes"], len(content))
+        self.assertEqual(resolved["sourceVersion"], str(self.allowedObject.contentGeneration))
+        with verified_copy(source, resolved["sizeBytes"], resolved["sha256"]) as checked:
+            self.assertEqual(checked.read(), content)
+        with self.assertRaisesRegex(DeferredInputBindingError, "digest mismatch"):
+            resolved_input_storage(agent_run, link.pk, "sha256:" + "0" * 64)
+        with self.assertRaisesRegex(DeferredInputResolutionError, "stale_generation"):
+            verified_copy(source, len(content) - 1, resolved["sha256"])
+        with default_storage.open(self.allowedObject.storageKey, "wb") as output:
+            output.write(b"!" * len(content))
+        with self.assertRaisesRegex(DeferredInputResolutionError, "stale_generation"):
+            verified_copy(source, resolved["sizeBytes"], resolved["sha256"])
 
     def test_agent_run_allocates_flat_stable_virtual_paths_with_collision_suffixes(self):
         links = []
@@ -5401,38 +4713,8 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
         with self.assertRaisesRegex(DeferredInputResolutionError, "asset_removed"):
             resolve_deferred_input(agent_run, link.id, authorization.digest)
 
-        validation = self.client.post(
-            "/internal/agent-runs/validate-inputs",
-            data=json.dumps(
-                {
-                    "schema": "runtime.projected_input.validate.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "inputs": [
-                        {
-                            name: resolved_input[name]
-                            for name in [
-                                "inputRef",
-                                "virtualPath",
-                                "sizeBytes",
-                                "sha256",
-                                "sourceVersion",
-                            ]
-                        }
-                    ],
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(validation.status_code, 200)
-        self.assertEqual(
-            validation.json(),
-            {
-                "schema": "runtime.projected_input.validate.v1",
-                "inputs": [{"inputRef": link.id, "state": "asset_removed"}],
-            },
-        )
+        with self.assertRaisesRegex(DeferredInputResolutionError, "asset_removed"):
+            resolved_input_storage(agent_run, link.pk, authorization.digest)
 
     def test_source_delete_preserves_frozen_history_and_reports_source_deleted(self):
         link = self.prepare_allowed_source_input(b"source history")
@@ -5476,39 +4758,8 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
         with self.assertRaisesRegex(DeferredInputResolutionError, "source_deleted"):
             resolve_deferred_input(agent_run, link.id, authorization.digest)
 
-        validation = self.client.post(
-            "/internal/agent-runs/validate-inputs",
-            data=json.dumps(
-                {
-                    "schema": "runtime.projected_input.validate.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "inputs": [
-                        {
-                            name: resolved_input[name]
-                            for name in [
-                                "inputRef",
-                                "virtualPath",
-                                "sizeBytes",
-                                "sha256",
-                                "sourceVersion",
-                            ]
-                        }
-                    ],
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(validation.status_code, 200)
-        self.assertEqual(
-            validation.json(),
-            {
-                "schema": "runtime.projected_input.validate.v1",
-                "inputs": [{"inputRef": link.id, "state": "source_deleted"}],
-            },
-        )
-
+        with self.assertRaisesRegex(DeferredInputResolutionError, "source_deleted"):
+            resolved_input_storage(agent_run, link.pk, authorization.digest)
         self.client.force_login(self.member)
         download = self.client.get(
             f"/api/source-objects/{self.allowedObject.id}/download"
@@ -5830,17 +5081,14 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
         run = AgentRun.objects.create(workspace=self.workspace, session=self.session, user=self.member, modelConfig=self.model, prompt="read")
         authorization = create_agent_run_authorization(run)
         specification = processing_specification()
-        body = {"schema": "workspace.mcp.credential.issue.v1", "agentRunId": run.id, "authorizationDigest": authorization.digest, "processingSpecification": specification, "specDigest": processing_spec_digest(specification)}
-        for headers in ({}, {"HTTP_X_INTERNAL_TOKEN": settings.INTERNAL_API_TOKEN, "HTTP_ORIGIN": "http://localhost"}):
-            rejected = self.client.post("/internal/mcp/credential", data=json.dumps(body), content_type="application/json", **headers)
-            self.assertEqual(rejected.status_code, 401)
-        headers = {"HTTP_X_INTERNAL_TOKEN": settings.INTERNAL_API_TOKEN}
-        invalid = self.client.post("/internal/mcp/credential", data=json.dumps({**body, "inputRefs": [link.id]}), content_type="application/json", **headers)
-        self.assertEqual(invalid.status_code, 400)
-        response = self.client.post("/internal/mcp/credential", data=json.dumps(body), content_type="application/json", **headers)
-        self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual(response["Cache-Control"], "no-store")
-        token = response.json()["accessToken"]
+        from .material_access import MaterialAccessContext
+        from .platform_mcp_auth import CredentialRejected, issue_credential
+
+        with self.assertRaises(CredentialRejected):
+            issue_credential(MaterialAccessContext(run.pk, "sha256:" + "0" * 64,
+                                                   specification, processing_spec_digest(specification)))
+        token = issue_credential(MaterialAccessContext(run.pk, authorization.digest,
+                                                       specification, processing_spec_digest(specification)))["accessToken"]
         listed = async_to_sync(call_material_tool)(token, "list_materials", {})
         self.assertEqual(listed.status_code, 200, listed.text)
         self.assertEqual([item["inputRef"] for item in listed.json()["result"]["structuredContent"]["items"]], [link.id])
