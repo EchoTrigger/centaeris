@@ -1,5 +1,6 @@
 """Authorize the accepted model call before crossing a tool boundary."""
 from hashlib import sha256
+import re
 
 from .artifact_publish import ArtifactPublishError, publish_input_artifact
 from .chat_children import CHILD_TOOLS, child_tool, validate_child
@@ -12,6 +13,9 @@ from .workspace_run_lease import guard_workspace_run
 def validate_tool(name, args, remote):
     if name in CHILD_TOOLS:
         validate_child(name, args)
+    elif name == "count_words":
+        if set(args) != {"text"} or not isinstance(args["text"], str):
+            raise ValueError("chat_tool_invalid")
     elif name == "publish_artifact":
         ref = args.get("input_ref")
         if set(args) != {"input_ref"} or not isinstance(ref, str) or not 0 < len(ref) <= 1024:
@@ -52,8 +56,8 @@ def _unresolved(run, name, arguments):
 
 
 def execute_tool(lease, call_id, name, arguments, remote, recheck):
-    key = _key(lease, call_id)
-    tool = remote.get(name)
+    key = f"{lease.run_id}:{call_id}" if name == "count_words" else _key(lease, call_id)
+    tool = remote.get(name) if name != "count_words" else None
     identity = {"callId": key, "toolName": name}
     error = None
     with guard_workspace_run(lease) as run:
@@ -80,6 +84,15 @@ def execute_tool(lease, call_id, name, arguments, remote, recheck):
                 **identity, "normalizedInput": arguments, "displayTarget": name,
                 "providerId": tool["plugin"] if tool else "workspace",
             }))
+
+        if name == "count_words":
+            if intent:
+                raise ValueError("chat_tool_outcome_unknown")
+            # Match ECMAScript whitespace, including BOM but excluding Python-only control separators.
+            words = re.finditer(r"[^\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+", arguments["text"])
+            result = str(sum(1 for _ in words))
+            append_tool_result_locked(run, identity, result, summary=result)
+            return result
 
     publication = None
     if name == "publish_artifact":

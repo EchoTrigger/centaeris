@@ -128,7 +128,7 @@ async function rerank(input: Extract<Request, { operation: 'rerank' }>) {
   return { body: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
 }
 
-async function execute(input: Request) {
+async function dispatchBackgroundRequest(input: Request) {
   if (input.operation === 'mcp') return mcp(input, async () => {
     // A server may spend seconds initializing. Ask the supervisor to recheck
     // authority just before a write, after validating the live directory.
@@ -160,7 +160,9 @@ async function execute(input: Request) {
     const result = await client.responses.create(body);
     return result.status === 'completed' && result.output_text ? { title: result.output_text } : incomplete;
   }
-  const body = { model, max_tokens: maxOutputTokens, messages: [
+  const tokenLimitField = new URL(client.baseURL).origin === 'https://api.openai.com'
+    ? 'max_completion_tokens' : 'max_tokens';
+  const body = { model, [tokenLimitField]: maxOutputTokens, messages: [
     ...(instructions ? [{ role: 'system' as const, content: instructions }] : []),
     { role: 'user' as const, content: prompt },
   ], ...options };
@@ -174,7 +176,7 @@ async function reply(line: string) {
   const input = request.safeParse(JSON.parse(line));
   if (!input.success) return { error: 'provider_request_rejected' };
   try {
-    return await execute(input.data);
+    return await dispatchBackgroundRequest(input.data);
   } catch (cause) {
     const status = cause instanceof OpenAI.APIError || cause instanceof Anthropic.APIError ? cause.status : undefined;
     const denied = status === 401 || status === 403;

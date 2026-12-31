@@ -1,16 +1,16 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { after, test } from 'node:test';
-import { execute } from '../dist/runner.js';
+import { runAgent } from '../dist/runner.js';
 import { chat, responses, messages, frames, native, paths, sse, upstream } from './upstream.mjs';
 
 let respond;
 const server = await upstream((...args) => respond(...args));
 after(() => server.close());
 
-async function run(api, send, { gateway, replay = [], abort, fail, cached, tools = true } = {}) {
+async function run(api, send, { gateway, replay = [], abort, fail, cached, tools = true, thinkingMode = 'high' } = {}) {
   const forwarded = server.forwarded;
-  const log = [], requests = [];
+  const log = [], requests = [], executed = [];
   const events = op => log.filter(item => item.op === op);
   const handle = (req, res, raw) => {
     assert.equal(req.url, paths[api]);
@@ -40,16 +40,20 @@ async function run(api, send, { gateway, replay = [], abort, fail, cached, tools
     if (msg.op === 'reserve') return { apiKey: 'local-only' };
     if (msg.op === 'beginTool' && cached?.[msg.callId]) return { result: cached[msg.callId] };
     if (msg.op === abort) controller.abort();
+    if (msg.op === 'beginTool' && msg.name === 'count_words') {
+      executed.push(msg.callId);
+      return { result: msg.callId === 'call_1' ? '1' : '2' };
+    }
     return {};
   };
   const input = {
-    id: 'test', op: 'run', api, model: 'fixture', thinkingMode: 'high', instructions: 'Be helpful.',
+    id: 'test', op: 'run', api, model: 'fixture', thinkingMode, instructions: 'Be helpful.',
     baseUrl: (gateway ? server.gateway : server.direct) + (gateway && api === messages ? '' : '/v1'),
     headers: { 'CommandCode-Session-Id': 'synthetic' }, tools, maxOutputTokens: 512, replay,
     messages: [{ role: 'user', content: 'first' }, { role: 'assistant', content: 'prior' },
       { role: 'user', content: 'count', images: ['data:image/png;base64,YQ=='] }],
   };
-  const result = execute(input, exchange, controller.signal);
+  const result = runAgent(input, exchange, controller.signal);
   try {
     if (fail || abort) await assert.rejects(result);
     else await result;
@@ -60,12 +64,12 @@ async function run(api, send, { gateway, replay = [], abort, fail, cached, tools
   assert.equal(events('reserve').length, requests.length);
   assert.equal(events('settle').length, requests.length);
   assert.ok(!JSON.stringify(log).includes('local-only'));
-  return { requests, events, log };
+  return { requests, events, log, executed };
 }
 
 for (const api of [chat, responses, messages]) {
   const expected = { prompt_tokens: 8, completion_tokens: 2, prompt_cache_hit_tokens: 3,
-    ...(api === messages ? { total_tokens: 10, cache_creation_input_tokens: 1, prompt_cache_miss_tokens: 5 }
+    ...(api === messages ? { cache_creation_input_tokens: 1, prompt_cache_miss_tokens: 5 }
       : { total_tokens: 12, reasoning_tokens: 1 }) };
   const turns = (res, n) => sse(res, frames(api, n === 1));
 
@@ -73,7 +77,7 @@ for (const api of [chat, responses, messages]) {
     test(api + (gateway ? ' proxy' : ' direct') + ' tool batch and continuation', async () => {
       const { events, requests, log } = await run(api, turns, { gateway });
       assert.deepEqual(events('settle').map(item => item.usage), [expected, expected]);
-      assert.deepEqual(events('tool').map(item => [item.callId, item.result]), [['call_1', '1'], ['call_2', '2']]);
+      assert.deepEqual(events('beginTool').map(item => [item.callId, item.arguments.text]), [['call_1', 'one'], ['call_2', 'two words']]);
       assert.deepEqual(events('text').map(item => item.text), ['final']);
       assert.deepEqual(log.slice(-2).map(item => item.op), ['text', 'settle']);
       const body = requests[1];
@@ -135,9 +139,10 @@ for (const api of [chat, responses, messages]) {
     });
     assert.deepEqual(resumed.requests, original.requests.slice(1));
     assert.equal(resumed.events('reserve')[0].fingerprint, original.events('reserve')[1].fingerprint);
-    assert.deepEqual(resumed.events('tool').map(t => t.callId), ['call_2']);
+    assert.deepEqual(resumed.executed, ['call_2']);
     const completed = await run(api, assert.fail, { replay, cached: { call_1: '1', call_2: '2' } });
     assert.deepEqual(completed.log.map(item => item.op), ['beginTool', 'beginTool']);
+    assert.deepEqual(completed.executed, []);
   });
 
   test(api + ' partial response and identity changes never release tools', async () => {
@@ -294,5 +299,34 @@ test('Messages partial and cancelled streams retain input without settling provi
   const failed = await run(messages, res => sse(res, [...partial,
     { type: 'error', error: { message: 'stop', usage: { output_tokens: 0 } } },
   ]), { fail: true });
-  assert.deepEqual(failed.events('settle')[0].usage, { ...input, completion_tokens: 0, total_tokens: 8 });
+  assert.deepEqual(failed.events('settle')[0].usage, { ...input, completion_tokens: 0 });
+});
+
+test('Messages preserves reported totals independently of input and output', async () => {
+  for (const total_tokens of [undefined, 0, 12]) {
+    const events = frames(messages);
+    events[0].message.usage = { input_tokens: 8, output_tokens: 1 };
+    events.at(-2).usage = { output_tokens: 2, total_tokens };
+    const result = await run(messages, res => sse(res, events));
+    assert.deepEqual(result.events('settle')[0].usage, {
+      prompt_tokens: 8, completion_tokens: 2, ...(total_tokens !== undefined && { total_tokens }),
+    });
+  }
+});
+
+test('OpenAI reasoning preserves disabled, standard and gateway-specific settings on the wire', async () => {
+  for (const thinkingMode of ['', 'none', 'high', 'vendor-high']) {
+    for (const api of [chat, responses]) {
+      const { requests: [body] } = await run(api, res => sse(res, frames(api)), { thinkingMode, tools: false });
+      if (api === chat) {
+        assert.equal(body.reasoning_effort, thinkingMode || undefined);
+        assert.equal(body.reasoning, undefined);
+      } else {
+        assert.deepEqual(body.include, ['reasoning.encrypted_content']);
+        assert.deepEqual(body.reasoning, thinkingMode ? {
+          effort: thinkingMode, ...(thinkingMode !== 'none' && { summary: 'auto' }),
+        } : undefined);
+      }
+    }
+  }
 });

@@ -1,16 +1,16 @@
 import type OpenAI from 'openai';
-import type { Completion } from './completion.js';
+import type { CompletionObserver } from './completion.js';
 
 // Check raw SDK identities. A response.completed snapshot is authoritative
 // only if it describes the same response, calls and items seen in deltas.
-export class Responses {
+export class ResponsesObserver {
   private id?: string;
   private items = new Map<number, string>();
   private calls = new Map<number, string>();
   private names = new Map<number, string>();
   complete = false;
 
-  observe(event: OpenAI.Responses.ResponseStreamEvent, completion: Completion) {
+  observe(event: OpenAI.Responses.ResponseStreamEvent, completion: CompletionObserver) {
     if (this.complete) throw Error('Unexpected event after response');
     if ('response' in event) {
       const { id, status, usage, output } = event.response;
@@ -19,9 +19,8 @@ export class Responses {
       if (event.type === 'response.failed' || event.type === 'response.incomplete' ||
           event.type === 'response.completed') {
         completion.observeUsage(usage);
-        if (event.type !== 'response.completed' || status !== 'completed' || event.response.error) {
-          throw Error('Unsuccessful response');
-        }
+        if (event.type !== 'response.completed') return; // OpenAIResponsesModel rejects the failure.
+        if (status !== 'completed' || event.response.error) throw Error('Unsuccessful response');
         for (const [index, item] of output.entries()) this.check(index, item);
         if (this.items.size !== output.length || new Set(this.items.values()).size !== output.length) {
           throw Error('Invalid response output');

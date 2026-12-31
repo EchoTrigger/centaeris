@@ -50,7 +50,7 @@ class FileDeliveryTests(InputPublicationFixture, TransactionTestCase):
 
     def finish(self, *, attempts=2):
         self.settle({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]})
-        self.dispatch.receive({"op": "continue"})
+        self.dispatch.receive({"op": "continue", "finalOutput": "done"})
         self.run_row.refresh_from_db()
         self.assertEqual(self.run_row.status, "completed")
         self.assertEqual(ModelRunLog.objects.count(), attempts)
@@ -108,7 +108,7 @@ class FileDeliveryTests(InputPublicationFixture, TransactionTestCase):
         }, content_type="application/json")
         self.assertEqual(response.status_code, 202, response.content)
         self.settle({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]})
-        message, = self.dispatch.receive({"op": "continue"})["messages"]
+        message, = self.dispatch.receive({"op": "continue", "finalOutput": "done"})["messages"]
         self.assertIn(f"image.png (input_ref: {ref})", message["content"])
         self.assertTrue(message["images"][0].startswith("data:image/png;base64,"))
 

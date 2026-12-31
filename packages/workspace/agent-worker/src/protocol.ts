@@ -100,8 +100,7 @@ export function toolSchemas(input: RunInput) {
   if (input.workspaceTools) {
     for (const [name, schema] of Object.entries(interactiveArgs)) schemas.set(name, schema);
     for (const { name } of input.workspaceTools) {
-      if (schemas.has(name)) throw Error('Duplicate tool');
-      // Workspace checks the full plugin contract before acknowledging a batch.
+      // The host validates each remote contract just before invocation.
       schemas.set(name, remoteArgs);
     }
   }
@@ -112,13 +111,11 @@ export type RunInput = z.infer<typeof runInput>;
 export type Usage = Record<string, number> | null;
 export type Status = 'success' | 'not_sent' | 'unmetered_rejection' | 'error' | 'cancelled';
 export type Turn = protocol.StreamEventResponseCompleted['response'];
-type CountCall = { name: 'count_words'; callId: string; arguments: z.infer<typeof toolArgs.count_words> };
 export type MaterialTool = Exclude<keyof typeof toolArgs, 'count_words'>;
 export type Request =
   | { op: 'reserve'; fingerprint: string }
   | { op: 'settle'; status: Status; usage: Usage; error: string; response?: Turn }
   | { op: 'text'; text: string }
-  | { op: 'continue' }
-  | { op: 'beginTool'; name: string; callId: string; arguments: Record<string, unknown> }
-  | (CountCall & { op: 'tool'; result: string });
-export type Exchange = (request: Request) => Promise<Omit<Reply, 'op' | 'id' | 'ok'>>;
+  | { op: 'continue'; finalOutput: string }
+  | { op: 'beginTool'; name: string; callId: string; arguments: Record<string, unknown> };
+export type Exchange = (request: Request, signal?: AbortSignal) => Promise<Omit<Reply, 'op' | 'id' | 'ok'>>;

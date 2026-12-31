@@ -19,7 +19,7 @@ from .model_quota_dispatch import model_reservation, model_settlement, settle_mo
 from .model_usage import ModelAttempt, model_attempt
 from .models import ModelRunLog
 from .shared_source_scope import render_shared_material_message
-from .workspace_chat import append_text, begin_chat_locked, begin_tool, deliver_response, finish_chat, record_tool
+from .workspace_chat import append_text, begin_chat_locked, deliver_response, finish_chat, response_text
 from .workspace_run_lease import WorkspaceLeaseLost, WorkspaceRunLease, guard_workspace_run
 
 
@@ -76,9 +76,6 @@ def _batch(response, remote=None):
         if name in CITABLE_TOOLS:
             if "delivery" in args or not VALIDATORS[name].is_valid(args):
                 raise ValueError("chat_tool_invalid")
-        elif name == "count_words":
-            if set(args) != {"text"} or not isinstance(args["text"], str):
-                raise ValueError("chat_tool_invalid")
         else:
             validate_tool(name, args, remote or {})
         calls[call_id] = (name, args)
@@ -94,7 +91,7 @@ class ChatDispatch:
     completed: set = field(default_factory=set)
     materials: ChatMaterials | None = None
     tools: bool = False
-    final: bool = False
+    final_output: str | None = None
     failure: str = "model_request_failed"
     retry_fingerprint: str = ""
     retry_used: bool = False
@@ -141,20 +138,20 @@ class ChatDispatch:
             self._accept(item["response"])
             replay.append({"response": item["response"]})
             if attempt_id in continuations:
-                if not self.final:
+                if not self.final_output:
                     raise ValueError("chat_response_conflict")
                 items = [supplements[key] for key in continuations[attempt_id]]
-                self.replay_inputs.append(input_messages(run, items))
+                self.replay_inputs.append((self.final_output, input_messages(run, items)))
                 self.delivered_inputs.extend(items)
-                self.final = False
+                self.final_output = None
         return replay
 
     def _accept(self, response):
         calls = _batch(response, self.remote)
-        if self.final or (calls and not self.tools) or self.calls.keys() & calls.keys():
+        if self.final_output or (calls and not self.tools) or self.calls.keys() & calls.keys():
             raise ValueError("chat_response_conflict")
         self.calls.update(calls)
-        self.final = not calls
+        self.final_output = None if calls else response_text(response)
 
     def start(self, tools):
         # A predecessor released the send permission without a receipt. Only
@@ -200,12 +197,16 @@ class ChatDispatch:
         recheck_inputs(run, self.delivered_inputs)
 
     @transaction.atomic
-    def _continue(self):
+    def _continue(self, final_output):
         if self.pending:
             raise ValueError("chat_attempt_invalid")
         if self.replay_inputs:
-            return {"messages": self.replay_inputs.pop(0)}
-        if not self.final or self.calls.keys() != self.completed:
+            expected, messages = self.replay_inputs[0]
+            if final_output != expected:
+                raise ValueError("chat_response_conflict")
+            self.replay_inputs.pop(0)
+            return {"messages": messages}
+        if final_output != self.final_output or self.calls.keys() != self.completed:
             raise ValueError("chat_response_conflict")
         with guard_workspace_run(self.lease) as run:
             self._recheck(run)
@@ -214,7 +215,7 @@ class ChatDispatch:
                 messages = input_messages(run, items)
                 accept_supplements(run, items)
                 self.delivered_inputs.extend(items)
-                self.final = False
+                self.final_output = None
                 return {"messages": messages}
         # Seal under the same Session lock as the queue read. No late input can
         # get an acceptance receipt between an empty read and completion.
@@ -223,7 +224,7 @@ class ChatDispatch:
         return {}
 
     def reserve(self, fingerprint):
-        if self.pending or self.route is None or self.final or self.calls.keys() != self.completed:
+        if self.pending or self.route is None or self.final_output or self.calls.keys() != self.completed:
             raise ValueError("chat_attempt_invalid")
         if self.retry_fingerprint and (self.retry_used or self.retry_fingerprint != fingerprint):
             raise ValueError("chat_retry_denied")
@@ -289,8 +290,8 @@ class ChatDispatch:
         if self.released:
             raise WorkspaceLeaseLost()
         match message:
-            case {"op": "continue"} if len(message) == 1:
-                return self._continue()
+            case {"op": "continue", "finalOutput": str(output)} if len(message) == 2:
+                return self._continue(output)
             case {"op": "reserve", "fingerprint": fingerprint} if len(message) == 2:
                 return self.reserve(fingerprint)
             case {"op": "settle", "status": _, "usage": _, "error": _} if self.pending:
@@ -303,9 +304,7 @@ class ChatDispatch:
                 # Execute the accepted arguments, never a worker-supplied replacement.
                 _, accepted = self.calls[call_id]
                 try:
-                    if name == "count_words":
-                        result = begin_tool(self.lease, call_id, name, accepted)
-                    elif name in CITABLE_TOOLS:
+                    if name in CITABLE_TOOLS:
                         result = self.materials.execute(self.lease, call_id, name, accepted)
                     else:
                         result = execute_tool(self.lease, call_id, name, accepted, self.remote, self._recheck)
@@ -316,16 +315,8 @@ class ChatDispatch:
                     if str(exc) == "chat_tool_outcome_unknown":
                         self.failure = str(exc)
                     raise
-                if result is None:
-                    return {}
                 self.completed.add(call_id)
                 return {"result": result}
-            case {"op": "tool", "callId": str(call_id), "name": "count_words",
-                  "arguments": {"text": str()} as args, "result": str(result)} if (
-                len(message) == 5 and self.calls.get(call_id) == ("count_words", args) and result.isdecimal()
-            ):
-                record_tool(self.lease, call_id, "count_words", args, result)
-                self.completed.add(call_id)
             case _:
                 raise ValueError("chat_worker_message_invalid")
         return {}
@@ -339,4 +330,4 @@ class ChatDispatch:
             settle_model_attempt(self.pending, status="error", error=self.failure)
             self.pending = None
             success = False
-        finish_chat(self.lease, success and self.final and self.calls.keys() == self.completed, self.failure)
+        finish_chat(self.lease, success and self.final_output is not None and self.calls.keys() == self.completed, self.failure)

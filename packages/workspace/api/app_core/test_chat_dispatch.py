@@ -17,7 +17,10 @@ from .model_quota_dispatch import model_settlement
 from .models import AgentRun, ModelRunLog, ProviderCredential, WorkspaceModelAccess
 from .test_quota_dispatch import create_model
 from .test_workspace_run_lease import WebRunFixture
-from .workspace_run_lease import WorkspaceLeaseLost, cancel_workspace_run, claim_workspace_run, renew_workspace_run
+from .workspace_chat import append_locked
+from .workspace_run_lease import (
+    WorkspaceLeaseLost, cancel_workspace_run, claim_workspace_run, guard_workspace_run, renew_workspace_run,
+)
 
 
 @override_settings(WORKSPACE_EXECUTOR="worker")
@@ -58,10 +61,6 @@ class ChatDispatchTests(WebRunFixture, TransactionTestCase):
         })
         self.dispatch.receive({
             "op": "beginTool", "callId": "call", "name": "count_words", "arguments": {"text": "a b"},
-        })
-        self.dispatch.receive({
-            "op": "tool", "callId": "call", "name": "count_words",
-            "arguments": {"text": "a b"}, "result": "2",
         })
         ProviderCredential.objects.filter(provider=self.model.provider).update(version=2)
         with self.assertRaisesRegex(ValueError, "chat_route_changed"):
@@ -215,11 +214,23 @@ class ChatDispatchTests(WebRunFixture, TransactionTestCase):
         self.assertEqual((log.promptTokens, log.completionTokens, log.totalTokens), (8, 2, 12))
         self.assertEqual(self.run_record.events.filter(payload__type="model_response").count(), 1)
 
+    def test_worker_cannot_substitute_a_draft_for_the_settled_answer(self):
+        self.dispatch.reserve("a" * 64)
+        self.dispatch.receive({"op": "text", "text": "draft"})
+        self.dispatch.receive(self.success())
+        with self.assertRaisesRegex(ValueError, "chat_response_conflict"):
+            self.dispatch.receive({"op": "continue", "finalOutput": "draft"})
+        self.assertFalse(self.run_record.events.filter(payload__type="assistant_message").exists())
+        self.dispatch.receive({"op": "continue", "finalOutput": "done"})
+        message = self.run_record.events.get(payload__type="assistant_message")
+        self.assertEqual(message.payload["payload"]["modelMarkdown"], "done")
+
     def test_partial_batch_reuses_results_and_requires_all_approved_operations(self):
         self.dispatch.reserve("a" * 64)
         self.dispatch.receive(self.success("a", "b"))
-        self.dispatch.receive(self.begin("a"))
-        self.dispatch.receive(self.begin("a") | {"op": "tool", "result": "2"})
+        self.assertEqual(self.dispatch.receive(self.begin("a")), {"result": "2"})
+        with self.assertRaisesRegex(ValueError, "chat_worker_message_invalid"):
+            self.dispatch.receive(self.begin("a") | {"op": "tool", "result": "99"})
         other = self.takeover()
         replay = other.start(True)["replay"]
         self.assertEqual(replay, [{"response": self.success("a", "b")["response"]}])
@@ -229,8 +240,7 @@ class ChatDispatchTests(WebRunFixture, TransactionTestCase):
                 other.receive(message)
         with self.assertRaisesRegex(ValueError, "chat_attempt_invalid"):
             other.reserve("b" * 64)
-        self.assertEqual(other.receive(self.begin("b")), {})
-        other.receive(self.begin("b") | {"op": "tool", "result": "2"})
+        self.assertEqual(other.receive(self.begin("b")), {"result": "2"})
         other.reserve("b" * 64)
         self.assertEqual(self.run_record.events.filter(payload__type="tool_call").count(), 2)
         self.assertEqual(self.run_record.events.filter(payload__type="tool_result").count(), 2)
@@ -238,7 +248,11 @@ class ChatDispatchTests(WebRunFixture, TransactionTestCase):
     def test_dispatched_tool_without_a_result_is_not_reexecuted(self):
         self.dispatch.reserve("a" * 64)
         self.dispatch.receive(self.success("a"))
-        self.dispatch.receive(self.begin("a"))
+        with guard_workspace_run(self.dispatch.lease) as run:
+            append_locked(run, ("tool_call", {
+                "callId": f"{run.pk}:a", "toolName": "count_words",
+                "normalizedInput": {"text": "one two"}, "displayTarget": "count_words", "providerId": "workspace",
+            }))
         other = self.takeover()
         other.start(True)
         with self.assertRaisesRegex(ValueError, "chat_tool_outcome_unknown"):

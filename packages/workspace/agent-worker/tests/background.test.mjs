@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../dist/background.js', import.meta.url));
 
-async function fixture(t) {
+async function fixture(t, { localTransport = false } = {}) {
   const calls = [];
   const server = createServer(async (request, response) => {
     let body = '';
@@ -47,7 +47,11 @@ async function fixture(t) {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const origin = 'http://127.0.0.1:' + server.address().port;
-  const child = spawn(process.execPath, [script], { stdio: ['pipe', 'pipe', 'pipe'] });
+  // Exercise endpoint selection in the SDK client, then deliver every request to the local fixture.
+  const preload = `const send = globalThis.fetch;
+    globalThis.fetch = (url, init) => send('${origin}' + new URL(url).pathname, init);`;
+  const args = localTransport ? ['--import', 'data:text/javascript,' + encodeURIComponent(preload), script] : [script];
+  const child = spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   let errors = '';
   child.stderr.on('data', data => { errors += data; });
@@ -99,6 +103,25 @@ test('SDK listing, diagnosis and title requests remain separate for each API', {
     assert.equal(calls.at(-1).body.model, 'model-a');
   }
   assert.equal(calls.length, 12);
+});
+
+test('Chat title and diagnostic output limits follow the SDK endpoint contract', async t => {
+  const { send, calls } = await fixture(t, { localTransport: true });
+  for (const [baseUrl, official] of [
+    ['https://api.openai.com/v1', true],
+    ['https://api.openai.com:8443/v1', false],
+    ['https://api.openai.com.example/v1', false],
+  ]) {
+    const model = { api: 'openai-completions', baseUrl, model: 'o3', maxOutputTokens: 1024, headers: {} };
+    assert.deepEqual(await send({ ...model, operation: 'diagnostic' }), { status: 200 });
+    assert.deepEqual(await send({ ...model, operation: 'title', prompt: 'hello', instructions: 'Summarize',
+      thinkingMode: official ? 'high' : 'vendor-high' }), { title: '标题' });
+    for (const { body } of calls.slice(-2)) {
+      assert.equal(body.max_completion_tokens, official ? 1024 : undefined);
+      assert.equal(body.max_tokens, official ? undefined : 1024);
+    }
+    assert.equal(calls.at(-1).body.reasoning_effort, official ? 'high' : 'vendor-high');
+  }
 });
 
 test('model listing rejects redirects and malformed pages without retry or raw errors', async t => {

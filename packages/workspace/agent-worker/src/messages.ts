@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { ModelRequest, protocol } from '@openai/agents';
 import { anthropicClient, thinkingOptions } from './clients.js';
-import { ProviderFailure, type Completion, type ErrorFrame } from './completion.js';
+import { ProviderFailure, type CompletionObserver, type ErrorFrame } from './completion.js';
 import type { RunInput, Turn } from './protocol.js';
 
 function conversation(input: ModelRequest['input']): Anthropic.MessageParam[] {
@@ -48,10 +48,13 @@ function outputOf(message: Anthropic.Message, args: Map<number, string>): Turn['
       case 'redacted_thinking':
         output.push({ type: 'reasoning', content: [], providerData: { thinkingBlock: block } });
         break;
-      case 'text':
-        output.push({ type: 'message', role: 'assistant', status: 'completed',
-          content: [{ type: 'output_text', text: block.text }] });
+      case 'text': {
+        const last = output.at(-1);
+        const part = { type: 'output_text' as const, text: block.text };
+        if (last?.type === 'message' && last.role === 'assistant') last.content.push(part);
+        else output.push({ type: 'message', role: 'assistant', status: 'completed', content: [part] });
         break;
+      }
       case 'tool_use':
         // The SDK tolerates partial JSON during streaming. Verify the original
         // argument bytes as a complete document before releasing any call.
@@ -72,7 +75,7 @@ function outputOf(message: Anthropic.Message, args: Map<number, string>): Turn['
 export async function* messages(
   route: RunInput & Parameters<typeof anthropicClient>[0],
   request: ModelRequest,
-  completion: Completion,
+  completion: CompletionObserver,
 ): AsyncGenerator<protocol.StreamEvent> {
   const client = anthropicClient(route);
   const tools = request.tools.map(tool => {

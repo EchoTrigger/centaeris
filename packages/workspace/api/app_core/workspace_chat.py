@@ -1,5 +1,4 @@
 """Commit Web chat facts under the Session and Run locks held by the lease guard."""
-import hashlib
 from itertools import groupby
 from operator import attrgetter
 
@@ -193,46 +192,50 @@ def deliver_response(run, attempt_id, response, route_digest, *, history_after, 
         raise ValueError("chat_response_conflict")
 
 
-def begin_tool(lease: WorkspaceRunLease, call_id: str, name: str, arguments: dict):
-    with guard_workspace_run(lease) as run:
-        if (name != "count_words" or not call_id.strip() or not call_id.isprintable() or len(call_id.encode()) > 192
-                or set(arguments) != {"text"} or not isinstance(arguments["text"], str)):
-            raise ValueError("chat_tool_invalid")
-        # Operation detail lookup is Session-scoped. Bind the provider's call ID to this Run.
-        identity = {"toolName": name, "callId": f"{run.pk}:{call_id}"}
-        prior = list(run.events.filter(payload__payload__callId=identity["callId"]).order_by(
-            "sequence",
-        ).values_list("payload", flat=True))
-        if prior:
-            if ([event["type"] for event in prior] == ["tool_call", "tool_result"]
-                    and prior[0]["payload"]["normalizedInput"] == arguments
-                    and all(event["payload"]["toolName"] == name for event in prior)):
-                return prior[1]["payload"]["modelContent"]
-            raise ValueError("chat_tool_outcome_unknown")
-        # This commit is the dispatch permission. A lost reply must not cause
-        # a second execution, even for a tool that happens to be pure today.
-        append_locked(run, ("tool_call", {
-            **identity, "normalizedInput": arguments, "displayTarget": name, "providerId": "workspace",
-            "toolContractDigest": "sha256:" + hashlib.sha256(b"count_words(text:string)").hexdigest(),
-        }))
-
-
-def record_tool(lease: WorkspaceRunLease, call_id: str, name: str, arguments: dict, result: str):
-    with guard_workspace_run(lease) as run:
-        identity = {"toolName": name, "callId": f"{run.pk}:{call_id}"}
-        prior = list(run.events.filter(payload__payload__callId=identity["callId"]).values_list("payload", flat=True))
-        if (len(prior) != 1 or prior[0]["type"] != "tool_call"
-                or prior[0]["payload"]["toolName"] != name or prior[0]["payload"]["normalizedInput"] != arguments):
-            raise ValueError("chat_tool_invalid")
-        append_tool_result_locked(run, identity, result, summary=result)
-
-
 def append_tool_result_locked(run, identity, result, *, summary, state="successWithOutput"):
     append_locked(run, ("tool_result", {
         **identity, "resultState": state, "modelContent": result,
         "fullOutputPath": None, "outputStartByte": None, "outputByteLength": len(result.encode()),
         "outputComplete": True, "summary": summary, "operations": [], "modelInputImages": [], "latencyMs": 0,
     }))
+
+
+def response_text(response):
+    """Match getOutputText for the SDK's text agent and supported response items."""
+    if not isinstance(response, dict) or not isinstance(response.get("output"), list):
+        raise ValueError("chat_response_invalid")
+    messages = []
+    segmented = False
+    for item in response["output"]:
+        match item:
+            case {"type": "reasoning"}:
+                segmented = True
+            case {"type": "message", "role": "assistant", "content": list(parts)}:
+                if item.get("status", "completed") != "completed":
+                    raise ValueError("chat_response_invalid")
+                blocks = []
+                for part in parts:
+                    match part:
+                        case {"type": "output_text", "text": str(text)}:
+                            blocks.append(text)
+                        case _:
+                            raise ValueError("chat_response_invalid")
+                messages.append("".join(blocks))
+            case _:
+                raise ValueError("chat_response_invalid")
+    text = "".join(messages if segmented else messages[-1:])
+    if not text.strip() or "\0" in text:
+        raise ValueError("chat_answer_missing")
+    return text
+
+
+def committed_answer(run):
+    latest = run.events.filter(payload__type__in=("model_response", "workspace_continue")).order_by(
+        "-sequence",
+    ).values_list("payload__payload", flat=True).first()
+    if not latest or "response" not in latest:
+        raise ValueError("chat_answer_missing")
+    return latest["attemptId"], response_text(latest["response"])
 
 
 def partial_answer(events):
@@ -252,14 +255,13 @@ def published_refs(run):
 
 
 def _seal(run, terminal):
-    text = partial_answer(run.events)
+    success = terminal[0] == "agent_run_completed"
+    text = committed_answer(run)[1] if success else partial_answer(run.events)
     facts = []
-    if terminal[0] == "agent_run_completed" and not text.strip():
-        raise ValueError("chat_answer_missing")
     if text:
         facts.append(("assistant_message", {
             "messageId": f"message:{run.turn_id}:assistant", "modelMarkdown": text, "artifactRefs": published_refs(run),
-            "status": "done" if terminal[0] == "agent_run_completed" else "error",
+            "status": "done" if success else "error",
         }))
     append_locked(run, *facts, terminal)
 

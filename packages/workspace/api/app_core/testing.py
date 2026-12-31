@@ -5,6 +5,15 @@ def create_session(*, workspace, owner, **fields):
     return Session.objects.create(workspace=workspace, owner=owner, **fields)
 
 
+def deliver_chat_answer(lease, text):
+    from .workspace_chat import deliver_response
+    from .workspace_run_lease import guard_workspace_run
+
+    message = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]}
+    with guard_workspace_run(lease) as run:
+        deliver_response(run, "answer", {"output": [message]}, "route", history_after=0, remote={})
+
+
 def release_simulated_run(test_case, agent_run):
     """Drive business release for a Run whose execution is simulated."""
     from .environment_lifecycle import (

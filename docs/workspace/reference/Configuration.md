@@ -460,18 +460,27 @@ provider controls model concurrency. The worker waits for the local pipe to
 drain before claiming more work. It can start other runs while the provider
 is responding. Workspace token quotas still apply to every request.
 
-Use `--no-tools` for text-only testing. Otherwise the only available
-tool is `count_words`, which counts whitespace-separated words in memory.
-Start a new Session with an enabled Chat Completions, Responses or Anthropic Messages model and a
-configured HTTPS provider. Use plain text. Legacy history still needs its
-projection service. The worker cannot execute attachments or edit earlier turns.
+Start a Session with an enabled Chat Completions, Responses or Anthropic
+Messages model and an HTTPS provider. Use `--no-tools` to disable tool calls.
+With tools enabled, the agent can count words, search and read authorized
+materials, ask questions, delegate tasks and call configured MCP tools.
+`publish_artifact` returns an unchanged personal attachment accepted in this
+turn. It cannot turn shared read access into a permanent personal copy.
+
+The worker can resume sealed conversations without starting a compute
+environment. During generation, the Web client shows text as it arrives.
+On success, the worker checks the SDK's `finalOutput` against the settled
+response. Only the final answer enters subsequent conversation history.
+A failed or cancelled turn can still display its draft.
 
 Each provider request, including a continuation after a tool, reserves the
 configured context limit as a conservative upper bound. A reported total
-replaces that hold. Unknown consumption retains the hold until its quota
-window expires. Cancellation ends publication rights immediately. Late usage
-can still settle the original request. A replacement worker resumes from recorded responses and
-tool results. It stops if it cannot determine whether an operation ran.
+replaces that hold. When a provider reports only input and output counts,
+the total stays unknown and the hold remains until its quota window expires.
+Cancellation ends publication rights immediately. Late usage can still
+settle the original request. A replacement worker resumes from recorded
+responses and tool results. If the outcome of a write is unknown, the
+worker looks up the original operation and never repeats the write.
 
 ## Storage and concurrency
 
