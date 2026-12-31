@@ -47,8 +47,7 @@ class ChatMaterialFixture(SharedMaterialFixture, WebRunFixture):
         start = self.dispatch.start(True)
         self.assertIn("Policies", start["messages"][-2]["content"])
         self.assertNotIn("Unselected", str(start))
-        self.profile.assert_not_called()
-        self.schedule.assert_not_called()
+        self.assertEqual(self.run_record.allocation_state, "neverAllocated")
 
     def intent(self, name="search_materials", call_id="search", **args):
         args = args or {"query": "Travel", "scope": "shared"}

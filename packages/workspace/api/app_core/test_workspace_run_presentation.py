@@ -163,7 +163,7 @@ class WorkspaceRunPresentationTests(OperationFixture, TransactionTestCase):
         session = accepted["sessionId"]
         lease = claim_workspace_run(accepted["agentRunId"])
         begin_chat(lease)
-        text = "中" * 25000
+        text = "中" * 349525 + "x"  # Exactly 1 MiB, including split UTF-8 boundaries.
         append_text(lease, text)
         deliver_chat_answer(lease, text)
         finish_chat(lease, True)
