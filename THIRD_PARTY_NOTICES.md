@@ -91,3 +91,10 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## CEL expression descriptors
+
+The Workspace API uses [CEL specification v0.25.1](https://github.com/cel-expr/cel-spec/tree/v0.25.1)
+descriptors from Google LLC under Apache-2.0. The API includes the
+[license](packages/workspace/api/app_core/third_party/cel/LICENSE) and
+[provenance and regeneration instructions](packages/workspace/api/app_core/third_party/cel/NOTICE).

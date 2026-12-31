@@ -139,6 +139,7 @@ dependencies = [
     { name = "authlib" },
     { name = "backports-zstd" },
     { name = "boto3" },
+    { name = "cel-expr-python" },
     { name = "celery", extra = ["redis"] },
     { name = "cryptography" },
     { name = "defusedxml" },
@@ -152,7 +153,9 @@ dependencies = [
     { name = "jsonschema" },
     { name = "lxml" },
     { name = "mcp-types" },
+    { name = "pebble" },
     { name = "pillow" },
+    { name = "protobuf" },
     { name = "psycopg", extra = ["binary"] },
     { name = "psycopg-pool" },
     { name = "pydantic" },
@@ -173,6 +176,7 @@ requires-dist = [
     { name = "authlib", specifier = "==1.9.1" },
     { name = "backports-zstd", specifier = "==1.8.0" },
     { name = "boto3", specifier = "==1.43.97" },
+    { name = "cel-expr-python", specifier = "==0.1.4" },
     { name = "celery", extras = ["redis"], specifier = "==5.6.3" },
     { name = "cryptography", specifier = "==49.0.0" },
     { name = "defusedxml", specifier = "==0.7.1" },
@@ -186,7 +190,9 @@ requires-dist = [
     { name = "jsonschema", specifier = "==4.26.0" },
     { name = "lxml", specifier = "==6.1.1" },
     { name = "mcp-types", specifier = "==2.2.0" },
+    { name = "pebble", specifier = "==5.2.3" },
     { name = "pillow", specifier = "==12.3.0" },
+    { name = "protobuf", specifier = "==7.35.1" },
     { name = "psycopg", extras = ["binary"], specifier = "==3.3.4" },
     { name = "psycopg-pool", specifier = "==3.3.3" },
     { name = "pydantic", specifier = "==2.13.4" },
@@ -379,6 +385,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/99/39/e7410db7f6f56de57744ea52a115084ceb2735f4d44973f349bb92136586/brotlicffi-1.2.0.1-cp38-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:6f3314a3476f59e5443f9f72a6dff16edc0c3463c9b318feaef04ae3e4683f5a", size = 1536838, upload-time = "2026-03-05T19:54:00.705Z" },
     { url = "https://files.pythonhosted.org/packages/a6/75/6e7977d1935fc3fbb201cbd619be8f2c7aea25d40a096967132854b34708/brotlicffi-1.2.0.1-cp38-abi3-win32.whl", hash = "sha256:82ea52e2b5d3145b6c406ebd3efb0d55db718b7ad996bd70c62cec0439de1187", size = 343337, upload-time = "2026-03-05T19:54:02.446Z" },
     { url = "https://files.pythonhosted.org/packages/d8/ef/e7e485ce5e4ba3843a0a92feb767c7b6098fd6e65ce752918074d175ae71/brotlicffi-1.2.0.1-cp38-abi3-win_amd64.whl", hash = "sha256:da2e82a08e7778b8bc539d27ca03cdd684113e81394bfaaad8d0dfc6a17ddede", size = 379026, upload-time = "2026-03-05T19:54:04.322Z" },
+]
+
+[[package]]
+name = "cel-expr-python"
+version = "0.1.4"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ba/89/9e76c9a1200d48b5a9c75c4cc3cf7da5a3cc10b3377834389b9bb28e9370/cel_expr_python-0.1.4-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:814fd3faad83ea0cc0d0dc9dbe4b99293b031976b5ffb8cc57e034fc02cbf47c", size = 15271895, upload-time = "2026-11-06T23:06:01.242Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/d0/8e946b1b5941a0a6ce7eea504ea4779f7b424f7fd4c0b3a7388931606acb/cel_expr_python-0.1.4-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:42319e038e1360c780177702ba62edee928a0244f42f57f760d4d376bea833ca", size = 14497013, upload-time = "2026-11-06T23:06:03.952Z" },
+    { url = "https://files.pythonhosted.org/packages/de/e0/f56ec9e90993cdf25df554019c29f3ee9ea133f1f59e653ad918fc614d1a/cel_expr_python-0.1.4-cp312-cp312-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a2b8a9392682272f01dde7645501b7b707944bc1aa4221001b2bdc74c834e4eb", size = 18375336, upload-time = "2026-11-06T23:06:07.534Z" },
+    { url = "https://files.pythonhosted.org/packages/07/9c/3e1373e9f3844c30bf17c02e2d7247c1da6cfb518d50ae84feea511e1d89/cel_expr_python-0.1.4-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a90817c3cd7897398ece71615fb228e3f37061e6a3da100d9fae0c07d4ac4b37", size = 19468407, upload-time = "2026-11-06T23:06:11.424Z" },
+    { url = "https://files.pythonhosted.org/packages/b5/be/dcf6827f963b935fd11b96ce2ae7d902981cd6f052bbe5b4a3fb4671f071/cel_expr_python-0.1.4-cp312-cp312-win_amd64.whl", hash = "sha256:05074dc5d83012db45b0caefeb216981c3875af9f7c412e37b3706d2a711089b", size = 9456704, upload-time = "2026-11-06T23:06:15.353Z" },
 ]
 
 [[package]]
@@ -1533,6 +1551,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/f3/9a/ffbd852d58bd74a617fe2f8ee6a58a96982271ce41cf981eab22190b4a4b/pandas-3.0.5-cp312-cp312-pyemscripten_2024_0_wasm32.whl", hash = "sha256:b2acb4650527eec6822c3dadb2b771277b65e7dae7a267d4bccf65fd1bb3fbce", size = 7197652, upload-time = "2026-07-22T22:18:22.502Z" },
     { url = "https://files.pythonhosted.org/packages/70/b5/d2d3e9ae73362ba4229651b0ee1455cf78073a1ce585f6ff693782ce263e/pandas-3.0.5-cp312-cp312-win_amd64.whl", hash = "sha256:80a611068e8a3ac23f7398c6c14eb46dc974e5cc9997f653e2dcfd1da74edd41", size = 9831691, upload-time = "2026-07-22T22:18:24.534Z" },
     { url = "https://files.pythonhosted.org/packages/52/51/dea1e89d6a6796b9c43f85a09b484ee03edb8a4c4842e73e200a8c11301c/pandas-3.0.5-cp312-cp312-win_arm64.whl", hash = "sha256:25ff585b972a18ef1fe9ffa3ac6544d9950508aa76832e5147640b6022821e49", size = 9105796, upload-time = "2026-07-22T22:18:27.064Z" },
+]
+
+[[package]]
+name = "pebble"
+version = "5.2.3"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a1/05/8b55d257b54bc0841db1dac5e28e495adc19b4227d73089ce95fc24bf37b/pebble-5.2.3.tar.gz", hash = "sha256:6fce8cc8cbf367588406f66e4b62ec36e22594a6c720bff1d08cc2e565a66af3", size = 42668, upload-time = "2026-10-04T22:29:04.063Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4c/a2/ab7713b3b90f240500259fd2b90a284259ed332a03de4813cb5e1efe1758/pebble-5.2.3-py3-none-any.whl", hash = "sha256:9f25c2b8bf4716b51f78b74fea4d58b26c4dfd03160e8223b99f1e3424b3914a", size = 36956, upload-time = "2026-10-04T22:29:02.663Z" },
 ]
 
 [[package]]

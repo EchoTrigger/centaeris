@@ -1,0 +1,1142 @@
+{
+  "file": [
+    {
+      "name": "cel/expr/syntax.proto",
+      "package": "cel.expr",
+      "dependency": [
+        "google/protobuf/duration.proto",
+        "google/protobuf/struct.proto",
+        "google/protobuf/timestamp.proto"
+      ],
+      "messageType": [
+        {
+          "name": "ParsedExpr",
+          "field": [
+            {
+              "name": "expr",
+              "number": 2,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Expr",
+              "jsonName": "expr"
+            },
+            {
+              "name": "source_info",
+              "number": 3,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.SourceInfo",
+              "jsonName": "sourceInfo"
+            }
+          ]
+        },
+        {
+          "name": "Expr",
+          "field": [
+            {
+              "name": "id",
+              "number": 2,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_INT64",
+              "jsonName": "id"
+            },
+            {
+              "name": "const_expr",
+              "number": 3,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Constant",
+              "oneofIndex": 0,
+              "jsonName": "constExpr"
+            },
+            {
+              "name": "ident_expr",
+              "number": 4,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Expr.Ident",
+              "oneofIndex": 0,
+              "jsonName": "identExpr"
+            },
+            {
+              "name": "select_expr",
+              "number": 5,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Expr.Select",
+              "oneofIndex": 0,
+              "jsonName": "selectExpr"
+            },
+            {
+              "name": "call_expr",
+              "number": 6,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Expr.Call",
+              "oneofIndex": 0,
+              "jsonName": "callExpr"
+            },
+            {
+              "name": "list_expr",
+              "number": 7,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Expr.CreateList",
+              "oneofIndex": 0,
+              "jsonName": "listExpr"
+            },
+            {
+              "name": "struct_expr",
+              "number": 8,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Expr.CreateStruct",
+              "oneofIndex": 0,
+              "jsonName": "structExpr"
+            },
+            {
+              "name": "comprehension_expr",
+              "number": 9,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Expr.Comprehension",
+              "oneofIndex": 0,
+              "jsonName": "comprehensionExpr"
+            }
+          ],
+          "nestedType": [
+            {
+              "name": "Ident",
+              "field": [
+                {
+                  "name": "name",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING",
+                  "jsonName": "name"
+                }
+              ]
+            },
+            {
+              "name": "Select",
+              "field": [
+                {
+                  "name": "operand",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Expr",
+                  "jsonName": "operand"
+                },
+                {
+                  "name": "field",
+                  "number": 2,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING",
+                  "jsonName": "field"
+                },
+                {
+                  "name": "test_only",
+                  "number": 3,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_BOOL",
+                  "jsonName": "testOnly"
+                }
+              ]
+            },
+            {
+              "name": "Call",
+              "field": [
+                {
+                  "name": "target",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Expr",
+                  "jsonName": "target"
+                },
+                {
+                  "name": "function",
+                  "number": 2,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING",
+                  "jsonName": "function"
+                },
+                {
+                  "name": "args",
+                  "number": 3,
+                  "label": "LABEL_REPEATED",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Expr",
+                  "jsonName": "args"
+                }
+              ]
+            },
+            {
+              "name": "CreateList",
+              "field": [
+                {
+                  "name": "elements",
+                  "number": 1,
+                  "label": "LABEL_REPEATED",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Expr",
+                  "jsonName": "elements"
+                },
+                {
+                  "name": "optional_indices",
+                  "number": 2,
+                  "label": "LABEL_REPEATED",
+                  "type": "TYPE_INT32",
+                  "jsonName": "optionalIndices"
+                }
+              ]
+            },
+            {
+              "name": "CreateStruct",
+              "field": [
+                {
+                  "name": "message_name",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING",
+                  "jsonName": "messageName"
+                },
+                {
+                  "name": "entries",
+                  "number": 2,
+                  "label": "LABEL_REPEATED",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Expr.CreateStruct.Entry",
+                  "jsonName": "entries"
+                }
+              ],
+              "nestedType": [
+                {
+                  "name": "Entry",
+                  "field": [
+                    {
+                      "name": "id",
+                      "number": 1,
+                      "label": "LABEL_OPTIONAL",
+                      "type": "TYPE_INT64",
+                      "jsonName": "id"
+                    },
+                    {
+                      "name": "field_key",
+                      "number": 2,
+                      "label": "LABEL_OPTIONAL",
+                      "type": "TYPE_STRING",
+                      "oneofIndex": 0,
+                      "jsonName": "fieldKey"
+                    },
+                    {
+                      "name": "map_key",
+                      "number": 3,
+                      "label": "LABEL_OPTIONAL",
+                      "type": "TYPE_MESSAGE",
+                      "typeName": ".cel.expr.Expr",
+                      "oneofIndex": 0,
+                      "jsonName": "mapKey"
+                    },
+                    {
+                      "name": "value",
+                      "number": 4,
+                      "label": "LABEL_OPTIONAL",
+                      "type": "TYPE_MESSAGE",
+                      "typeName": ".cel.expr.Expr",
+                      "jsonName": "value"
+                    },
+                    {
+                      "name": "optional_entry",
+                      "number": 5,
+                      "label": "LABEL_OPTIONAL",
+                      "type": "TYPE_BOOL",
+                      "jsonName": "optionalEntry"
+                    }
+                  ],
+                  "oneofDecl": [
+                    {
+                      "name": "key_kind"
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "Comprehension",
+              "field": [
+                {
+                  "name": "iter_var",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING",
+                  "jsonName": "iterVar"
+                },
+                {
+                  "name": "iter_var2",
+                  "number": 8,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING",
+                  "jsonName": "iterVar2"
+                },
+                {
+                  "name": "iter_range",
+                  "number": 2,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Expr",
+                  "jsonName": "iterRange"
+                },
+                {
+                  "name": "accu_var",
+                  "number": 3,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING",
+                  "jsonName": "accuVar"
+                },
+                {
+                  "name": "accu_init",
+                  "number": 4,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Expr",
+                  "jsonName": "accuInit"
+                },
+                {
+                  "name": "loop_condition",
+                  "number": 5,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Expr",
+                  "jsonName": "loopCondition"
+                },
+                {
+                  "name": "loop_step",
+                  "number": 6,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Expr",
+                  "jsonName": "loopStep"
+                },
+                {
+                  "name": "result",
+                  "number": 7,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Expr",
+                  "jsonName": "result"
+                }
+              ]
+            }
+          ],
+          "oneofDecl": [
+            {
+              "name": "expr_kind"
+            }
+          ]
+        },
+        {
+          "name": "Constant",
+          "field": [
+            {
+              "name": "null_value",
+              "number": 1,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_ENUM",
+              "typeName": ".google.protobuf.NullValue",
+              "oneofIndex": 0,
+              "jsonName": "nullValue"
+            },
+            {
+              "name": "bool_value",
+              "number": 2,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_BOOL",
+              "oneofIndex": 0,
+              "jsonName": "boolValue"
+            },
+            {
+              "name": "int64_value",
+              "number": 3,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_INT64",
+              "oneofIndex": 0,
+              "jsonName": "int64Value"
+            },
+            {
+              "name": "uint64_value",
+              "number": 4,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_UINT64",
+              "oneofIndex": 0,
+              "jsonName": "uint64Value"
+            },
+            {
+              "name": "double_value",
+              "number": 5,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_DOUBLE",
+              "oneofIndex": 0,
+              "jsonName": "doubleValue"
+            },
+            {
+              "name": "string_value",
+              "number": 6,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_STRING",
+              "oneofIndex": 0,
+              "jsonName": "stringValue"
+            },
+            {
+              "name": "bytes_value",
+              "number": 7,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_BYTES",
+              "oneofIndex": 0,
+              "jsonName": "bytesValue"
+            },
+            {
+              "name": "duration_value",
+              "number": 8,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".google.protobuf.Duration",
+              "options": {
+                "deprecated": true
+              },
+              "oneofIndex": 0,
+              "jsonName": "durationValue"
+            },
+            {
+              "name": "timestamp_value",
+              "number": 9,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".google.protobuf.Timestamp",
+              "options": {
+                "deprecated": true
+              },
+              "oneofIndex": 0,
+              "jsonName": "timestampValue"
+            }
+          ],
+          "oneofDecl": [
+            {
+              "name": "constant_kind"
+            }
+          ]
+        },
+        {
+          "name": "SourceInfo",
+          "field": [
+            {
+              "name": "syntax_version",
+              "number": 1,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_STRING",
+              "jsonName": "syntaxVersion"
+            },
+            {
+              "name": "location",
+              "number": 2,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_STRING",
+              "jsonName": "location"
+            },
+            {
+              "name": "line_offsets",
+              "number": 3,
+              "label": "LABEL_REPEATED",
+              "type": "TYPE_INT32",
+              "jsonName": "lineOffsets"
+            },
+            {
+              "name": "positions",
+              "number": 4,
+              "label": "LABEL_REPEATED",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.SourceInfo.PositionsEntry",
+              "jsonName": "positions"
+            },
+            {
+              "name": "macro_calls",
+              "number": 5,
+              "label": "LABEL_REPEATED",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.SourceInfo.MacroCallsEntry",
+              "jsonName": "macroCalls"
+            },
+            {
+              "name": "extensions",
+              "number": 6,
+              "label": "LABEL_REPEATED",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.SourceInfo.Extension",
+              "jsonName": "extensions"
+            }
+          ],
+          "nestedType": [
+            {
+              "name": "PositionsEntry",
+              "field": [
+                {
+                  "name": "key",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_INT64",
+                  "jsonName": "key"
+                },
+                {
+                  "name": "value",
+                  "number": 2,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_INT32",
+                  "jsonName": "value"
+                }
+              ],
+              "options": {
+                "mapEntry": true
+              }
+            },
+            {
+              "name": "MacroCallsEntry",
+              "field": [
+                {
+                  "name": "key",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_INT64",
+                  "jsonName": "key"
+                },
+                {
+                  "name": "value",
+                  "number": 2,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Expr",
+                  "jsonName": "value"
+                }
+              ],
+              "options": {
+                "mapEntry": true
+              }
+            },
+            {
+              "name": "Extension",
+              "field": [
+                {
+                  "name": "id",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING",
+                  "jsonName": "id"
+                },
+                {
+                  "name": "affected_components",
+                  "number": 2,
+                  "label": "LABEL_REPEATED",
+                  "type": "TYPE_ENUM",
+                  "typeName": ".cel.expr.SourceInfo.Extension.Component",
+                  "jsonName": "affectedComponents"
+                },
+                {
+                  "name": "version",
+                  "number": 3,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.SourceInfo.Extension.Version",
+                  "jsonName": "version"
+                }
+              ],
+              "nestedType": [
+                {
+                  "name": "Version",
+                  "field": [
+                    {
+                      "name": "major",
+                      "number": 1,
+                      "label": "LABEL_OPTIONAL",
+                      "type": "TYPE_INT64",
+                      "jsonName": "major"
+                    },
+                    {
+                      "name": "minor",
+                      "number": 2,
+                      "label": "LABEL_OPTIONAL",
+                      "type": "TYPE_INT64",
+                      "jsonName": "minor"
+                    }
+                  ]
+                }
+              ],
+              "enumType": [
+                {
+                  "name": "Component",
+                  "value": [
+                    {
+                      "name": "COMPONENT_UNSPECIFIED",
+                      "number": 0
+                    },
+                    {
+                      "name": "COMPONENT_PARSER",
+                      "number": 1
+                    },
+                    {
+                      "name": "COMPONENT_TYPE_CHECKER",
+                      "number": 2
+                    },
+                    {
+                      "name": "COMPONENT_RUNTIME",
+                      "number": 3
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "options": {
+        "javaPackage": "dev.cel.expr",
+        "javaOuterClassname": "SyntaxProto",
+        "javaMultipleFiles": true,
+        "goPackage": "cel.dev/expr",
+        "ccEnableArenas": true
+      },
+      "syntax": "proto3"
+    },
+    {
+      "name": "cel/expr/checked.proto",
+      "package": "cel.expr",
+      "dependency": [
+        "cel/expr/syntax.proto",
+        "google/protobuf/empty.proto",
+        "google/protobuf/struct.proto"
+      ],
+      "messageType": [
+        {
+          "name": "CheckedExpr",
+          "field": [
+            {
+              "name": "reference_map",
+              "number": 2,
+              "label": "LABEL_REPEATED",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.CheckedExpr.ReferenceMapEntry",
+              "jsonName": "referenceMap"
+            },
+            {
+              "name": "type_map",
+              "number": 3,
+              "label": "LABEL_REPEATED",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.CheckedExpr.TypeMapEntry",
+              "jsonName": "typeMap"
+            },
+            {
+              "name": "source_info",
+              "number": 5,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.SourceInfo",
+              "jsonName": "sourceInfo"
+            },
+            {
+              "name": "expr_version",
+              "number": 6,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_STRING",
+              "jsonName": "exprVersion"
+            },
+            {
+              "name": "expr",
+              "number": 4,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Expr",
+              "jsonName": "expr"
+            }
+          ],
+          "nestedType": [
+            {
+              "name": "ReferenceMapEntry",
+              "field": [
+                {
+                  "name": "key",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_INT64",
+                  "jsonName": "key"
+                },
+                {
+                  "name": "value",
+                  "number": 2,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Reference",
+                  "jsonName": "value"
+                }
+              ],
+              "options": {
+                "mapEntry": true
+              }
+            },
+            {
+              "name": "TypeMapEntry",
+              "field": [
+                {
+                  "name": "key",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_INT64",
+                  "jsonName": "key"
+                },
+                {
+                  "name": "value",
+                  "number": 2,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Type",
+                  "jsonName": "value"
+                }
+              ],
+              "options": {
+                "mapEntry": true
+              }
+            }
+          ]
+        },
+        {
+          "name": "Type",
+          "field": [
+            {
+              "name": "dyn",
+              "number": 1,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".google.protobuf.Empty",
+              "oneofIndex": 0,
+              "jsonName": "dyn"
+            },
+            {
+              "name": "null",
+              "number": 2,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_ENUM",
+              "typeName": ".google.protobuf.NullValue",
+              "oneofIndex": 0,
+              "jsonName": "null"
+            },
+            {
+              "name": "primitive",
+              "number": 3,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_ENUM",
+              "typeName": ".cel.expr.Type.PrimitiveType",
+              "oneofIndex": 0,
+              "jsonName": "primitive"
+            },
+            {
+              "name": "wrapper",
+              "number": 4,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_ENUM",
+              "typeName": ".cel.expr.Type.PrimitiveType",
+              "oneofIndex": 0,
+              "jsonName": "wrapper"
+            },
+            {
+              "name": "well_known",
+              "number": 5,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_ENUM",
+              "typeName": ".cel.expr.Type.WellKnownType",
+              "oneofIndex": 0,
+              "jsonName": "wellKnown"
+            },
+            {
+              "name": "list_type",
+              "number": 6,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Type.ListType",
+              "oneofIndex": 0,
+              "jsonName": "listType"
+            },
+            {
+              "name": "map_type",
+              "number": 7,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Type.MapType",
+              "oneofIndex": 0,
+              "jsonName": "mapType"
+            },
+            {
+              "name": "function",
+              "number": 8,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Type.FunctionType",
+              "oneofIndex": 0,
+              "jsonName": "function"
+            },
+            {
+              "name": "message_type",
+              "number": 9,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_STRING",
+              "oneofIndex": 0,
+              "jsonName": "messageType"
+            },
+            {
+              "name": "type_param",
+              "number": 10,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_STRING",
+              "oneofIndex": 0,
+              "jsonName": "typeParam"
+            },
+            {
+              "name": "type",
+              "number": 11,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Type",
+              "oneofIndex": 0,
+              "jsonName": "type"
+            },
+            {
+              "name": "error",
+              "number": 12,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".google.protobuf.Empty",
+              "oneofIndex": 0,
+              "jsonName": "error"
+            },
+            {
+              "name": "abstract_type",
+              "number": 14,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Type.AbstractType",
+              "oneofIndex": 0,
+              "jsonName": "abstractType"
+            }
+          ],
+          "nestedType": [
+            {
+              "name": "ListType",
+              "field": [
+                {
+                  "name": "elem_type",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Type",
+                  "jsonName": "elemType"
+                }
+              ]
+            },
+            {
+              "name": "MapType",
+              "field": [
+                {
+                  "name": "key_type",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Type",
+                  "jsonName": "keyType"
+                },
+                {
+                  "name": "value_type",
+                  "number": 2,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Type",
+                  "jsonName": "valueType"
+                }
+              ]
+            },
+            {
+              "name": "FunctionType",
+              "field": [
+                {
+                  "name": "result_type",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Type",
+                  "jsonName": "resultType"
+                },
+                {
+                  "name": "arg_types",
+                  "number": 2,
+                  "label": "LABEL_REPEATED",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Type",
+                  "jsonName": "argTypes"
+                }
+              ]
+            },
+            {
+              "name": "AbstractType",
+              "field": [
+                {
+                  "name": "name",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING",
+                  "jsonName": "name"
+                },
+                {
+                  "name": "parameter_types",
+                  "number": 2,
+                  "label": "LABEL_REPEATED",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Type",
+                  "jsonName": "parameterTypes"
+                }
+              ]
+            }
+          ],
+          "enumType": [
+            {
+              "name": "PrimitiveType",
+              "value": [
+                {
+                  "name": "PRIMITIVE_TYPE_UNSPECIFIED",
+                  "number": 0
+                },
+                {
+                  "name": "BOOL",
+                  "number": 1
+                },
+                {
+                  "name": "INT64",
+                  "number": 2
+                },
+                {
+                  "name": "UINT64",
+                  "number": 3
+                },
+                {
+                  "name": "DOUBLE",
+                  "number": 4
+                },
+                {
+                  "name": "STRING",
+                  "number": 5
+                },
+                {
+                  "name": "BYTES",
+                  "number": 6
+                }
+              ]
+            },
+            {
+              "name": "WellKnownType",
+              "value": [
+                {
+                  "name": "WELL_KNOWN_TYPE_UNSPECIFIED",
+                  "number": 0
+                },
+                {
+                  "name": "ANY",
+                  "number": 1
+                },
+                {
+                  "name": "TIMESTAMP",
+                  "number": 2
+                },
+                {
+                  "name": "DURATION",
+                  "number": 3
+                }
+              ]
+            }
+          ],
+          "oneofDecl": [
+            {
+              "name": "type_kind"
+            }
+          ]
+        },
+        {
+          "name": "Decl",
+          "field": [
+            {
+              "name": "name",
+              "number": 1,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_STRING",
+              "jsonName": "name"
+            },
+            {
+              "name": "ident",
+              "number": 2,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Decl.IdentDecl",
+              "oneofIndex": 0,
+              "jsonName": "ident"
+            },
+            {
+              "name": "function",
+              "number": 3,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Decl.FunctionDecl",
+              "oneofIndex": 0,
+              "jsonName": "function"
+            }
+          ],
+          "nestedType": [
+            {
+              "name": "IdentDecl",
+              "field": [
+                {
+                  "name": "type",
+                  "number": 1,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Type",
+                  "jsonName": "type"
+                },
+                {
+                  "name": "value",
+                  "number": 2,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Constant",
+                  "jsonName": "value"
+                },
+                {
+                  "name": "doc",
+                  "number": 3,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING",
+                  "jsonName": "doc"
+                }
+              ]
+            },
+            {
+              "name": "FunctionDecl",
+              "field": [
+                {
+                  "name": "overloads",
+                  "number": 1,
+                  "label": "LABEL_REPEATED",
+                  "type": "TYPE_MESSAGE",
+                  "typeName": ".cel.expr.Decl.FunctionDecl.Overload",
+                  "jsonName": "overloads"
+                },
+                {
+                  "name": "doc",
+                  "number": 2,
+                  "label": "LABEL_OPTIONAL",
+                  "type": "TYPE_STRING",
+                  "jsonName": "doc"
+                }
+              ],
+              "nestedType": [
+                {
+                  "name": "Overload",
+                  "field": [
+                    {
+                      "name": "overload_id",
+                      "number": 1,
+                      "label": "LABEL_OPTIONAL",
+                      "type": "TYPE_STRING",
+                      "jsonName": "overloadId"
+                    },
+                    {
+                      "name": "params",
+                      "number": 2,
+                      "label": "LABEL_REPEATED",
+                      "type": "TYPE_MESSAGE",
+                      "typeName": ".cel.expr.Type",
+                      "jsonName": "params"
+                    },
+                    {
+                      "name": "type_params",
+                      "number": 3,
+                      "label": "LABEL_REPEATED",
+                      "type": "TYPE_STRING",
+                      "jsonName": "typeParams"
+                    },
+                    {
+                      "name": "result_type",
+                      "number": 4,
+                      "label": "LABEL_OPTIONAL",
+                      "type": "TYPE_MESSAGE",
+                      "typeName": ".cel.expr.Type",
+                      "jsonName": "resultType"
+                    },
+                    {
+                      "name": "is_instance_function",
+                      "number": 5,
+                      "label": "LABEL_OPTIONAL",
+                      "type": "TYPE_BOOL",
+                      "jsonName": "isInstanceFunction"
+                    },
+                    {
+                      "name": "doc",
+                      "number": 6,
+                      "label": "LABEL_OPTIONAL",
+                      "type": "TYPE_STRING",
+                      "jsonName": "doc"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "oneofDecl": [
+            {
+              "name": "decl_kind"
+            }
+          ]
+        },
+        {
+          "name": "Reference",
+          "field": [
+            {
+              "name": "name",
+              "number": 1,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_STRING",
+              "jsonName": "name"
+            },
+            {
+              "name": "overload_id",
+              "number": 3,
+              "label": "LABEL_REPEATED",
+              "type": "TYPE_STRING",
+              "jsonName": "overloadId"
+            },
+            {
+              "name": "value",
+              "number": 4,
+              "label": "LABEL_OPTIONAL",
+              "type": "TYPE_MESSAGE",
+              "typeName": ".cel.expr.Constant",
+              "jsonName": "value"
+            }
+          ]
+        }
+      ],
+      "options": {
+        "javaPackage": "dev.cel.expr",
+        "javaOuterClassname": "DeclProto",
+        "javaMultipleFiles": true,
+        "goPackage": "cel.dev/expr",
+        "ccEnableArenas": true
+      },
+      "syntax": "proto3"
+    }
+  ]
+}
