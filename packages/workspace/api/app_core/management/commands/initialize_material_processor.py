@@ -32,6 +32,7 @@ def check_isolation():
         if (host["Runtime"] != "runc" or host["Privileged"] or host["CapAdd"] or host["CapDrop"] != ["ALL"]
                 or host["NetworkMode"] != "none" or not host["ReadonlyRootfs"]
                 or not {"no-new-privileges", "no-new-privileges:true"}.intersection(host["SecurityOpt"])
+                or host.get("Tmpfs") != options["tmpfs"]
                 or host["Memory"] != options["mem_limit"] or host["NanoCpus"] != options["nano_cpus"]
                 or host["PidsLimit"] != options["pids_limit"] or container.attrs["Config"]["User"] != options["user"]
                 or sorted((m["Type"], m["Destination"]) for m in container.attrs["Mounts"]) != [

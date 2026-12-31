@@ -77,6 +77,7 @@ class ProcessorIsolationTests(SimpleTestCase):
                 "Runtime": "runc", "Privileged": False, "CapAdd": None, "CapDrop": ["ALL"],
                 "SecurityOpt": ["no-new-privileges"], "NetworkMode": "none", "ReadonlyRootfs": True,
                 "Memory": 4 << 30, "NanoCpus": 4_000_000_000, "PidsLimit": 512,
+                "Tmpfs": {"/tmp": "rw,nosuid,nodev,mode=1777,size=4g"},
             },
             "Mounts": [{"Type": "volume", "Destination": "/data/" + name} for name in ("input", "output")],
         }
@@ -125,7 +126,7 @@ class ProcessorIsolationTests(SimpleTestCase):
     def test_unsafe_container_never_starts_and_cleanup_includes_its_volumes(self):
         for key, value in (("Runtime", "unknown"), ("Privileged", True), ("CapAdd", ["NET_ADMIN"]),
                            ("NetworkMode", "bridge"), ("ReadonlyRootfs", False), ("PidsLimit", 0),
-                           ("Memory", 0), ("NanoCpus", 0), ("SecurityOpt", [])):
+                           ("Memory", 0), ("NanoCpus", 0), ("SecurityOpt", []), ("Tmpfs", {})):
             with self.subTest(key=key), patch.dict(self.container.attrs["HostConfig"], {key: value}):
                 self.container.reset_mock()
                 with self.assertRaises(CommandError):
