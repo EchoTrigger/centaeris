@@ -40,6 +40,22 @@ def smoke(folder):
         return subprocess.check_output(["docker", "compose", "-p", project, *args], cwd=folder,
                                        text=True, timeout=360).strip()
 
+    def check_chat_worker():
+        compose("exec", "-T", "chat-worker", "python", "-c", """
+from pathlib import Path
+import time
+
+for _ in range(20):
+    for proc in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if proc.read_text().strip() == "node":
+                raise SystemExit(0)
+        except FileNotFoundError:
+            continue
+    time.sleep(1)
+raise SystemExit("No chat worker process after first installation")
+""")
+
     cookies = str(folder / "cookies")
     origin = "http://localhost:6767"
 
@@ -64,7 +80,7 @@ def smoke(folder):
         digest = compose(*probe)
         assert re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
         assert compose(*probe) == digest
-        compose("up", "-d", "--wait", "api", "web")
+        compose("up", "-d", "--wait", "api", "web", "chat-worker")
         assert request("install/status") == {"pending": True}
         account = {"email": "admin@example.test", "password": secrets.token_hex(24)}
         request("login", account, 403)
@@ -72,10 +88,12 @@ def smoke(folder):
         assert request("install", account) == {"pending": False}
         request("install", account, 409)
         request("login", account)
-        compose("up", "-d", "--force-recreate", "--wait", "api-init", "api", "web")
+        check_chat_worker()
+        compose("up", "-d", "--force-recreate", "--wait", "api-init", "api", "web", "chat-worker")
         assert request("install/status") == {"pending": False}
         request("login", account)
-        print("Workspace installation, login, repeat installation rejection and recreation passed.")
+        check_chat_worker()
+        print("Workspace installation, login, repeat installation rejection, chat worker and recreation passed.")
     finally:
         compose("down", "--volumes")
 

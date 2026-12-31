@@ -51,12 +51,20 @@ def verify(folder, repo, ref, revision, run, version, *, archives=None, accepted
                 if digest(root / name) != value:
                     raise ValueError(f"Checksum mismatch: {name}")
     with tarfile.open(folder / bundle, "r:gz") as tar:
+        for path in ("compose.yaml", "docker-compose.local.yml", ".env.example", "centaeris", "host/rc"):
+            entry = tar.getmember(f"centaeris/{path}")
+            if not entry.isfile() or hashlib.file_digest(tar.extractfile(entry), "sha256").hexdigest() != data["components"].get(path):
+                raise ValueError(f"Invalid release component: {path}")
         services = json.load(tar.extractfile("centaeris/compose.yaml"))["services"]
     if (any(services[k]["image"] != v for k, v in {**images, **data["upstream"]}.items())
             or any("build" in s or s["image"] not in (*images.values(), *data["upstream"].values())
                    for s in services.values())
             or services["api"]["environment"]["CENTAERIS_SOURCE_REVISION"] != revision
             or any(name in services for name in ("runtime", "workspace-general", "platform-reconciler"))
+            or any(services[name]["environment"].get("WORKSPACE_EXECUTOR") != "worker"
+                   or "RUNTIME_URL" in services[name]["environment"]
+                   or "WORKSPACE_LOCAL_SOCKET" in services[name]["environment"]
+                   for name in ("api-init", "api", "chat-worker"))
             or services["chat-worker"]["image"] != images["api"]
             or services["chat-worker"]["entrypoint"] != [
                 "python", "manage.py", "wait_for_installation", "--", "python", "manage.py", "run_chat_worker",

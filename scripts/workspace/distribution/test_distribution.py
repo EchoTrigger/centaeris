@@ -43,7 +43,11 @@ class CandidateTests(unittest.TestCase):
         repo, sha, version = "Example/Repo", "a" * 40, "workspace-v0.1.0"
         self.args = (root, repo, "refs/heads/main", sha, "123", version)
         images = {role: f"ghcr.io/example/repo-{role}@sha256:{i:064x}" for i, role in enumerate(ROLES)}
-        config = write(root / "centaeris", images, sha)
+        release = root / "centaeris"
+        config = write(release, images, sha)
+        (release / "host").mkdir()
+        (release / "host/rc").write_bytes(b"storage client")
+        (release / "centaeris").write_bytes(b"installer")
         bundle = root / f"centaeris-{version}-linux-amd64.tar.gz"
         with tarfile.open(bundle, "w:gz") as tar:
             tar.add(root / "centaeris", arcname="centaeris")
@@ -53,6 +57,8 @@ class CandidateTests(unittest.TestCase):
             (root / (role + ".tar")).write_bytes(role.encode())
         self.data = dict(repository=repo, revision=sha, version=version, runId="123",
                          platform="linux/amd64", images=images,
+                         components={p.relative_to(release).as_posix(): digest(p)
+                                     for p in release.rglob("*") if p.is_file()},
                          upstream={k: config["services"][k]["image"] for k in ("redis", "rustfs")},
                          sha256={p.name: digest(p) for p in (bundle, source_zip)},
                          ociArchives={p.name: digest(p) for p in root.glob("*.tar")})
@@ -75,6 +81,13 @@ class CandidateTests(unittest.TestCase):
         cosign.side_effect = subprocess.CalledProcessError(1, "cosign")
         with self.assertRaises(subprocess.CalledProcessError):
             verify(*self.args)
+
+    @patch("verify.subprocess.run")
+    def test_local_overlay_identity_is_checked_in_the_release_archive(self, cosign):
+        self.data["components"]["docker-compose.local.yml"] = "0" * 64
+        self.manifest.write_text(json.dumps(self.data))
+        with self.assertRaisesRegex(ValueError, "Invalid release component"):
+            verify(*self.args, archives=self.folder)
 
     @patch("verify.subprocess.run")
     def test_reject_wrong_identity_assets_and_compose(self, cosign):
