@@ -1,5 +1,9 @@
 # Frontend foundations
 
+> Use [Workspace architecture](../workspace/architecture/Architecture.md) for current service ownership.
+> References to retired terminal clients and the former runtime describe
+> [the earlier implementation](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/development/FrontendFoundations.md).
+
 Desktop and Web should use upstream implementations for common frontend
 capabilities so product work can concentrate on agent execution, useful views
 and delivery. Desktop established the accepted foundation. Web now shares its
@@ -466,8 +470,7 @@ Web rendering consumes the portable answer content independently of skill
 installation. Hosted deployments discover `inline-visualizations` only when
 the skill is installed in the Runtime catalog and execution environment;
 updating the Web container does not change either catalog or pinned environment.
-TUI continues to use Core text projection of the same portable content; React
-dependencies do not enter the terminal renderer. See [Inline visualizations](InlineVisualizations.md)
+See [Inline visualizations](InlineVisualizations.md)
 for the content contract and validation limits.
 
 ## Acceptance

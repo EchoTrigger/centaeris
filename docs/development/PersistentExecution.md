@@ -1,5 +1,8 @@
 # Persistent execution and versioned working volumes
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/development/PersistentExecution.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 ## Status and delivery contract
 
 This document contains the broader persistent execution design. PR #36 delivers
@@ -221,7 +224,7 @@ complete `tarZstdV1` archive. The helper frame and `workspace.snapshot.v2`
 archive manifests preserve regular files, directories and literal symlink
 targets. `frameV1` remains the historical frame reader and empty-workspace
 representation. Migrate `fileManifestV1` through
-[the legacy snapshot migration](../../packages/workspace/api/WORKSPACE_SNAPSHOT_UPGRADE.md)
+[the legacy snapshot migration](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/packages/workspace/api/WORKSPACE_SNAPSHOT_UPGRADE.md)
 before enabling the new Runtime. The migration preserves historical descriptor
 identity and supplies verified archive backing.
 

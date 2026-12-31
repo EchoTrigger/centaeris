@@ -1,5 +1,8 @@
 # ExecutionHost contract
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/architecture/ExecutionHostContract.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 Status: the host-independent contract is implemented and exported from
 `centaeris_core::execution`. The local Host runs native child processes on the
 host platform: verified Git for Windows Bash on Windows and the system Bash on

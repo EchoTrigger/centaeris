@@ -1,5 +1,8 @@
 # Local Subagent Job storage
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/development/JobStorage.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 Core owns Job, lease, WorkPacket, cancellation and result rules.
 Workspace Agent coordination and `agent_work.return` publication are retired;
 Core child execution roles and `subagent.run` Jobs remain supported. SQLite owns

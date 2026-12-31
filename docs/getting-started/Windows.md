@@ -1,5 +1,8 @@
 # Windows TUI setup
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/getting-started/Windows.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 The standalone client runs on Windows x64 (AMD64). Install Git for Windows
 so the Runtime can run local commands through Git Bash. To use the client
 before the Preview is published, [build from source](#build-from-source).

@@ -1,5 +1,8 @@
 # Runtime lease recovery
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/operations/RuntimeLeaseRecovery.md).
+> For current setup and contracts, use the [Workspace documentation](../../README.md).
+
 A Worker that stops while holding a `leased` or `running` job must not create an
 unlimited sequence of automatic recoveries. Expiration consumes a persistent
 crash-reclaim allowance separate from `retry_count`, which records reported

@@ -1,5 +1,8 @@
 # Environment task service acceptance
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/eval/EnvironmentTaskService.md).
+> For current setup and contracts, use the [Workspace documentation](../../README.md).
+
 These checks cover the task supervisor component. They do not establish the
 API/Worker/Runtime retained-environment lifecycle or process checkpoint recovery.
 

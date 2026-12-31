@@ -1,5 +1,8 @@
 # Versioning
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/reference/Versioning.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 Centaeris uses separate identities for product releases, package releases,
 protocols, and stored schemas. None of them silently selects an older shape for
 another contract.

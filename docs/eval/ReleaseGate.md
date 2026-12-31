@@ -1,5 +1,8 @@
 # Release gate
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/eval/ReleaseGate.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 A public release requires the full local gate below to pass from a clean clone:
 
 ```powershell
@@ -38,7 +41,7 @@ Windows release gate additionally builds the TUI archive.
 
 The portable Rust gate also runs the headless benchmark client's standard-library
 behavior tests without external model requests. The Linux mock-model acceptance
-and Harbor adapter checks are described in [the adapter guide](../../scripts/harbor/README.md).
+and Harbor adapter checks are described in [the adapter guide](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/scripts/harbor/README.md).
 
 Runtime process, terminal and scheduler coverage is in the
 `centaeris-cli-runtime` test targets. The CLI integration target

@@ -1,5 +1,8 @@
 # Local model HTTP boundaries
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/reference/ModelHTTP.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 The Local Runtime uses reqwest for JSON and SSE model requests. Automatic HTTP
 redirects are disabled for both paths: provider API keys and session headers are
 bound to the configured endpoint, including redirects back to the same host.

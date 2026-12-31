@@ -1,12 +1,15 @@
 # Conditional workspace capture
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/architecture/ConditionalWorkspaceCapture.md).
+> For current setup and contracts, use the [Workspace documentation](../../README.md).
+
 Hosted recovery preparation and final workspace collection use
 `execution_agent snapshot-capture`. A repeated capture can return a small
 unchanged receipt instead of sending file content through Docker and writing
 another Runtime spool. The helper frame uses a `workspace.snapshot.v2` manifest.
 Runtime can encode a full frame as `tarZstdV1` before publication.
 Native `directoryV1` uses the separate
-[XFS directory capture path](../../../packages/workspace/api/WORKSPACE_DIRECTORY_VERSIONS.md).
+[XFS directory capture path](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/packages/workspace/api/WORKSPACE_DIRECTORY_VERSIONS.md).
 Released framed v1 manifests retain their byte identity.
 
 ## When this saves I/O

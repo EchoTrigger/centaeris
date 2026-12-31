@@ -1,5 +1,8 @@
 # Pre-publication parameter review
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/eval/ParameterReview.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 Status: the maintainer approved the revised policy below. The original review
 tables are retained as the baseline findings, not the current implementation.
 Scope: unpublished changes since `36ff114` in the main Centaeris repository.

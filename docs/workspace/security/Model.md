@@ -35,14 +35,14 @@ Narrowing invitation-management authority does not invalidate existing links.
 
 ## Internal services
 
-API, Runtime, and worker authenticate internal calls with a dedicated token.
+Internal service credentials stay on the server.
 AgentRun authorization is signed and binds the exact run, workspace, model,
 execution profile, files, and Plugin activation. Internal network placement is
 not a replacement for token and identity validation.
 
 ## Durable and transient data
 
-PostgreSQL is the durable control and Runtime fact store. Storage volumes hold
+PostgreSQL stores session events, grants and usage receipts. Storage volumes hold
 file bytes. Redis contains bounded transient state and may be evicted without
 becoming authorization or history truth.
 
@@ -52,14 +52,15 @@ AgentRun authorization, Session events, or browser payloads.
 
 ## Execution
 
-Agent tools run in temporary containers with a frozen image and resource
-profile. Capabilities are dropped and mounts, work directory, UID/GID, network,
-CPU, memory, PID, and temporary-space policy are explicit Host inputs.
+The chat service has no Docker socket. With local tools enabled, only
+`chat-worker` can reach the dedicated local service socket. The host
+starts a private scope on the first local command. Its processes share the
+Linux kernel. Use a dedicated unprivileged account, restrict the toolchain
+to trusted files and keep credentials out of guest input.
 
-Runtime controls Docker through the host socket. Compromise of Runtime therefore
-crosses the container-control boundary; individual AgentRun restrictions do not
-make the Runtime service unprivileged. Production hosts must restrict access to
-that service and socket.
+The document worker can reach the local Docker daemon to start a registered
+runsc processor. Treat access to this worker and its Docker socket as
+privileged host access. See [document processing](../operations/DocumentProcessing.md).
 
 ## Plugins
 

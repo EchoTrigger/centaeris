@@ -222,7 +222,7 @@ HTTP 409 and leaves the saved configuration intact.
 ## Workspace transport contracts
 
 This document owns only Workspace transports. Exact fields are enforced by the
-Django and Rust definitions in this repository.
+Django and Worker definitions in this repository.
 
 Django JSON schemas inherit `StrictSchema`: ordinary Python field names map to
 exact camelCase through Pydantic's shared alias generator. Exceptional wire names
@@ -237,25 +237,10 @@ value rules, error response and authorization order; Ninja still parses typed
 parameters before entering the handler. Transcript citations and turn metadata
 explicitly accept repeated `sequence` values and do not use the scalar check.
 
-[Runtime HTTP](RuntimeHTTP.md) inventories the endpoints owned by the Rust
-Runtime service, their purpose and the admission/rejection behavior preserved by
-transport refactors. Django-owned internal routes remain described here.
-
-Browser REST and SSE routes are rooted at `/api`. Postgres is truth; Redis holds
-bounded transient live projection. Unknown fields and schemas fail. Public
-Runtime event and tool semantics belong only to the exact public Cargo revision.
-
-The Rust Host consumes Core's generic `ExecutionPolicy`,
-`ExecutionCommandRequest`, and `ExecutionError` contracts. Docker runtime names
-remain Host-private configuration/diagnostics. Host status uses `policyEnforced`;
-process summaries retain `enforced` and no longer carry `sandboxType`.
-Permission denial, policy enforcement unavailable, and Host unavailable are
-explicit categories rather than inferred from an OCI backend name. Core and
-these consumers must be upgraded together; no old-field aliases are accepted.
-Historical Host details remain stored JSON facts; the durable tool error retains
-the canonical `sandbox_unavailable` category for receipt recovery. Old results
-are not replayed or rewritten. Container selection and authorization checks are
-unchanged; nono is not introduced into hosted execution.
+Browser REST and SSE routes are rooted at `/api`. PostgreSQL holds durable
+events and grants. Redis carries transient updates. See the [request flow](../architecture/Architecture.md#request-flow)
+for Worker ownership. The [older HTTP service](RuntimeHTTP.md) is documented
+for historical evidence only.
 
 ## Workspace and Session resources
 
@@ -478,7 +463,7 @@ An active Run also emits an `activity` frame with exactly `schema:
 "workspace.presentation.v1"`, `kind: "activity"`, `workspaceId`, `sessionId`,
 `agentRunId`, `sourceHighWater`, and `activity`. The activity is `thinking` for
 the current model phase, `working` for tools and other execution, or
-`waitingInput` for a currently registered Core question wait bound to that Run
+`waitingInput` for a currently registered question wait bound to that Run
 and its authorization. It follows the authority checkpoint from the same database
 snapshot and carries no event cursor. Reconnecting restores the current value;
 consuming the wait clears `waitingInput`, including when the transcript water is
@@ -486,13 +471,13 @@ unchanged. A terminal checkpoint clears active activity. Only applied checkpoint
 acknowledge transcript delivery. These display states add no question or answer
 submission by themselves.
 
-When Core pauses for `request_user_input`, the same feed sends `kind: "question"`
+When the Worker pauses for `request_user_input`, the same feed sends `kind: "question"`
 with `workspaceId`, `sessionId`, `agentRunId`, `sourceHighWater`, and `question`.
 The question is either null, clearing the pending card, or exactly
 `{questionId, continuationId, turnId, question, options}`. `question` is the prompt
 string and `options` is a string array. This frame follows the same-snapshot
 authority checkpoint and activity, has no cursor, and restores the current
-pending question after refresh. Runtime tool-call data and authorization digests
+pending question after refresh. Private tool-call data and authorization digests
 are not exposed in this frame. Accepting a response, consuming the wait or
 stopping its Run clears the card. Reconnecting restores only a live wait.
 
@@ -510,7 +495,7 @@ HTTP 202 uses the ordinary hosted operation receipt with command
 `respondQuestion`, preserving the original Run and its initial turn identity.
 The response is accepted durably before waking that Run's original lifecycle Job.
 Its receipt clears the question card and changes activity to `working`, including
-after refresh while Core has not yet consumed the wait. Retry uncertain requests
+after refresh while the question is pending. Retry uncertain requests
 with the same operation ID, or look up
 `GET /api/workspaces/{workspaceId}/operations/respondQuestion/{operationId}`.
 Reusing an identity with different content or question binding returns 409.
@@ -560,14 +545,10 @@ against the same Run. This is command acceptance deduplication, not an
 exactly-once guarantee for model calls or external tool effects. Existing
 commands without operation identities are not reconstructed from message text.
 
-Public message submission pins Workspace and membership authorization with
-shared row locks in each of its two transactions, including the recheck after
-Runtime profile resolution. Other environments can retain the same authorization
-pins while submission proceeds. Management writers retain exclusive Workspace locks, so revocation still
-serializes with acceptance. A transaction-scoped operation mutex covers exactly
-the receipt identity above; neither the payload digest nor target Session creates a separate mutex for a
-conflicting reuse of that identity. Existing Session locks are acquired before
-the global queue-admission decision.
+Public message submission checks membership and resource authorization
+before accepting work. A receipt identifies one command and its accepted
+result. Reusing an identity for changed input fails.
+
 Queue admission waits for the cross-replica transaction lock, then checks the
 committed queue counts. The lock is released when that transaction ends.
 
@@ -590,26 +571,9 @@ for identity, authorization and migration boundaries.
 
 ## Model input images
 
-Internal model requests consume Core's `prepared_prompt.v1`.
-Hosted Agent requests use a sealed model grant. Runtime sends the prompt and
-images to the authorized provider. The authenticated `/internal/model-runs`
-endpoint rejects provider-backed execution with HTTP 409
-`native_model_required`. Its fixture request body is limited to
-128 MiB (134,217,728 bytes), including base64 and history text; oversized bodies
-return HTTP 413 with `model_run_request_too_large` before JSON parsing or provider
-execution. This does not change Django's limits for other API endpoints.
-
-The prompt supports optional `inputImages`. Each image has exactly
-`messageId`, `contentType`, `placeholder`,
-and `dataBase64`. Images bind to a unique placeholder in a user message. The API
-validates canonical base64, PNG/JPEG/WebP headers, declared media type, positive
-dimensions, at most 100,000,000 pixels, and at most 10 MiB (10,485,760 decoded
-bytes) per image before provider execution. Header inspection is not full pixel
-decoding. Unknown fields remain errors.
-
-Provider adapters replace placeholders in text order with Chat Completions
-`image_url`, Responses `input_image`, or Anthropic base64 `image` content blocks.
-Core-generated image fixtures protect cross-language contracts and limit parity.
+Only authorized inputs can reach the model. The Worker converts accepted
+image inputs to SDK messages for the selected route. File access remains
+scoped to the requesting workspace and session.
 
 ## Trash pagination
 
@@ -619,7 +583,7 @@ The API records permanent deletion intent under the Session lock before
 cancellation; new Run admission then returns HTTP 409 `session_delete_pending`
 and restoration is unavailable. Cancellation still in progress or an unconfirmed
 purge returns HTTP 503; the Session remains visible and the same deletion can be
-retried. Runtime erases the
+retried. The API erases the
 parent and child Session bodies atomically with the permanent Session tombstone,
 retaining authorization and cleanup receipts. A repeated confirmed deletion
 returns HTTP 200.
@@ -682,7 +646,7 @@ occupies the second item's original path. Both files remain intact.
 
 ## Transcript page and committed patch reads
 
-`GET /api/sessions/{sessionId}/transcript` returns the Core-owned
+`GET /api/sessions/{sessionId}/transcript` returns the
 `transcript.page.v1` display read model. An initial request captures the current
 Session source high-water and current projection generation on the server. A
 retry of the frozen tail supplies exactly `sourceHighWater` and
@@ -702,15 +666,13 @@ scheme as other transcript text and do not stall page cursors.
 `projectionGeneration`, `refId`, `revision`, `byteLength` and `offset`. It returns
 `transcript.content.range.v1` with at most 64 KiB and a UTF-8 continuation offset.
 Every request rechecks ownership and membership and returns `Cache-Control: no-store`.
-For `session-event:<eventId>:<field>`, the API delegates to Runtime's authenticated
-`/internal/transcript/content` route. Runtime performs a session-scoped event lookup
-bound to the current, valid projection generation; Core resolves the visible field
-and verifies the reference. `tool-output:<callId>` reads serve complete inline
+For `session-event:<eventId>:<field>`, the API looks up the event within
+the authorized session. It resolves the visible field and verifies the reference. `tool-output:<callId>` reads serve complete inline
 content from the committed tool result. Newly observed spills can also resolve
 through a hosted immutable UTF-8 capture keyed by the committed event. The host
 observes the successful create-only write, then publishes the matching byte range
 after the fenced event commit; publication also verifies the event's Execution
-against the existing execution-start ledger. Core event fields are unchanged.
+against the existing execution-start ledger. Session event fields are unchanged.
 Reads use at most two 64 KiB database chunks and verify each chunk's length and
 SHA-256. No initial read or continuation falls back to a current workspace path
 or snapshot. Old, missing, purged, corrupt, or not-yet-published captures return
@@ -734,32 +696,9 @@ patches by scanning raw Session events.
 Both routes recheck Session ownership and current Workspace membership on every
 request and return `Cache-Control: no-store`. The Python API authorizes, binds,
 and transports these contracts; it does not implement display projection.
-Runtime reads the PostgreSQL display index through the public Core transcript
-store port. A page or patch is returned only after the requested high-water is
-fully projected. A bounded catch-up batch normally handles at most 128 source
-events and 256 KiB, committing its patches, waterline and recovery together in
-one transaction. The row limit applies before payload encoding and byte-window
-calculation, so each query processes the bounded candidates rather than the
-remaining history. Tokio drives successive blocking batches within a read request;
-database wait time does not truncate a batch to a single event. To guarantee
-cursor progress, one source event may exceed the byte budget; Runtime processes
-that one event, records an explicit
-`transcript projection progress exception` diagnostic with its byte size, and
-then yields rather than looping on the same event. Between completed batches,
-Runtime may return HTTP 409 `transcript_projection_not_ready`, reporting both
-`sourceHighWater` and `projectedHighWater`; a frozen-water retry continues from
-committed progress.
-The presentation feed bounds each read independently and allows catch-up to
-continue while that progress advances. Thirty seconds without advancement ends
-the attempt; successful advancement does not incur a fixed polling delay.
-An invalid generation fails explicitly rather than mixing pages. Empty Sessions
-return a valid high-water-zero empty page without creating synthetic facts.
-Runtime atomically publishes the batch's final head and one current-head
-recovery frontier together with its event commits. Historical patch commits
-exclude that recovery payload, so open-tool state is not copied into every
-retained patch. This current recovery slot is not the periodic historical
-checkpoint policy owned by Core; normal page and patch reads do not depend on a
-historical checkpoint archive.
+The API reads durable events and projects the transcript for the authorized
+viewer. A reconnect can reload a bounded page. The browser must preserve
+its applied cursor until the corresponding updates have been accepted.
 
 ## Workspace citation presentation
 
@@ -824,69 +763,13 @@ recorded line range. It does not read the rest of the file. Unknown query parame
 Missing or inaccessible evidence returns 404. Stale versions and inconsistent
 passage boundaries return 409. File previews keep their original route.
 
-Internal REST calls require `X-Internal-Token`; there is no anonymous fallback.
-The first-party MCP transport `/internal/mcp` is an exception: it accepts only a
-short-lived scoped Bearer credential, not the global internal token. The host
-issues one through `POST /internal/mcp/credential` with exact fields
-`schema: "workspace.mcp.credential.issue.v1"`, `agentRunId`,
-`authorizationDigest`, `processingSpecification`, and `specDigest`.
-The no-store response has `schema: "workspace.mcp.credential.result.v1"`,
-`accessToken`, and `expiresAt` (Unix seconds, five-minute lifetime).
-Its `X-Workspace-Material-Catalog` header carries the SHA-256 identity of the
-tool catalog bound to the signed credential.
-Both entries reject browser Origin headers. See
-[Platform materials and MCP](../architecture/PlatformMaterials.md#mcp-connection-and-authorization)
-for transport constraints and the platform processing lifecycle.
+### Material access
 
-Original-file transport uses four additional internal POST endpoints under
-`/internal/agent-runs/materials/`. They require `X-Internal-Token`, reject unknown
-fields and return successful JSON responses with `Cache-Control: no-store`. All requests bind `agentRunId` and
-`authorizationDigest`; the accepted personal-library grant is a separate,
-immutable platform record and does not change the signed authorization v2.
-
-| Endpoint | Request and result |
-| --- | --- |
-| `context` | `schema: workspace.material.context.read.v1`; returns `workspace.material.context.result.v1`, `personalLibrary`, confirmed `inputs`, and `pendingInputs` requiring Host inspection. |
-| `prepare` | `schema: workspace.material.prepare.v1`, `inputRef`, `callId`; reserves identity and capacity and returns `workspace.material.prepare.result.v1` with `resolvedInput`. This is not a delivery success. |
-| `confirm` | `schema: workspace.material.confirm.v1`, `inputRef`, `sourceVersion`, `sha256`, `callId`; rechecks current authority and records the Host's completed installation. Returns `workspace.material.confirm.result.v1` and `resolvedInput`. |
-| `reconcile` | `schema: workspace.material.reconcile.v1`, current `jobId`/`leaseOwner`, and bounded `inputs` containing exact identity, `state: present\|absent` and observed `admissionIds`. Returns `workspace.material.reconcile.result.v1` with `settledInputRefs`. |
-
-Original bytes still use the existing authenticated `read-input` stream and its
-version, length and digest checks. They are never embedded in MCP results. An
-`execution_file` success is produced by Runtime only after installation, input
-registration and confirmation; it is not a parsed-content evidence receipt.
-
-The authenticated host may send `X-Workspace-Tool-Call-Id` (one nonempty ASCII
-value, at most 160 bytes), never a model argument. The server verifies the
-authorized run's committed tool call, exact arguments and reserved
-`workspace.materials` provider. Eligible ready results then include `receiptId`
-and `citationIds` backed by immutable server receipts. These IDs are provisional:
-only an exact matching durable successful MCP result can publish citation rows.
-Missing headers allow diagnostic material access but create no receipt. The
-Runtime registers the six first-party material tools for Runs with attached
-inputs or their accepted personal-library grant. There is no opt-in legacy reader or plugin activation. Runtime freezes the discovered catalog and verifies it before each
-call, obtains a new short-lived credential per invocation, and isolates call
-headers on separate connections. Configure API allowed hostnames for the private
-connection explicitly; this checkpoint does not change deployed environments.
-
-MCP read/search can now return durable `operations` with exact fields
-`operationId`, `inputRef`, `status`, and nullable `errorCode`. Status is one of
-`pending`, `running`, `completed`, `failed`, `cancelled`.
-`get_operation(operation_id)` and `cancel_operation(operation_id)` are scoped to
-the authenticated run. Cancellation withdraws that operation only, not shared
-background processing. Completed operations require a new read/search call.
-The dedicated platform material Worker claims these tasks directly under database
-leases; Runtime has no material scheduling or processing endpoint.
-`POST /internal/materials/processor` accepts exact
-`{schema:"workspace.material.processor.v1"}` under `X-Internal-Token` and returns
-`{schema:"workspace.material.processor.result.v1",processingSpecification,specDigest}`.
-This identifies the processor registered by the platform Worker.
-Retired Knowledge read/search/commit and material reconciliation routes return 404.
-`GET /internal/model-catalog` returns exact
-`{schema:"workspace.model_catalog.result.v1",catalog}` from the public Rust model
-catalog crate. Django does not parse or duplicate catalog files. Other internal
-AgentRun, workspace file, Skill, MCP, and Hook transports use the
-exact v1 schemas in code.
+The API checks workspace membership and document permissions before releasing
+content. The document worker registers its processing specification before
+serving materials. An authorized tool call can read a cited source only while
+the caller retains access. Shared read permission does not grant publication
+rights. See [document processing](../operations/DocumentProcessing.md).
 
 Nonzero Session stream cursors use the exact `v1.<base64url>` wire prefix with
 payload schema `session.stream.cursor.v1`; `0-0` is the only initial sentinel.
@@ -921,149 +804,14 @@ the admission lock, then check the remaining capacity. Queue-full responses carr
 An initially queued run that expires records `execution_queue_expired` and follows
 Runtime's normal cancellation protocol; logical waits do not expire this way.
 
-`POST /internal/jobs/schedule` keeps `runtime.job.schedule.v1`. For
-`agent_run.lifecycle`, `workspaceId` is required and commits with the job as an
-immutable tenant binding. Other kinds omit it. Reusing an idempotency key with a
-different job, session, payload reference or tenant fails. Hosted lifecycle claim
-and wait routes enforce the shared execution limits; saturation returns an empty
-claim result, not a failed job. Capacity release wakes existing job listeners.
-Contention on the atomic claim transaction returns HTTP 503
-`execution_claim_busy` with `Retry-After: 5`; worker slots back off before claiming
-again rather than spinning on a due job whose claim transaction is still locked.
+### Chat processing
 
-Runtime HTTP saturation returns HTTP 503 `runtime_busy` with `Retry-After: 5`.
-An absolute handler response deadline returns HTTP 504
-`request_deadline_exceeded`; a body deadline returns HTTP 408. Timeout does not
-establish whether a write committed. Cancellation, heartbeat and job-status RPCs
-use reserved HTTP capacity and the reserved database pool for their complete path,
-including cancellation's terminal-state preflight reads.
-
-`POST /internal/agent-run-lifecycle/reconcile` accepts
-`runtime.agent_run_lifecycle.reconcile.v1`, `limit` (1–100), and optional
-`activeAfter` / `deadLetterAfter` cursors. Each cursor is null (start a pass) or
-`{createdAt, id}` with an offset-aware timestamp. Unknown fields and malformed
-cursors fail. The response contains `scheduled`, `terminalized`, `pending`,
-`activeNext`, and `deadLetterNext`. The two populations advance independently in
-`(createdAt, id)` order, with at most `limit` attempts per population per call.
-Null next cursors finish that population's pass; the next tick starts a new pass.
-Failed individual attempts still advance the page and retry on a later pass.
-The worker retains cursors across ticks, including when later waiter recovery
-fails, and starts from null after process restart. These are scan-progress hints,
-not execution checkpoints; durable jobs and session facts remain authoritative.
-
-`POST /internal/jobs/reconcile` accepts `runtime.job.reconcile.v1` with `nowMs`
-and returns `{reclaimed}` for expired job leases. It does not reactivate published
-terminal notifications. Pending outbox deliveries persist until generation-checked
-acknowledgement, which follows durable waiter wake handling. A crash before that
-acknowledgement permits duplicate delivery; duplicate wake and acknowledgement
-remain idempotent.
-
-`POST /internal/job-outbox/reconcile-waiters` recovers late or missed wakes from
-the durable waiting-relationship index and terminal source jobs, including
-waiters registered after notification acknowledgement. Both this endpoint and
-`POST /internal/job-outbox/wake-waiter` accept `after`: null or an exact object
-`{checkpointId, toolCallId}`. Wake requests additionally retain `jobId` and
-`generation`; their lookup selects only that source job's indexed relationships.
-
-Responses contain exactly `disposition`, `checked`, `waiters`, and `next`.
-`next` is null at the end of a pass, otherwise it is the cursor to send as
-`after`. A request processes at most 256 relationships and yields after a 200ms
-scheduling budget between operations. It always finishes at least one available
-relationship; this budget does not interrupt database transactions or impose a
-hard request deadline. Large checkpoints paginate within their tool-call set.
-
-The worker retains independent cursors for reconciliation and each pending
-notification generation. It does not acknowledge a notification until `next`
-is null. Failed requests repeat their last page safely. A worker restart begins
-new idempotent passes from null; durable pending notifications and waiting
-relationships remain authoritative. Late registrations behind a cursor are
-covered on the next reconciliation pass, without replaying terminal history.
-
-Model completion results carry optional `reasoningContent` for display and
-`continuationReasoningContent` for provider-approved plain-text continuation.
-These fields are independent; Runtime must not reconstruct continuation from
-display text. OpenAI-compatible adapters preserve their existing continuation
-text, while Responses summaries and Anthropic thinking text are display only.
-Neither field carries opaque reasoning, encrypted data, or provider signatures.
-Both the ordinary result and `api.model.stream.v1` terminal `result` use these
-exact camelCase names; unknown result fields and non-string, non-null reasoning
-values fail. The stream emits answer `delta`, full-attempt `reasoning` snapshots
-(`schema`, `type`, `text`), and terminal `result` or `error`. Ordinary error frames
-require `schema`, `type`, `reasonType`, and nullable `httpStatus`. The
-`incomplete_output_token_limit` error additionally requires `truncatedToolCalls`,
-an array of rejected call metadata (`callId`, `toolName`, `argsBytes`,
-`argsSha256`); missing identities are null and unfinished arguments are never
-included. Other failure reasons reject this field. Non-stream model failures
-return HTTP 502 with `error: model_run_failed`, `reasonType`, nullable
-`httpStatus`, and the same output-limit metadata when applicable. Both error
-formats can include `retryAfter`, `usage` and `providerMessage`. The last field
-carries filtered display text from the provider's structured error message,
-up to 1,024 characters. The raw body, SDK exception and credentials stay out
-of the envelope. An in-band stream error has a null `httpStatus` unless an
-actual provider HTTP error status is available. Runtime
-maps these hosted failure facts to Core's model error kinds. Configuration and
-authentication failures stop immediately; transient provider failures retain
-the existing retry behavior. An explicit `length` or `max_tokens` finish becomes
-`incomplete_output_token_limit` before any unfinished tool arguments are parsed;
-Runtime passes it to Core's existing continuation recovery instead of retrying
-the original request. Empty finals without tool calls have the separate
-`empty_final_response` identity and use the bounded model transport retry policy.
-Token usage equalling a configured limit does not imply truncation. A failure after a delivered result does not emit
-a second terminal frame. Runtime submits Core-owned
-`reasoning_block` records on success (`done`), failure, or cancellation
-(`interrupted`), keeping each retry under a separate Core request identity.
-Postgres history and committed SSE carry these records through the existing
-Session transport; Web reconstructs reasoning blocks in source sequence order.
-The payload is exactly `blockId`, `requestId`, `text`, and `status`, with identity
-and lifecycle validation owned by Core. No duration field is added.
-Schema identifiers remain v1.
-
-OpenCode Go requests carry the Workspace product User-Agent and
-`x-opencode-session`. Command Code GOAT requests carry `CommandCode-Session-Id`.
-For parent requests, the API uses the authorized AgentRun's Session and model binding.
-For child requests, Runtime supplies `subagentJobId` and `subagentLeaseOwner` together.
-The API verifies the lease and reads the child conversation ID from the job binding.
-Retries and follow-up jobs for the same child reuse that ID. Callers cannot override it.
-After normal parent completion, only a child with a current execution lease can continue.
-Child material and artifact requests carry the same pair of fields.
-The API verifies the committed child tool call and its delegated contract.
-The parent Run ID, child job ID, and tool call ID identify one publication.
-Replacing a lease leaves that identity unchanged.
-GOAT title generation uses the title job's Session.
-Model-setting probes use `model-test:<ModelConfig ID>`. Other provider templates
-retain their SDK headers.
-
-Redis live snapshots and SSE live items carry optional `reasoning` alongside the
-answer under one monotonic revision. Its exact fields are `blockId`, `requestId`,
-and `text`. Atomic Redis writes update the cached snapshot and wake together;
-browser restoration reads both body and reasoning from that snapshot. Committed
-seals replace matching live blocks without changing their disclosure identity.
-Runtime restart recovers available cached partial reasoning through Core before
-settling the interrupted run. Missing or expired cache does not fabricate text.
-
-The Redis signal stream retains at most 256 wake records per AgentRun with exact
-trimming. A `live` signal has exactly `schema`, `kind`, `agentRunId`,
-`afterSequence`, `revision`, `turnId`, and `messageId`; `commit_wake` has exactly
-`schema`, `kind`, `agentRunId`, and `highWaterSequence`. Both use
-`agent_run.transient.signal.v1`. Text and reasoning occur only in the current
-cached snapshot, never in the wake history. A reader coalesces wakes and reads
-that complete snapshot atomically; live SSE items retain their existing fields
-and do not advance the committed cursor. Retained Redis data therefore grows
-with the latest snapshot plus bounded wake metadata, rather than 256 copies of
-the generated output. Snapshot content is complete and has no truncation limit;
-the deployment's Redis memory budget still limits aggregate concurrent state.
-
-Runtime producers and API readers must be upgraded together. The strict v1 wake
-decoder rejects the earlier payload-bearing live signals; no compatibility
-alias is supported. Restart active stream readers during the coordinated
-upgrade so they capture a fresh Redis tail and restore the latest snapshot.
-Earlier payload-bearing histories retain their memory until expiry or trimming;
-if Redis is already full under `noeviction`, writes may fail before trimming.
-During the planned upgrade, stop the old producers/readers and allow those
-histories to expire, or have the operator remove only their transient signal
-keys before restart. This cleanup does not remove PostgreSQL history.
-PostgreSQL remains authoritative for durable replay and terminal reconciliation
-when wakes are trimmed, absent, or unavailable.
+The API authorizes and stores the accepted run. The chat worker claims it
+under a PostgreSQL lease. The Worker uses provider SDK clients. Usage and
+model responses retain their original identifiers across delivery retries.
+See [model admission](../architecture/HostedModelAdmission.md) and
+[Web presentation](../architecture/WebPresentation.md) for the recovery
+boundaries.
 
 Workspace and Session creation generate `ws_` and `session_`
 identifiers followed by 16 case-sensitive Base64url characters (`A-Z`, `a-z`,
@@ -1104,31 +852,14 @@ retired usage boundary.
 
 ## Execution recovery scheduling
 
-The internal `runtime.agent_run.step.result.v1` response requires `retryAtMs`
-(a nonnegative integer Unix timestamp in milliseconds) when `transitionReason`
-is `execution_recovery_checkpoint_committed`. This response has `disposition`
-`waiting` and `terminalState` null. Other step outcomes omit `retryAtMs`.
-The worker yields its current lease until that deadline while keeping the
-AgentRun running. The Runtime derives the deadline from committed recovery
-facts, reserves an attempt under the lifecycle lease before preparation, and
-terminalizes exhaustion as `execution_recovery_exhausted`. Retry scheduling
-does not permit replaying tool calls beyond a checkpoint.
-
-Runtime store schema v3 adds nullable `wait_handoff_json` to
-`runtime.checkpoints` with a unique `handoffKey` index. The hosted attachment uses
-schema `workspace.runtime_job_wait_handoff.v1` and exact fields `schema`,
-`handoffKey`, `sourceSessionSequence`, `modelRequestId`, `waitCheckpoint` and
-`snapshotJson`. The last two retain Core's existing checkpoint and full Session
-snapshot formats; Runtime does not redefine their private pending state.
-Recovery checkpoints with a `waitcp:` identity require that bound attachment.
-Existing checkpoints migrate with a null attachment and are not promoted to new
-wait recovery boundaries. This storage contract adds no public Runtime endpoint
-or model-visible tool.
+A chat worker claims eligible work from PostgreSQL. Durable responses and
+tool outcomes govern recovery. See [worker recovery](../architecture/Architecture.md#run-lifecycle-dispatch)
+for ownership and replay semantics.
 
 ## Plugin management isolation
 
 `GET /api/workspaces/{workspaceId}/plugins` returns the validated inventory and
-per-package interface errors without calling Runtime. `mcpServers` and `hooks`
+per-package interface errors without starting a chat worker. `mcpServers` and `hooks`
 are `null` until inspected, not empty success results. The required `errors`
 array is scoped to each plugin. `GET .../plugins/{pluginName}` independently
 inspects that package through the existing exact v1 MCP and Hook projections;
@@ -1136,14 +867,14 @@ unavailable or invalid contributions remain `null` with explicit error codes.
 
 Enabling validates only the target package and rejects errors with
 `workspace_plugin_unavailable`. A package changed during validation requires a
-new inspection. Disabling does not contact Runtime. Global catalog integrity
+new inspection. Disabling does not start a chat worker. Global catalog integrity
 errors still fail the request; missing package files are isolated in management
 but remain errors for execution. Enabled invalid packages are never silently
 removed from AgentRun activations.
 
 Bearer credential management loads independently. `mcpCredentialRefs` contains
 deduplicated references read from digest-verified installed v1 transport metadata,
-independent of full tool contract validation or Runtime availability. Unreadable
+independent of full tool contract validation or chat worker availability. Unreadable
 credential metadata returns `null` with `plugin_credentials_unavailable`, not an
 invented reference. The UI supplies references automatically and shows one Token
 input per reference; shared references do not create duplicate inputs.
@@ -1193,18 +924,18 @@ content can support a citation.
 The platform retains result snapshots with the source SessionEvent.
 Continuations recheck current source permissions, generation, processing
 identity and their session bindings. A catalog rollout should deploy the
-matching API and Runtime together after active Runs drain.
+matching API and chat worker together after active Runs drain.
 
 ### Artifact publication tool
 
 `publish_artifact` accepts one completed file by its absolute `path` under
 `/mnt/data`. The tool returns a structured publication result. `published`
 includes the verified artifact reference, filename, content type, size and
-digest. The Runtime attaches the corresponding publication to the final reply.
+digest. The Worker attaches the corresponding publication to the final reply.
 
 `failed` includes a `reasonCode`, `nextAction` and a short explanation.
-`unconfirmed` includes the original `publicationId` and means that Runtime
-could not establish delivery. Runtime reconciles ambiguous responses under
+`unconfirmed` includes the original `publicationId` and means that the Worker
+could not establish delivery. The Worker reconciles ambiguous responses under
 that original identity using the existing status endpoint. A new tool call
 has a different publication identity. Only a verified receipt yields an
 `artifact_published` event.

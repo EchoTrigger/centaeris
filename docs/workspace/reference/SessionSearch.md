@@ -12,7 +12,7 @@ status records are excluded. Uncommitted streaming text is not searched.
 GIN expression indexes use pg_bigm's `gin_bigm_ops` over lowercased text; a second
 GIN index covers lowercased Session titles. Existing event/Session indexes retain
 their scope and sequence roles. Original records remain authoritative; search
-does not create a second message store or reconstruct Runtime semantics.
+does not create a second message store.
 
 Migration `0054_session_body_search` creates the extension, immutable extraction
 function and indexes. Indexes are built concurrently, including historical rows,
@@ -52,11 +52,11 @@ loaded pages, selection and result scroll position from a memory cache scoped
 to the authenticated user and Workspace. A reload rebuilds results from the URL.
 
 `GET /api/sessions/{sessionId}/transcript?anchorEventId=...` authorizes the Session
-and visible source event before requesting its sequence from Runtime. The
+and visible source event before reading its event sequence. The
 response is `workspace.transcript.target.v1` with `targetBlockId` and a normal
 bounded transcript `page`. Projection-progress retries retain the frozen
-`sourceHighWater` and `projectionGeneration`. Runtime seeks the projection's
-position index, using Core's bound cursor contract, and returns a page ending at
+`sourceHighWater` and `projectionGeneration`. The API reads the position index
+with a bound cursor and returns a page ending at
 the target with preceding context. Earlier pages use the existing cursor.
 
 This historical window stays separate from the live tail. The UI expands a

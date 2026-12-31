@@ -1,5 +1,8 @@
 # Execution environment network policy
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/architecture/EnvironmentNetwork.md).
+> For current setup and contracts, use the [Workspace documentation](../../README.md).
+
 Workspace owners and administrators set the default in Settings → Execution
 environment. The authenticated, CSRF-protected GET/PATCH endpoint is
 `/api/workspaces/{workspaceId}/environment-settings`. GET returns `network`,

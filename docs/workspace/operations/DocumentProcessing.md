@@ -4,10 +4,10 @@
 
 The document-processor image is a required material-worker dependency. The
 dedicated Python service inspects its image and specification, then registers the
-current specification with the platform. Runtime obtains that identity from the
-API when registering material MCP tools; it has no processor implementation.
-An unavailable processor prevents work from being claimed. Material tool
-registration fails closed until a platform specification is available.
+current specification with the platform. The installer runs
+`initialize_material_processor` and verifies that the registered specification
+matches the selected image. An unavailable processor prevents work from
+being claimed. Material tool registration requires an active specification.
 
 The deployment runs one `material-scheduler` and one Celery `material-worker`.
 The worker processes up to four documents at a time by default. Set
@@ -24,9 +24,9 @@ Specification checks and document containers use a read-only root, no network,
 dropped capabilities, a non-root user, and fixed limits of 4 CPUs, 4 GiB memory,
 and 512 processes/threads. Both CPU and GPU modes use the same CPU quota; the Docker
 host must provide at least 4 CPUs.
-`MATERIAL_PROCESSOR_RUNTIME` selects the processor runtime independently of
-Session execution's `OCI_RUNTIME`; both default to `runsc` and accept an explicit
-`runc` deployment setting. The process budget covers LibreOffice conversion and
+`MATERIAL_PROCESSOR_RUNTIME` selects the document processor runtime.
+The default is `runsc`. The installer checks runsc on the deployment host.
+The process budget covers LibreOffice conversion and
 PaddleOCR model initialization, which can fail under a 64-process gVisor limit.
 Each document receives fresh anonymous input/output volumes. Processing is owned
 by a durable platform task, not by a user's run or a Rust scheduling job.

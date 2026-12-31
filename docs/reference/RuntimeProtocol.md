@@ -1,5 +1,8 @@
 # Local Runtime protocol
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/reference/RuntimeProtocol.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 The Local Runtime protocol is the versioned JSON-RPC interface exposed by
 `cet --mode rpc`. The TUI and headless modes use the same app service in process.
 Core owns Runtime semantics. This interface owns transport, client registration,

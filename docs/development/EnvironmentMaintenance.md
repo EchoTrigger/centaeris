@@ -1,5 +1,8 @@
 # Environment maintenance authority
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/development/EnvironmentMaintenance.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 Provision, setup, verification and file transfer use a typed maintenance operation
 in the Session's environment. They acquire the same controller as an AgentRun,
 with `maintenanceOperation` ownership instead of a placeholder Run. Issuance and

@@ -1,5 +1,8 @@
 # Developing with the shared Core source
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/development/CoreDependency.md).
+> For current setup and contracts, use the [Workspace documentation](../../README.md).
+
 All products live in one checkout. The four Core dependencies are local paths
 in the root Cargo workspace; no Core Git pin, sibling checkout or development
 patch is used. Cargo.lock, pnpm-lock.yaml and uv.lock belong to the root.

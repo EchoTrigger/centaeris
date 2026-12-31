@@ -2,16 +2,22 @@
 
 ## Persistent stores
 
-| Store | Contents |
+| Volume | Contents |
 | --- | --- |
-| `postgres-data` | Identity, membership, ACL, AgentRun, durable jobs, Runtime facts, and file metadata |
-| `storage-data` | Original files and API-owned stored objects |
-| `runtime-data` | Runtime-private durable state and generated runtime files |
-| `plugin-data` | Installed Plugin directories and catalog |
-| `agent-memory` | Memory files scoped to user and Workspace; the volume name is retained |
+| `postgres-data` | Identities, membership, authorization, sessions, events, usage receipts and file metadata |
+| `storage-data` | Original documents and API-managed files |
+| `artifact-data` | RustFS object versions |
+| `plugin-data` | Installed plugins and catalog |
+| `workspace-directory` | Workspace directory storage |
+| `material-broker-data` | Document processing queue data |
+| `upload-temp` | Bounded temporary upload spool |
 
-Redis carries bounded transient browser and Runtime live state. Its loss can
-interrupt a live connection but must not erase durable history or jobs.
+Redis carries transient live state. Keep durable history and authorization
+in PostgreSQL. The local tool host owns temporary execution space. Only
+published files persist beyond that scope.
+
+Follow the [installation upgrade guide](SelfHosting.md#upgrade-an-existing-installation--升级已有实例).
+Historical migration details below describe their original schemas.
 
 ## Session ownership migration
 
@@ -60,35 +66,25 @@ authoritative resolution before upgrading; it does not invent question content.
 New question waits retain the original Run identity, question, provider call,
 accepted response and completed closure needed to resume after a restart.
 
-Upgrade Runtime to store schema 29 before starting the matching API. Stop
-older writers during the upgrade. Runtime indexes pending questions by Session
-and Run. It reconstructs ownership from the waiting event and the execution's
-authorization digest. A missing or contradictory ownership record stops the
-migration. A damaged question body with independently verified ownership
-cannot be answered or resumed. Runtime retires it when the owner terminates
-or during the next admission after a verified terminal event. It records a
-diagnostic without copying the damaged text into the transcript.
+The original migration is documented in the [historical database guide](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/operations/Data.md).
+Use the current worker preparation command during upgrades.
 
 ## Session output storage
 
 The hosted `SessionEvent.payload` JSONB column is a query index, not a reason to
-change a Core tool result. PostgreSQL cannot represent U+0000 in JSONB strings.
+change a tool result. PostgreSQL cannot represent U+0000 in JSONB strings.
 When it occurs, the private `workspace.session_event.storage.v1` encoding keeps
 the exact serialized wire under `__centaerisSessionStorage.canonicalJson` and a
 JSONB-safe query projection beside it. Readers validate that projection and
-decode the original wire before Core recovery, transcript content reads, or API
+decode the original wire before recovery, transcript content reads, or API
 delivery. A literal `\\u0000` remains distinct from the actual control byte.
 Unknown storage versions and mismatched query projections fail closed.
 
 Migration `0006_session_event_payload_storage` retains existing records and the
 JSONB indexes. Removing the decoder is refused once encoded output exists.
-Canonical execution receipts remain in Runtime's durable text event store.
-Transient Session commits retry the same receipt with a bounded delay; an
-SQL rejection or exhausted attempt yields through the existing lifecycle job
-with `session_record_commit_unavailable`, without spending its failure budget
-or marking the Run failed. Recovery reuses Core's durable receipt and closure
-planner; it does not execute the tool again. Lease and validation failures
-retain their existing stop rules.
+Model responses and committed tool results are recorded with their
+original identities. A lost delivery acknowledgement does not authorize
+a second execution.
 
 ## Command receipts
 
@@ -218,28 +214,10 @@ before required package bytes are removed.
 
 ## Model input images
 
-PostgreSQL Runtime schema 22 and SQLite schema 6 add immutable, Session-owned
-execution-image contents, separate from conversation snapshots and public events.
-The original authorized tool read stores verified bytes before its result is
-acknowledged. Later model requests reuse those pixels, including after Runtime
-recreation or changes to the original file. The Session and content digest scope
-the lookup; Session purge removes the retained bytes with the other owned data.
-Hosted writes retain execution-lease and child-Session fencing.
-
-Existing logical execution-image references remain authoritative. Their first
-formal request reconstructs missing contents only after checking the original
-digest and image metadata. A changed or missing original keeps the existing
-unavailable-observation behavior. Attachment `inputRef` sources continue checking
-current source authorization and do not use this execution-image store.
+Keep original attachments, authorized references and published file versions
+together with the session. Check historical file access during upgrade.
 
 ## Backup
-
-Runtime store schema v5 retains the historical `required_completion_delivery`
-observation kind for archived requests. Opening an intact v4 store performs a forward migration under an exclusive
-migration-ledger lock, retaining its records and checkpoint attachments. The
-complete v4 table, index and constraint shape is checked before any write; unknown
-versions or drift fail. Back up and stop old Runtime writers before upgrading.
-Older binaries require restoration of the matching database backup for rollback.
 
 Take a consistent PostgreSQL backup and snapshot persistent volumes while
 writes are stopped or through a tested coordinated snapshot mechanism. Record
@@ -251,8 +229,7 @@ backup. Do not copy secrets into a public test report.
 Restore into an isolated environment first. Use the exact source and image
 revision compatible with the backup, restore PostgreSQL and file volumes, then
 run read-only integrity checks before accepting new work. A restore drill must
-verify login, Session history, file download, Plugin catalog, and one Runtime
-request without production model credentials.
+verify login, Session history, file download, Plugin catalog, and a chat request without production model credentials.
 
 No current command promises point-in-time recovery or cross-version downgrade.
 Those claims require a dedicated tested implementation.

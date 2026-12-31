@@ -1,5 +1,8 @@
 # Storage execution and contract boundaries
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/development/StorageExecution.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 Core owns storage-independent request rules. SQLite and PostgreSQL adapters own
 atomic persistence, conflict detection, lease fencing and transaction outcomes.
 Database formats and public network contracts are unchanged by the consolidation.

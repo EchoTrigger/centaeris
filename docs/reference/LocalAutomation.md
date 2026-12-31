@@ -1,5 +1,8 @@
 # Local OpenSSH and schedules
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/reference/LocalAutomation.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 These are local Host/application features provided by the CLI Runtime. Core's
 runtime contracts, turn loop and execution semantics are unchanged. Hosted
 Workspace is outside this implementation.

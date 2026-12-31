@@ -1,5 +1,40 @@
 # Workspace release gate
 
+## Source and deployment
+
+1. Verify [CI](../../development/Testing.md) on the exact revision. Check
+   migrations on empty and historical databases. Record the tested SHA,
+   image digests and deployment settings without secrets.
+2. Check [PostgreSQL storage growth](PerformanceEvaluation.md) on an isolated
+   test instance. Inspect the measured events, usage receipts and query
+   counts. Keep prior reports separate.
+3. Review the Linux Docker fresh-start gate. It builds PostgreSQL, the API,
+   Web and the document processor. Verify image identities across the
+   builder and test daemon. Confirm the chat worker starts without Docker
+   access and the API can read a saved object after replacement.
+4. Follow [candidate acceptance](../operations/Candidate.md) on Debian 13
+   amd64. Check administrator creation, rejection of duplicate setup, sign-in,
+   a complete conversation, model access, PDF ingestion and citations.
+   Verify document processor registration and isolation. Record separately
+   whether optional local commands were enabled and exercised.
+5. For a supported upgrade, drain existing work, save a matched backup,
+   and follow the [upgrade procedure](../operations/SelfHosting.md#upgrade-an-existing-installation--升级已有实例).
+   Verify old services cannot resume work. Confirm access to historical
+   sessions, model credentials, files and exact object versions. Check
+   recovery before restoring traffic.
+
+Publication requires explicit approval and the accepted manifest digest.
+Use the [release process](../../development/ReleaseProcess.md). Browser
+appearance and interaction review remain manual.
+
+## Historical acceptance records
+
+The remaining sections describe the [previous implementation at c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/eval/ReleaseGate.md).
+Use them only when reviewing evidence for their original revision.
+
+<details>
+<summary>Checklists for historical deployments</summary>
+
 The shared [Session environment](../../development/SessionEnvironments.md)
 requires current Python/Rust signature parity, profile and controller
 authorization tests, typed provision/task ownership, and PostgreSQL forward
@@ -973,3 +1008,5 @@ handler. They were not suppressed or mixed into this authorization change.
 The Rust toolchain and both pinned Rust build images now use 1.95.0 to match Core.
 
 For migration acceptance, also run the deployment identity comparison and actual Docker context exclusion audit. Browser interaction acceptance remains manual and is not added to CI. Disposable test databases and empty-volume gates must never reuse deployed volumes.
+
+</details>

@@ -1,5 +1,9 @@
 # Platform materials and MCP
 
+> Use [Workspace architecture](Architecture.md) for current service ownership.
+> References to retired terminal clients and the former runtime describe
+> [the earlier implementation](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/architecture/PlatformMaterials.md).
+
 Workspace owns material authorization, document processing, search, evidence
 receipts and citation presentation. Core owns generic runtime and tool semantics.
 A Run can read its signed attached inputs. Native Session submissions also

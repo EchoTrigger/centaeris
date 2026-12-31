@@ -2,17 +2,16 @@
 
 Web commands and display updates cross an unreliable network. The browser does
 not infer execution failure from an HTTP timeout, an SSE disconnect, or missing
-text. Core owns execution semantics; the hosted API adapts durable Session
-facts and the existing Runtime transcript projection for browser delivery.
-Desktop and Web share presentation primitives without sharing transport lifetime.
+text. The API projects durable Session events for browser delivery. The
+chat worker owns execution while its run lease is valid.
 
 ## Ownership and normal path
 
 | Boundary | Authority | Browser responsibility |
 | --- | --- | --- |
 | Command acceptance | Persisted operation receipt and request fingerprint | Retain the same `operationId` until acceptance is established. |
-| Execution | Core/Runtime facts and the hosted execution projection | Display the observed Run state; a disconnected tab cannot cancel or fail it. |
-| Delivery | Runtime transcript generation and source water | Apply ordered, replayable display updates before acknowledging a cursor. |
+| Execution | Durable Session facts and run state | Display the observed Run state; a disconnected tab cannot cancel or fail it. |
+| Delivery | Transcript generation and source water | Apply ordered, replayable display updates before acknowledging a cursor. |
 | Read attention | Session owner's persisted attention/read watermarks | Acknowledge content actually displayed in the visible current view. |
 
 Creation and submission remain ordinary authenticated HTTP commands. A lost
@@ -37,7 +36,7 @@ completion does not close the subscription; later Runs can use the same feed.
 The browser receives updates directly rather than fetching transcript patches
 after each notification. Older-history pages, attachments, evicted history
 content, and explicitly expanded tool details remain demand reads. The hosted
-adapter reads existing PostgreSQL/Runtime projections on scoped invalidation.
+adapter reads existing PostgreSQL projections on scoped invalidation.
 Navigation, metadata and unchanged transcript state are not fetched on a per-tab
 timer. Agent history and work lists retain their existing demand-read endpoints;
 one agent-scoped feed invalidates those reads without replacing their UI logic.
@@ -53,7 +52,7 @@ is consumed by the server and browser tests.
 | --- | --- | --- |
 | `navigation` | Contiguous chunks of one scoped Session-list snapshot | None |
 | `snapshot` | A bounded transcript tail at a frozen generation and source water | None |
-| `patches` | Existing Runtime projection upserts/removals through the chosen water | None |
+| `patches` | Existing transcript projection upserts/removals through the chosen water | None |
 | `content` | Ordered UTF-8 ranges belonging to a referenced normal display block | None |
 | `operation` | Bounded tool call/result display data | None |
 | `live` | Replaceable, complete ephemeral text/reasoning snapshot | None |
@@ -94,38 +93,16 @@ The browser publishes the list only after the final chunk. An interrupted list
 snapshot leaves the previous complete sidebar available; it cannot be mistaken
 for Session deletion or a completed replay checkpoint.
 
-Normal referenced content is pushed in sequential ranges of at most 64 KiB.
-For each snapshot or patch page, Django groups up to 128 body references per
-internal Runtime NDJSON stream. Each ASGI worker reuses one upstream HTTP
-client for its lifetime. Closing a subscription closes its upstream response
-and returns the connection to the worker's pool. Runtime loads each source event once and keeps
-one bounded UTF-8 prefix per stream. Later ranges check the current projection
-generation, head and event row version using metadata, and return their
-database connection before sending bytes. Runtime budgets up to 256 MiB per
-server for active display prefixes and serialized ranges. Each database read
-has a deadline of at most four seconds. Django rechecks the viewer before
-forwarding each range and requires the upstream completion marker and EOF
-before acknowledging the page.
-Display prefixes and the browser content cache are bounded; very large content
-retains an explicit limited prefix and its original reference. Evicted historical
-content can use the existing demand reader. Full tool model output is not eagerly
-expanded. Tool display DTOs remain bounded, and a truncated operation can be
-retrieved as an authenticated attachment through the operation download route.
-These limits bound delivery memory; they do not truncate authoritative storage.
-
-A single ephemeral live snapshot has a 4 MiB frame limit. A larger accumulated
-snapshot explicitly ends delivery and triggers automatic reconnection. It is
-not silently truncated. Committed normal content still recovers through the
-range stream. Arbitrarily large live-snapshot fragmentation is outside this
-contract. Navigation discovery also reads the current scoped list and retains
-authorization checks; chunking bounds wire frames, not the cost of evaluating
-and serializing an actual navigation snapshot.
+For referenced content, authorize the viewer before delivering data.
+A missing or interrupted range cannot establish a complete response.
+Reconnect from the last applied cursor when the delivery cannot finish.
+Keep credentials and file contents out of transport diagnostics.
 
 ## Shared invalidation and bounded database work
 
 Migration `0028_presentation_changes` installs PostgreSQL triggers that append
 scoped keys to `PresentationChangeOutbox` in the same transaction as source
-changes. Runtime's direct event writes are covered without a second execution
+changes. Worker event writes are covered without a second execution
 loop. Keys contain identities and change kinds, never message bodies. Source
 writes do not take locks on shared version rows; a separate relay advances
 `PresentationChange` versions and consumes its bounded batch atomically in a
