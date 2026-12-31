@@ -15,7 +15,7 @@ runtime files, without user data or credentials.
 | --- | --- |
 | `deps/usr/bin` | `bwrap`, `socat`, `rg` |
 | `deps/usr/lib/x86_64-linux-gnu` | Runtime libraries for these tools, including libwrap |
-| `python/bin/python3` | CPython interpreter |
+| `python/bin/python3` and `python/bin/python` | The same CPython interpreter |
 | `python/lib` | Matching shared library, standard library and application packages |
 
 The manager runs as the unprivileged Worker user in a private mount,
@@ -33,7 +33,8 @@ manager has the CPU, memory and PID controllers. Store the toolchain above in
 `/opt/centaeris-local/tools`. Copy `/usr/local/bin/node` and
 `/app/packages/workspace/agent-worker` from the verified API image for this
 release to `/opt/centaeris-local/node` and `/opt/centaeris-local/worker`.
-Keep the installation root-owned. Preserve the deployed dependency symlinks
+Keep the installation root-owned and traversable by the service account.
+Preserve the deployed dependency symlinks
 and executable modes.
 
 Install the adjacent `centaeris-local.socket` and `centaeris-local@.service`
@@ -74,6 +75,7 @@ mkdir -p "$root"/{deps,python/{bin,lib}}
   id=$(docker create --runtime=runsc --network=none --read-only --user 1000:1000 --pull=never "$image" /bin/true)
   trap 'docker rm "$id"' EXIT
   docker cp "$id:/usr/local/bin/python3.12" python/bin/python3
+  ln -s python3 python/bin/python
   docker cp "$id:/usr/local/lib/libpython3.12.so.1.0" python/lib/
   docker cp "$id:/usr/local/lib/python3.12" - | tar -C python/lib -xf -
   for dep in openpyxl et_xmlfile; do

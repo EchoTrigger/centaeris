@@ -1,5 +1,6 @@
 [project]
 name = "centaeris-sandbox-tools"
+description = "Pinned Python tools for Workspace local compute"
 version = "0.1.0"
 license = "AGPL-3.0-only"
 requires-python = "==3.12.10"

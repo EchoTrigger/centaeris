@@ -18,7 +18,7 @@ COPY --from=uv /uv /uvx /bin/
 WORKDIR /app
 COPY pyproject.toml uv.lock .python-version ./
 COPY packages/workspace/api/pyproject.toml packages/workspace/api/pyproject.toml
-COPY packages/workspace/executor/pyproject.toml packages/workspace/executor/pyproject.toml
+COPY packages/workspace/local-compute/pyproject.toml packages/workspace/local-compute/pyproject.toml
 COPY packages/workspace/documents/pyproject.toml packages/workspace/documents/pyproject.toml
 COPY --from=worker /usr/local/bin/node /usr/local/bin/node
 COPY --from=worker /worker packages/workspace/agent-worker

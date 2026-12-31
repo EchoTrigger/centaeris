@@ -464,7 +464,7 @@ provides-extras = ["cpu", "gpu"]
 [[package]]
 name = "centaeris-sandbox-tools"
 version = "0.1.0"
-source = { virtual = "packages/workspace/executor" }
+source = { virtual = "packages/workspace/local-compute" }
 dependencies = [
     { name = "openpyxl" },
     { name = "python-docx" },
