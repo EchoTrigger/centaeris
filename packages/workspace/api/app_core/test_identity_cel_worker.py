@@ -4,6 +4,7 @@ import os
 import signal
 import sys
 import time
+from dataclasses import replace
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
@@ -82,6 +83,27 @@ class CelPoolTests(TestCase):
             self.assertEqual(pool.evaluate(_sample("000000001")), (False,))
         with self.assertRaises(CelUnavailable):
             pool.evaluate(_sample())
+
+    def test_checked_projection_has_no_facts_and_is_cached_per_expression_policy_and_source(self):
+        query = replace(_sample(), attributes=(), allowed=frozenset({"user", "other"}))
+        with worker.CelPool() as pool, patch.object(pool._pool, "schedule", wraps=pool._pool.schedule) as submit:
+            for invalid in (_sample(), replace(query, invalid=frozenset({"other"})), replace(query, rules=(b"{}",))):
+                with self.assertRaises(CelInvalid):
+                    pool.referenced_fields(invalid)
+            submit.assert_not_called()
+            self.assertEqual(pool.referenced_fields(query), {"user"})
+            self.assertEqual(pool.referenced_fields(query), {"user"})
+            self.assertEqual(submit.call_count, 1)
+            self.assertEqual(pool.referenced_fields(replace(query, revision="source-v2")), {"user"})
+            self.assertEqual(submit.call_count, 2)
+            other = 'attributes["other"].startsWith("a")'
+            self.assertEqual(pool.referenced_fields(replace(query, rules=(*query.rules, other))), {"user", "other"})
+            self.assertEqual(submit.call_count, 3)
+            with self.assertRaises(CelInvalid):
+                pool.referenced_fields(replace(query, allowed=frozenset({"other"})))
+            with self.assertRaises(CelInvalid):
+                pool.referenced_fields(replace(query, rules=('attributes[attributes["user"]] == "a"',)))
+            self.assertEqual(pool.referenced_fields(query), {"user"})
 
     def test_memory_rejection_clean_environment_and_timer_reset(self):
         with patch.dict(os.environ, CEL_PRIVATE_MARKER="synthetic"), worker.CelPool() as pool:
