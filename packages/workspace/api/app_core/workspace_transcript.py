@@ -15,7 +15,17 @@ MAX_CONTENT_REFERENCES = 128
 _PAGE_SIZE = 16
 _INLINE_BYTES = 4096
 _DELTA = "assistant_text_delta"
-_TEXT = (*MESSAGE_FIELDS, _DELTA)
+# The summary is public. A process-state event is never a transcript body,
+# even when a client supplies its exact event ID and byte count.
+_SUMMARY = Q(payload__type="phase_event", payload__payload__stage="model_process_summary")
+_TOOL_STATUS = {
+    "successWithOutput": "completed",
+    "successNoOutput": "completed",
+    "successNoMatches": "completed",
+    "failed": "failed",
+    "denied": "failed",
+    "aborted": "interrupted",
+}
 
 
 def _invalid():
@@ -46,6 +56,7 @@ def _visible(session_id, water):
     return events.filter(
         Q(payload__type__in=(*MESSAGE_FIELDS, "tool_result",
                              "agent_run_failed", "agent_run_interrupted"))
+        | _SUMMARY
         | (Q(payload__type=_DELTA, agent_run__allocation_state="neverAllocated") & ~Exists(newer))
     )
 
@@ -61,6 +72,11 @@ def _draft_id(event):
 
 
 def _text(event):
+    if event.payload["type"] == "phase_event":
+        message = event.payload["payload"].get("message")
+        if not isinstance(message, str) or not message.strip():
+            _invalid()
+        return message
     if event.payload["type"] == _DELTA:
         return partial_answer(SessionEvent.objects.filter(
             agent_run_id=event.agent_run_id, sequence__lte=event.sequence,
@@ -129,8 +145,15 @@ def _block(event):
         key = data["messageId"]
         status = "completed" if data["status"] == "done" else "failed"
         body = {"kind": "assistantText", "status": status, "content": _content(event)}
+    elif kind == "phase_event":
+        key = "notice:" + event.eventId
+        presentation = None
+        body = {"kind": "notice", "noticeType": data["stage"], "status": "running", "content": _content(event)}
     elif kind == "tool_result":
         key = "tool:" + data["callId"]
+        status = _TOOL_STATUS.get(data["resultState"])
+        if status is None:
+            _invalid()
         if data["toolName"] == "update_plan" and data["resultState"] == "successWithOutput":
             # Web requires the checklist, but the rest of the operation can include private previews.
             operations = data.get("operations")
@@ -138,7 +161,7 @@ def _block(event):
                 _invalid()
             presentation["operation"] = {"taskPlan": operations[0]["taskPlan"]}
         body = {
-            "kind": "tool", "status": "failed" if data["resultState"] in ("failed", "denied") else "completed",
+            "kind": "tool", "status": status,
             "callId": data["callId"], "toolName": data["toolName"],
             "summary": data["toolName"] if data["callId"].startswith("workspace:") else data["summary"],
             "summaryRef": None,
@@ -214,8 +237,8 @@ def read_transcript_patches(body):
 
 def _reference_bytes(session_id, reference):
     event = SessionEvent.objects.filter(
+        Q(payload__type__in=(*MESSAGE_FIELDS, _DELTA)) | _SUMMARY,
         session_id=session_id, eventId=reference["refId"].removeprefix("session-event:"),
-        payload__type__in=_TEXT,
     ).first()
     if event is None or str(event.sequence) != reference["revision"]:
         _invalid()
