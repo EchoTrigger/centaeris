@@ -88,7 +88,7 @@ test("no delivery, missing input and a historical window stay distinct from zero
     .mockResolvedValueOnce({ ...response(), contextUsage: { ...response().contextUsage, maxContextTokens: null } })
     .mockResolvedValueOnce(response("session", 0));
   const view = render(<ContextUsage sessionId="session" contextRevision="1" />);
-  await screen.findByText("contextUsagePicker.waitingForTheFirstRequest");
+  await screen.findByText("—");
   view.rerender(<ContextUsage sessionId="session" contextRevision="2" />);
   await screen.findByText("— / 100");
   expect(screen.queryByRole("meter")).toBeNull();

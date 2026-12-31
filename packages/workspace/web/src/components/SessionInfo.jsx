@@ -63,7 +63,7 @@ export function ContextUsage({ sessionId, contextRevision }) {
   return <section className="workspaceContextUsagePanel">
     <h3>{t("sessionInfo.context")}</h3>
     {failed && <LoadError retry={retry} />}
-    {!usage && !failed && <span>{current ? t("contextUsagePicker.waitingForTheFirstRequest") : t("agentChat.loading")}</span>}
+    {!usage && !failed && <span>{current ? "—" : t("agentChat.loading")}</span>}
     {usage && <>
       <header>
         <strong>{percent != null && t("sessionInfo.used", { percent: percent < 1 ? 0 : Math.round(percent) })}</strong>

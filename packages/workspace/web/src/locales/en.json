@@ -49,7 +49,6 @@
   "virtualAgentRunList.jumpToLatest": "Jump to latest",
   "confirmDialog.confirm": "Confirm",
   "confirmDialog.confirming": "Confirming…",
-  "contextUsagePicker.waitingForTheFirstRequest": "Waiting for the first request",
   "install.heading": "Set up your workspace",
   "install.email": "Administrator email",
   "install.submit": "Create administrator and workspace",

@@ -49,7 +49,6 @@
   "virtualAgentRunList.jumpToLatest": "回到最新",
   "confirmDialog.confirm": "确认",
   "confirmDialog.confirming": "确认中…",
-  "contextUsagePicker.waitingForTheFirstRequest": "等待首次请求",
   "install.heading": "初始化工作区",
   "install.email": "管理员邮箱",
   "install.submit": "创建管理员和工作区",
