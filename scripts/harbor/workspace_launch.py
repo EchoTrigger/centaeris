@@ -89,7 +89,7 @@ def validate_adapter_sources(value):
     _require(isinstance(value, dict))
     root = Path(__file__).resolve().parent
     required = {'workspace_' + name + '.py' for name in ('agent', 'benchmark', 'client', 'environment',
-        'events', 'launch', 'metrics', 'monitor', 'plan', 'provisioner')}
+        'events', 'launch', 'metrics', 'output', 'plan', 'projection', 'provisioner')}
     _require(required.issubset(value), 'adapter_source_inventory_incomplete')
     for name in required:
         _require(isinstance(value[name], str) and Path(value[name]).resolve() == root / name, 'adapter_source_path_invalid')

@@ -184,8 +184,7 @@ class EnvironmentMaintenanceTests(TransactionTestCase):
             with self.assertRaises(MaintenanceError) as failure:
                 self.issue(blocked)
             self.assertEqual(failure.exception.status, 409)
-            cleanup = self.issue(self.body | {'controllerPurpose': 'cleanup', 'expectedControllerEpoch': 1})
-            current = cleanup
+            current = self.issue(self.body | {'controllerPurpose': 'cleanup', 'expectedControllerEpoch': 1})
             self.assertEqual(current['payload']['controllerPurpose'], 'cleanup')
             self.assertEqual(current['payload']['controllerEpoch'], 2)
             self.assertEqual(current['payload']['requestDigest'], original['payload']['requestDigest'])

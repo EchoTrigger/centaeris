@@ -97,8 +97,8 @@ class ScopeTests(unittest.TestCase):
         for path in (
                 "scripts/harbor/workspace_plan.py", "scripts/harbor/workspace_benchmark.py",
                 "scripts/harbor/test_workspace_plan.py", "scripts/harbor/workspace-pilot-tasks.json",
-                "scripts/harbor/workspace_monitor/app.js", "scripts/harbor/workspace_monitor.compose.yml",
-                "scripts/harbor/workspace-benchmark.md", "scripts/harbor/workspace-monitor.md",
+                "scripts/harbor/workspace_events.py", "scripts/harbor/workspace_projection.py",
+                "scripts/harbor/workspace-benchmark.md", "scripts/harbor/test_workspace_projection.py",
                 "scripts/harbor/benchmark-transport.json", "scripts/harbor/full-tasks.json",
                 "scripts\\harbor\\test_workspace_provisioner.py"):
             with self.subTest(path=path):
@@ -127,7 +127,7 @@ class ScopeTests(unittest.TestCase):
                          {"worker", "workspaceRust", "workspacePython", "docker"})
 
     def test_api_test_only_changes_use_the_python_gate(self):
-        for path in ("packages/workspace/api/app_core/test_native_model_grant.py", "packages/workspace/api/app_core/tests.py"):
+        for path in ("packages/workspace/api/app_core/test_workspace_run_lease.py", "packages/workspace/api/app_core/tests.py"):
             selected = select_products([path])
             self.assertEqual({key for key, value in selected.items() if value}, {"workspacePython"})
 

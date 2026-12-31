@@ -80,6 +80,13 @@ class LaunchTests(unittest.TestCase):
     def test_caller_cannot_bind_only_an_unrelated_file_as_the_adapter(self):
         with self.assertRaises(LaunchError): validate_adapter_sources({'unrelated': str(self.root/'unrelated.py')})
 
+    def test_installed_adapter_binds_the_event_projection_and_output(self):
+        sources = {path.name: str(path) for path in Path(__file__).resolve().parent.glob("workspace_*.py")}
+        self.assertEqual(set(validate_adapter_sources(sources)), set(sources))
+        for name in ("workspace_projection.py", "workspace_output.py"):
+            with self.subTest(name=name), self.assertRaisesRegex(LaunchError, "adapter_source_inventory_incomplete"):
+                validate_adapter_sources({key: value for key, value in sources.items() if key != name})
+
     def test_cli_errors_never_echo_private_arguments_or_exception_values(self):
         output = io.StringIO()
         with patch('sys.stderr', output):
