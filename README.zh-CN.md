@@ -20,7 +20,7 @@
 
 在自己的服务器上部署 Centaeris，通过浏览器管理工作区、接入模型、上传资料并执行智能体任务。你可以为成员分配共享资料的访问权限。
 
-安装器面向 Debian 13 amd64 专用服务器。宿主需要 Docker Engine 28 以上版本、经典 `overlay2` 存储和 XFS 项目配额。API 和对话 Worker 使用同一镜像。普通对话无需启动本地计算环境。启用本地工具后，宿主服务按需执行命令。文档处理器使用 gVisor 隔离。
+安装器面向 Debian 13 amd64 专用服务器。宿主需要 Docker Engine 28 或更高版本、Docker Compose、cgroup v2 和 `runc`。API 和对话 Worker 使用同一镜像。普通对话无需启动本地计算环境。启用本地工具后，宿主服务按需执行命令。每份文档都在独立容器中处理，根文件系统只读，网络禁用。
 
 [查看自托管指南](docs/workspace/operations/SelfHosting.md)
 

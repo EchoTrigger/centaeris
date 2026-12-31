@@ -238,7 +238,7 @@ fn validate_owner(volume: &Value, id: &str) -> Result<()> {
     )
 }
 
-fn volume_snapshot(id: &str, root: &str, probe: bool) -> Result<Vec<u8>> {
+fn volume_snapshot(id: &str, root: &str, require_all: bool) -> Result<Vec<u8>> {
     let mut volumes = BTreeMap::new();
     for name in existing_volumes()? {
         let v: Value = serde_json::from_str(&docker(&[
@@ -260,12 +260,9 @@ fn volume_snapshot(id: &str, root: &str, probe: bool) -> Result<Vec<u8>> {
             inode.split(':').next() == Some(run("stat", &["-c", "%d", root])?.as_str()),
             "volume on another device",
         )?;
-        if probe && name.ends_with("_workspace-directory") {
-            probe::reflink(mount)?
-        }
         volumes.insert(name, serde_json::json!([mount, inode, v["CreatedAt"]]));
     }
-    if probe || Path::new(VOLUMES).try_exists()? {
+    if require_all || Path::new(VOLUMES).try_exists()? {
         for name in [
             "postgres-data",
             "artifact-data",
@@ -288,11 +285,19 @@ fn pinned(image: &str) -> bool {
     })
 }
 
-fn pull() -> Result<String> {
-    let config: Value =
-        serde_json::from_str(&compose(&["--profile", "*", "config", "--format", "json"])?)?;
+fn release_images(config: &Value) -> Result<BTreeSet<&str>> {
     require(config["name"] == PROJECT, "unexpected Compose project")?;
     let services = config["services"].as_object().ok_or("missing services")?;
+    let processor = &config["services"]["document-processor"];
+    require(
+        processor["runtime"] == "runc"
+            && processor["image"].is_string()
+            && ["material-init", "material-worker"].iter().all(|name| {
+                config["services"][*name]["environment"]["MATERIAL_PROCESSOR_IMAGE"]
+                    == processor["image"]
+            }),
+        "require the same runc document image for installation and processing",
+    )?;
     let mut images = BTreeSet::new();
     for service in services.values() {
         let image = service["image"].as_str().ok_or("missing image")?;
@@ -302,7 +307,13 @@ fn pull() -> Result<String> {
         )?;
         images.insert(image);
     }
-    for image in images {
+    Ok(images)
+}
+
+fn pull() -> Result<()> {
+    let config: Value =
+        serde_json::from_str(&compose(&["--profile", "*", "config", "--format", "json"])?)?;
+    for image in release_images(&config)? {
         docker(&["pull", image]).map_err(|_| format!("cannot pull {image}"))?;
         let digests: Vec<String> = serde_json::from_str(&docker(&[
             "image",
@@ -319,10 +330,7 @@ fn pull() -> Result<String> {
             "local Docker image digest mismatch",
         )?;
     }
-    Ok(config["services"]["document-processor"]["image"]
-        .as_str()
-        .ok_or("missing document processor image")?
-        .to_owned())
+    Ok(())
 }
 
 pub fn prepare(info: &Value, upgrade: bool) -> Result<()> {
@@ -369,8 +377,20 @@ pub fn prepare(info: &Value, upgrade: bool) -> Result<()> {
         "missing volume identity, restore the matching state",
     )?;
     println!("Pulling pinned images");
-    let processor = pull()?;
-    probe::quota(&processor, root)?;
+    pull()?;
+    println!("Checking isolated document conversion");
+    let receipt = compose(&[
+        "run",
+        "--rm",
+        "-T",
+        "--no-deps",
+        "material-init",
+        "--check-isolation",
+    ])
+    .map_err(|_| {
+        "document conversion failed, check the document image and Docker resource limits"
+    })?;
+    require(receipt == "verified", "invalid document conversion receipt")?;
     if !record.try_exists()? {
         compose(&[
             "create",
@@ -403,7 +423,7 @@ pub fn prepare(info: &Value, upgrade: bool) -> Result<()> {
     )?;
     println!("Probing and registering the document processor");
     let digest = compose(&["run", "--rm", "-T", "--no-deps", "material-init"])
-        .map_err(|_| "document processor initialization failed; check the document image, runsc and database, then retry init in this directory")?;
+        .map_err(|_| "document processor initialization failed; check the document image, Docker and database, then retry init in this directory")?;
     require(
         digest
             .strip_prefix("sha256:")
@@ -452,7 +472,10 @@ mod tests {
             .iter()
             .map(|name| format!("{name}=\n"))
             .collect::<String>();
-        let source = generate(&format!("{template}RUNTIME_PORT=9000\n")).unwrap();
+        let source = generate(&format!(
+            "{template}RUNTIME_PORT=9000\nMATERIAL_PROCESSOR_RUNTIME=retired\n"
+        ))
+        .unwrap();
         let candidate = generate(&template).unwrap();
         let upgraded = upgrade::carry_forward(&source, &candidate).unwrap();
         let settings = |value: &str| {
@@ -515,6 +538,28 @@ mod tests {
         assert!(validate_owner(&v, "own").is_ok());
         assert!(validate_owner(&v, "other").is_err());
         assert!(validate_owner(&Value::Null, "own").is_err());
+    }
+    #[test]
+    fn installation_and_document_tasks_use_the_same_pinned_image() {
+        let document = format!("processor@sha256:{}", "a".repeat(64));
+        let api = format!("api@sha256:{}", "b".repeat(64));
+        let worker = serde_json::json!({
+            "image":api, "environment":{"MATERIAL_PROCESSOR_IMAGE":document}
+        });
+        let config = serde_json::json!({"name":PROJECT, "services":{
+            "document-processor":{"image":document,"runtime":"runc"},
+            "material-init":worker, "material-worker":worker
+        }});
+        assert_eq!(
+            release_images(&config).unwrap(),
+            BTreeSet::from([api.as_str(), document.as_str()])
+        );
+        for name in ["material-init", "material-worker"] {
+            let mut mismatched = config.clone();
+            mismatched["services"][name]["environment"]["MATERIAL_PROCESSOR_IMAGE"] =
+                api.as_str().into();
+            assert!(release_images(&mismatched).is_err());
+        }
     }
     #[test]
     fn floating_image_is_rejected() {

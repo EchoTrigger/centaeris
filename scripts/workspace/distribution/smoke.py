@@ -59,11 +59,12 @@ def smoke(folder):
         return json.loads(body)
 
     try:
+        probe = ("run", "--rm", "-T", "--no-deps", "material-init")
+        assert compose(*probe, "--check-isolation") == "verified"
         compose("up", "-d", "--wait", "postgres", "redis", "material-broker", "rustfs")
         for _ in range(2):
             compose("run", "--rm", "-T", "--no-deps", "artifact-init")
         compose("up", "--no-deps", "--exit-code-from", "api-init", "api-init")
-        probe = ("run", "--rm", "-T", "--no-deps", "material-init")
         digest = compose(*probe)
         assert re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
         assert compose(*probe) == digest

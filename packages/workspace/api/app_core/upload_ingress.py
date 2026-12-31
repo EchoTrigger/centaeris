@@ -85,10 +85,7 @@ class StorageIngressApplication:
         # order and other repeated headers while normalizing names consistently.
         scope = {**scope, "headers": normalized_headers}
         content_type = headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower()
-        # MCP bypasses Django and multipart requests reserve capacity before middleware.
-        if settings.INSTALL_MODE == "web" and (
-            scope.get("path") == "/internal/mcp" or content_type == b"multipart/form-data"
-        ):
+        if settings.INSTALL_MODE == "web" and content_type == b"multipart/form-data":
             from .installation import installation_state
 
             try:

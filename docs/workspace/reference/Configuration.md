@@ -555,8 +555,8 @@ restarting an existing container does not apply new Compose configuration.
 ### Document processor
 
 The document worker uses the image registered by the installation probe.
-Its independent `MATERIAL_PROCESSOR_RUNTIME` defaults to `runsc`. Chat
-does not mount the Docker socket.
+It runs each conversion in a separate `runc` container. Chat does not
+mount the Docker socket.
 
 `KNOWLEDGE_PROCESSOR_DEVICE` is exactly `cpu` or `gpu:0`. One value configures
 both the build and material Worker (as MATERIAL_PROCESSOR_DEVICE). The Dockerfile derives the installation extra from

@@ -48,7 +48,6 @@ x-artifact-networks: &artifact-networks
 x-api-environment: &api-environment
   DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
   DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS}
-  PLATFORM_MCP_ALLOWED_HOSTS: localhost,127.0.0.1,api
   DJANGO_DEBUG: ${DJANGO_DEBUG}
   API_WORKERS: ${API_WORKERS}
   POSTGRES_DB: ${POSTGRES_DB}
@@ -197,16 +196,20 @@ services:
       args:
         PROCESSOR_DEVICE: *processor-device
     command: ["spec"]
+    runtime: runc
+    user: "10001:10001"
     network_mode: none
     read_only: true
     tmpfs:
-      - /tmp:rw,nosuid,nodev,mode=1777
+      - /tmp:rw,nosuid,nodev,mode=1777,size=4g
+    cpus: 4
+    mem_limit: 4g
     restart: "no"
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    pids_limit: 64
+    pids_limit: 512
 
   api-init:
     image: centaeris-workspace-agent-api
@@ -341,7 +344,6 @@ services:
       MATERIAL_PROCESSOR_NAMESPACE: ${COMPOSE_PROJECT_NAME:-centaeris-workspace}
       MATERIAL_PROCESSOR_IMAGE: *document-processor-image
       MATERIAL_PROCESSOR_DEVICE: *processor-device
-      MATERIAL_PROCESSOR_RUNTIME: ${MATERIAL_PROCESSOR_RUNTIME-runsc}
     volumes:
       - *upload-temp-mount
       - type: volume

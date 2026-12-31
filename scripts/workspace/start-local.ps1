@@ -10,11 +10,6 @@ if (-not (Test-Path -LiteralPath $envPath)) {
 
 Push-Location $repoRoot
 try {
-    $dockerStorageDriver = (docker info --format '{{.Driver}}')
-    if ($LASTEXITCODE -ne 0) { throw "Docker storage backend could not be verified." }
-    if ($dockerStorageDriver.Trim() -ne "overlay2") {
-        throw "Local deployment requires classic Docker overlay2 on XFS with project quotas."
-    }
     $env:CENTAERIS_SOURCE_REVISION = (node scripts/workspace/source-revision.mjs).Trim()
     if ($LASTEXITCODE -ne 0) { throw "Source revision validation failed." }
     python scripts/workspace/build.py --env-file .env

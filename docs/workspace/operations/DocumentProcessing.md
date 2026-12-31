@@ -20,16 +20,19 @@ volume and disables eviction. PostgreSQL holds the authoritative processing
 status and result. A broker restart can delay delivery, and the scheduler
 recovers eligible PostgreSQL tasks even when delivery never occurred.
 
-Specification checks and document containers use a read-only root, no network,
-dropped capabilities, a non-root user, and fixed limits of 4 CPUs, 4 GiB memory,
-and 512 processes/threads. Both CPU and GPU modes use the same CPU quota; the Docker
-host must provide at least 4 CPUs.
-`MATERIAL_PROCESSOR_RUNTIME` selects the document processor runtime.
-The default is `runsc`. The installer checks runsc on the deployment host.
-The process budget covers LibreOffice conversion and
-PaddleOCR model initialization, which can fail under a 64-process gVisor limit.
-Each document receives fresh anonymous input/output volumes. Processing is owned
-by a durable platform task, not by a user's run or a Rust scheduling job.
+Specification checks and document conversions run under `runc` as UID 10001
+with a read-only root, no network, no capabilities and no privilege escalation.
+Each container has a limit of 4 CPUs, 4 GiB of memory and 512 processes or
+threads. The temporary filesystem at `/tmp` has a 4 GiB ceiling and shares
+the container's memory budget. Provide at least 4 CPUs for both CPU and GPU modes.
+
+Before database migration, the installer runs `initialize_material_processor
+--check-isolation`. It inspects the container settings, converts a random text
+file and checks the returned Markdown and page manifest. The probe and each
+document task use fresh anonymous input and output volumes. Docker removes
+these volumes with the container. Monitor free space on the Docker host.
+The processor caps combined output at 256 MiB and the manifest at 64 MiB.
+The worker checks these limits again when reading the archive.
 
 ## Supported classes
 

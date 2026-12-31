@@ -37,6 +37,18 @@ def processor_mounts():
     return [docker.types.Mount(target=path, source=None, type="volume") for path in ["/data/input", "/data/output"]]
 
 
+def write_input_archive(archive, original, size, display_name, content_type):
+    request = json.dumps({"schema": "knowledge.processing.request.v1", "inputPath": "/data/input/source",
+                          "displayName": display_name, "contentType": content_type,
+                          "outputDirectory": "/data/output"}).encode()
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        for name, stream, length in (("source", original, size), ("request.json", io.BytesIO(request), len(request))):
+            entry = tarfile.TarInfo(name)
+            entry.size, entry.mode = length, 0o444
+            tar.addfile(entry, stream)
+    archive.seek(0)
+
+
 def unpack_outputs(chunks, root, maximum):
     with tempfile.TemporaryFile() as stream:
         total = 0
@@ -81,15 +93,13 @@ def _processor_exit_error(container):
     return KnowledgeError("material_processor_failed")
 
 
-def container_options(runtime, device):
-    if runtime not in {"runc", "runsc"}:
-        raise ValueError("material_processor_runtime_invalid")
+def container_options(device):
     if device not in {"cpu", "gpu:0"}:
         raise ValueError("material_processor_device_invalid")
     options = dict(user="10001:10001", network_mode="none", read_only=True,
-                   tmpfs={"/tmp": "rw,nosuid,nodev,mode=1777"}, mem_limit=4294967296,
+                   tmpfs={"/tmp": "rw,nosuid,nodev,mode=1777,size=4g"}, mem_limit=4294967296,
                    nano_cpus=4_000_000_000, pids_limit=512, cap_drop=["ALL"],
-                   security_opt=["no-new-privileges"], runtime=runtime,
+                   security_opt=["no-new-privileges"], runtime="runc",
                    log_config=docker.types.LogConfig(type="json-file", config={"max-size": "1m", "max-file": "1"}))
     if device == "gpu:0":
         options["device_requests"] = [docker.types.DeviceRequest(device_ids=["0"], capabilities=[["gpu"]])]
@@ -103,7 +113,7 @@ class MaterialWorker:
         if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,64}", self.namespace):
             raise ValueError("material_processor_namespace_invalid")
         self.owner = "material-worker:" + uuid.uuid4().hex
-        self.options = container_options(os.environ.get("MATERIAL_PROCESSOR_RUNTIME", "runsc"), os.environ.get("MATERIAL_PROCESSOR_DEVICE", "cpu"))
+        self.options = container_options(os.environ.get("MATERIAL_PROCESSOR_DEVICE", "cpu"))
         self.image = self.client.images.get(os.environ["MATERIAL_PROCESSOR_IMAGE"]).id
         self.cleanup_specifications()
         self.spec = self.load_specification()
@@ -235,28 +245,18 @@ class MaterialWorker:
         with tempfile.TemporaryDirectory(prefix="platform-material-") as directory:
             root = Path(directory)
             with tempfile.TemporaryFile() as archive:
-                with tarfile.open(fileobj=archive, mode="w") as tar:
-                    with tempfile.TemporaryFile() as original, source.content_source.open() as stored:
-                        size, digest = 0, hashlib.sha256()
-                        while chunk := stored.read(65536):
-                            size += len(chunk)
-                            if size > source.size_bytes:
-                                raise KnowledgeError("material_source_integrity_mismatch")
-                            digest.update(chunk)
-                            original.write(chunk)
-                        if size != source.size_bytes or "sha256:" + digest.hexdigest() != source.input_identity["sha256"]:
+                with tempfile.TemporaryFile() as original, source.content_source.open() as stored:
+                    size, digest = 0, hashlib.sha256()
+                    while chunk := stored.read(65536):
+                        size += len(chunk)
+                        if size > source.size_bytes:
                             raise KnowledgeError("material_source_integrity_mismatch")
-                        original.seek(0)
-                        entry = tarfile.TarInfo("source")
-                        entry.size, entry.mode = size, 0o444
-                        tar.addfile(entry, original)
-                    request = json.dumps({"schema": "knowledge.processing.request.v1", "inputPath": "/data/input/source",
-                        "displayName": source.owner.displayName, "contentType": source.owner.contentType,
-                        "outputDirectory": "/data/output"}).encode()
-                    entry = tarfile.TarInfo("request.json")
-                    entry.size, entry.mode = len(request), 0o444
-                    tar.addfile(entry, io.BytesIO(request))
-                archive.seek(0)
+                        digest.update(chunk)
+                        original.write(chunk)
+                    if size != source.size_bytes or "sha256:" + digest.hexdigest() != source.input_identity["sha256"]:
+                        raise KnowledgeError("material_source_integrity_mismatch")
+                    original.seek(0)
+                    write_input_archive(archive, original, size, source.owner.displayName, source.owner.contentType)
                 try:
                     container = self.client.containers.create(self.image, ["process", "/data/input/request.json"],
                         name=name, labels=labels, mounts=processor_mounts(), **self.options)

@@ -8,50 +8,29 @@ fi
 
 workspace_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$workspace_root"
-export CENTAERIS_SOURCE_REVISION="$(node scripts/workspace/source-revision.mjs)"
-storage_driver="$(docker info --format '{{.Driver}}')" || {
-  echo "Docker storage backend could not be verified" >&2
-  exit 69
-}
-case "$storage_driver" in
-  overlay2) ;;
-  *) echo "fresh-start gate requires Docker classic overlay2 storage" >&2; exit 69 ;;
-esac
-if ! docker info --format '{{json .DriverStatus}}' | python3 -c '
-import json, sys
-status = dict(json.load(sys.stdin))
-sys.exit(0 if status.get("Backing Filesystem") == "xfs" and status.get("Supports d_type") == "true" else 1)
-'; then
-  echo "fresh-start gate requires XFS with d_type support" >&2
+CENTAERIS_SOURCE_REVISION="$(node scripts/workspace/source-revision.mjs)"
+export CENTAERIS_SOURCE_REVISION
+# Build, inspect and run on the same daemon the material worker can reach.
+daemon="$(docker info --format '{{.ID}}')"
+if [[ -z "$daemon" || "$daemon" != "$(docker --host unix:///var/run/docker.sock info --format '{{.ID}}')" ]]; then
+  echo "gate and document worker must use the same local Docker daemon" >&2
   exit 69
 fi
-if ! docker info --format '{{json .Runtimes}}' | grep -q '"runsc"'; then
-  echo "fresh-start gate requires runsc on an explicitly disposable Docker host" >&2
-  exit 69
-fi
+unset DOCKER_CONTEXT
+export DOCKER_HOST=unix:///var/run/docker.sock
 
-if docker ps -aq --filter label=com.docker.compose.project=centaeris-workspace | grep -q .; then
-  echo "refusing to reuse an existing centaeris-workspace Compose project" >&2
+containers="$(docker ps -aq --filter label=com.docker.compose.project=centaeris-workspace)"
+networks="$(docker network ls -q --filter label=com.docker.compose.project=centaeris-workspace)"
+volumes="$(docker volume ls -q)"
+if [[ -n "$containers" || -n "$networks" ]] || grep -q '^centaeris-workspace_' <<< "$volumes"; then
+  echo "refusing to reuse existing centaeris-workspace resources" >&2
   exit 65
-fi
-if docker volume ls -q | grep -q '^centaeris-workspace_'; then
-  echo "refusing to reuse existing centaeris-workspace volumes" >&2
-  exit 65
-fi
-
-builder=(docker --host unix:///run/centaeris-builder/docker.sock)
-# This disposable CI host must expose config digests through .Id on both
-# engines. A containerd-backed builder may return an OCI index digest instead.
-if [[ "$("${builder[@]}" info --format '{{.Driver}}')" != overlay2 ]]; then
-  echo "fresh-start gate requires classic overlay2 on the CI builder" >&2
-  exit 69
 fi
 
 umask 077
 fixture_directory="$(mktemp -d)"
 env_file="$fixture_directory/compose.env"
 compose=(docker compose --parallel 1 --env-file "$env_file")
-builder_compose=("${builder[@]}" compose --parallel 1 --env-file "$env_file")
 
 cleanup() {
   status=$?
@@ -104,10 +83,9 @@ PY
 
 built_services=(postgres document-processor api web)
 for service in "${built_services[@]}"; do
-  # Compose delegates to Bake, whose child process also needs the builder host.
-  DOCKER_HOST=unix:///run/centaeris-builder/docker.sock "${builder_compose[@]}" build --pull "$service"
+  "${compose[@]}" build --pull "$service"
 done
-built_image_names="$("${builder_compose[@]}" config --format json | python3 -c '
+built_image_names="$("${compose[@]}" config --format json | python3 -c '
 import json, sys
 services = json.load(sys.stdin)["services"]
 for name in sys.argv[1:]:
@@ -116,18 +94,20 @@ for name in sys.argv[1:]:
 mapfile -t built_images <<< "$built_image_names"
 declare -A expected
 for image in "${built_images[@]}"; do
-  digest="$("${builder[@]}" image inspect --format '{{.Id}}' "$image")"
+  digest="$(docker image inspect --format '{{.Id}}' "$image")"
   [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 66
   expected[$image]="$digest"
 done
-"${builder[@]}" image save "${built_images[@]}" | docker image load
+"${compose[@]}" config --format json | python3 scripts/workspace/verify-deployment-images.py
 for image in "${built_images[@]}"; do
   if [[ "${expected[$image]}" != "$(docker image inspect --format '{{.Id}}' "$image")" ]]; then
-    echo "runtime image differs from the ext4 build: $image" >&2
+    echo "runtime image differs from the build: $image" >&2
     exit 66
   fi
 done
-"${compose[@]}" config --format json | python3 scripts/workspace/verify-deployment-images.py
+receipt="$("${compose[@]}" run --rm -T --no-deps --entrypoint python material-worker \
+  -m django initialize_material_processor --settings=api.settings --check-isolation)"
+test "$receipt" = verified
 "${compose[@]}" up -d --no-build rustfs
 "${compose[@]}" run --rm --no-deps --entrypoint python api-init /app/scripts/workspace/verify-api-deployment.py prepare-artifact-bucket
 "${compose[@]}" up -d --no-build --wait --wait-timeout 420 postgres redis rustfs api chat-worker material-worker material-scheduler title-worker web

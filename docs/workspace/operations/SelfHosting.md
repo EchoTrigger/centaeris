@@ -12,20 +12,18 @@ Install Workspace on a dedicated Debian 13 amd64 host. Use a local browser or SS
 
 | Check / 检查项 | Requirements / 要求 |
 | --- | --- |
-| Host / 宿主 | Clean Debian 13 amd64 / 全新专机，systemd、util-linux、coreutils、xfsprogs |
-| Docker | Docker Engine 28+ and Compose plugin / Compose 插件，classic `overlay2`，`/run/docker.sock`，protected exec-root / 受保护的 `/run/docker` |
-| Docker data root / Docker 数据目录 | XFS，`ftype=1`，`reflink=1`，enforced project quotas / 强制执行项目配额 `pquota` |
-| Kernel / 内核 | cgroup v2，CPU and memory PSI / CPU 与内存 PSI |
-| [gVisor](https://gvisor.dev/docs/user_guide/install/) | `runsc`，`containerd-shim-runsc-v1`，`gvisor-bin/`，`--overlay2=none`，`--in-sandbox-cgroup=v2` |
+| Host / 宿主 | Dedicated Debian 13 amd64, at least 4 CPUs / Debian 13 amd64 专机，至少 4 核 |
+| Docker | Docker Engine 28+, Compose plugin, local socket `/run/docker.sock`, `runc` / 本机 Docker、Compose 插件和 `runc` |
+| Kernel / 内核 | cgroup v2 |
 | Network / 网络 | Free loopback port / 本机回环端口 `6767` 可用。Access to image registries and the model provider / 可访问镜像仓库与模型服务 |
 
-Use the local system Docker daemon with an explicit exec-root. Check the actual storage driver. The [containerd image store](https://docs.docker.com/engine/storage/containerd/) reports `overlayfs`, which fails the storage check. Register the absolute path to `runsc`, include `--overlay2=none` exactly once and keep the complete runtime under root protection. The installer never formats disks, moves Docker data, edits daemon settings or adopts another deployment.
+Use the local system Docker daemon. Both the classic and containerd image stores work. The installer leaves the daemon settings and existing storage intact. Keep the original Docker data root and volumes when upgrading. For historical `directoryV1` snapshots, retain the original pool ID and its `workspace-directory` volume.
 
-使用本机系统级 Docker，显式设置 exec-root。确认实际存储驱动为经典 `overlay2`。若显示 `overlayfs`，宿主检查将失败。用绝对路径注册 `runsc`，仅指定一次 `--overlay2=none`，确保只有 root 能修改整套运行时。安装器不会格式化磁盘、迁移 Docker 数据、修改守护进程配置或接管已有部署。
+使用本机系统级 Docker，可使用经典镜像存储或 containerd 镜像存储。安装器不会改动守护进程配置或迁移存储。升级时保留原 Docker 数据目录和卷。已有 `directoryV1` 快照的实例还需保留原存储池标识及对应的 `workspace-directory` 卷。
 
-Allow space for PostgreSQL, Redis, versioned RustFS objects, documents, images and concurrent tasks. The document processor uses runsc. Chat runs in the API image's `chat-worker` service and needs no Docker socket or local tool host.
+Allow space for PostgreSQL, Redis, versioned RustFS objects, documents, images and concurrent tasks. Each document runs under `runc` in a separate container with a read-only root and no network. The `chat-worker` service uses the API image. Chat requires neither the Docker socket nor the local tool host.
 
-为 PostgreSQL、Redis、RustFS 对象及历史版本、文档、镜像和并发任务预留空间。文档处理器使用 runsc。`chat-worker` 使用 API 镜像执行对话，无需挂载 Docker 套接字或启用本地工具。
+为 PostgreSQL、Redis、RustFS 对象及历史版本、文档、镜像和并发任务预留空间。每份文档都在独立的 `runc` 容器中处理，根文件系统只读，网络禁用。`chat-worker` 使用 API 镜像执行对话，无需挂载 Docker 套接字或启用本地工具。
 
 ## Verify the package · 获取并验证安装包
 
@@ -82,9 +80,9 @@ docker compose up -d
 docker compose ps --all
 ~~~
 
-`doctor` checks the host without modifying it. Review the `init` plan and type `yes` to proceed. The installer writes the protected `.env` and instance records, pulls images by digest, and checks quotas and reflinks. It prepares the database, indexes, versioned bucket and service identity. It also probes the isolated document processor and verifies its registration in PostgreSQL.
+`doctor` checks the host without modifying it. Review the `init` plan and type `yes` to proceed. The installer writes the protected `.env` and instance records, then pulls images by digest. Before database migration it checks the document container's isolation settings and verifies a sample conversion. It prepares the database, indexes, versioned bucket and service identity, then verifies processor registration in PostgreSQL.
 
-`doctor` 只读检查宿主。核对 `init` 的操作清单后输入 `yes`。安装器写入受保护的 `.env` 和实例记录，按摘要拉取镜像，实测配额和 reflink。随后准备数据库、索引、启用版本控制的存储桶及独立服务身份，探测隔离的文档处理器并核验 PostgreSQL 中的注册结果。
+`doctor` 只读检查宿主。核对 `init` 的操作清单后输入 `yes`。安装器写入受保护的 `.env` 和实例记录，按摘要拉取镜像。在数据库迁移前，安装器检查文档容器隔离配置，并转换示例文件、核对输出。随后准备数据库、索引、启用版本控制的存储桶及独立服务身份，核验 PostgreSQL 中的文档处理器注册结果。
 
 `api-init` and `document-processor` should exit successfully. Check that `api`, `chat-worker` and `web` stay up. `api-init` 和 `document-processor` 是一次性任务，应成功退出。确认 `api`、`chat-worker` 和 `web` 保持运行。
 
@@ -156,7 +154,7 @@ If interrupted, keep the previous installation stopped. Retry `./centaeris upgra
 | Symptom / 情况 | Action / 操作 |
 | --- | --- |
 | `doctor` fails / 宿主检查失败 | Correct the reported prerequisite before retrying. 根据提示补齐宿主条件，再运行检查。 |
-| `init` stops / 初始化中断 | For processor errors, check the image, runsc and PostgreSQL. Retry `./centaeris init` from the original directory with the same bundle, daemon, volumes and secrets. 保留原包、Docker 实例、卷和密钥，在原目录重试。若文档处理器注册失败，检查文档镜像、runsc 和 PostgreSQL。 |
+| `init` stops / 初始化中断 | For processor errors, check the image, Docker resource limits and PostgreSQL. Retry `./centaeris init` from the original directory with the same bundle, daemon, volumes and secrets. 保留原包、Docker 实例、卷和密钥，在原目录重试。若文档处理器注册失败，检查文档镜像、Docker 资源限制和 PostgreSQL。 |
 | No response after creating the administrator / 创建后未收到响应 | Reload and sign in if setup completed. The installer cannot reset an account. 刷新页面，若已完成请直接登录。安装器不能重置账号。 |
 | Later starts / 日常启动 | Run `docker compose up -d` in the instance directory. 在实例目录启动，无需提供初始管理员密码。 |
 | Conflicting state / 实例状态冲突 | Stop and restore a matching backup. Never use `docker compose down --volumes` for recovery. 停止操作，成组恢复匹配的备份。禁止删卷重试。 |

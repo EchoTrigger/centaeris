@@ -32,9 +32,10 @@ documents and run agent tasks in your browser. Choose who can access shared
 documents.
 
 The installer targets Debian 13 amd64 with Docker Engine 28 or newer,
-classic `overlay2` storage and XFS project quotas. The API and chat worker
+Docker Compose, cgroup v2 and `runc`. The API and chat worker
 share an image. Chat needs no local command environment. Local tools use an
-optional Linux host service on demand. Document processing runs under gVisor.
+optional Linux host service on demand. Each document runs in a separate
+container with a read-only root and no network.
 
 [Read the self-hosting guide](docs/workspace/operations/SelfHosting.md)
 

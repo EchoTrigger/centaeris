@@ -255,13 +255,9 @@ sys.stdout.write(re.sub(pattern,replace,text))
             with self.subTest(service=service):
                 self.assertEqual(services[service].get("restart"), "no")
 
-    def test_platform_mcp_accepts_internal_api_host_without_wildcards(self):
-        services = compose_config()["services"]
-        host = "api"
-        allowed = services["api"]["environment"].get("PLATFORM_MCP_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
-        self.assertIn(host, allowed)
-        self.assertEqual(set(allowed), {host, "localhost", "127.0.0.1"})
-        self.assertFalse(any("*" in value for value in allowed))
+    def test_document_configuration_does_not_expose_a_material_endpoint(self):
+        config = compose_config()
+        self.assertNotIn("PLATFORM_MCP_ALLOWED_HOSTS", config["services"]["api"]["environment"])
 
     def test_docker_release_gate_accepts_current_processor_ownership(self):
         config = compose_config()
@@ -383,13 +379,20 @@ sys.stdout.write(re.sub(pattern,replace,text))
         self.assertFalse(worker.get("cap_add"))
         self.assertFalse(any(m["type"] == "bind" for m in worker["volumes"]))
 
-    def test_document_isolation_defaults_to_runsc_and_preserves_explicit_values(self):
-        for value in (None, "runsc", "runc", "", "RUNSC", "unknown", "runc,runsc"):
-            with self.subTest(value=value):
-                services = compose_config(OCI_RUNTIME="retired", MATERIAL_PROCESSOR_RUNTIME=value)["services"]
-                self.assertEqual(services["material-worker"]["environment"]["MATERIAL_PROCESSOR_RUNTIME"],
-                                 "runsc" if value is None else value)
-                self.assertNotIn("OCI_RUNTIME", services["chat-worker"]["environment"])
+    def test_document_isolation_uses_fixed_runtime_and_resource_limits(self):
+        services = compose_config(OCI_RUNTIME="retired", MATERIAL_PROCESSOR_RUNTIME="retired")["services"]
+        self.assertNotIn("MATERIAL_PROCESSOR_RUNTIME", services["material-worker"]["environment"])
+        self.assertNotIn("OCI_RUNTIME", services["chat-worker"]["environment"])
+        processor = services["document-processor"]
+        self.assertEqual(processor["runtime"], "runc")
+        self.assertEqual(processor["user"], "10001:10001")
+        self.assertEqual(processor["network_mode"], "none")
+        self.assertTrue(processor["read_only"])
+        self.assertEqual(processor["cap_drop"], ["ALL"])
+        self.assertIn("no-new-privileges:true", processor["security_opt"])
+        self.assertEqual(processor["pids_limit"], 512)
+        self.assertEqual(int(processor["cpus"]), 4)
+        self.assertEqual(int(processor["mem_limit"]), 4 << 30)
 
     def test_default_sandbox_resources_reach_authorization_service(self):
         services = compose_config()["services"]

@@ -8,7 +8,9 @@ def verify_compose(config, workspace):
     if config["name"] != "centaeris-workspace":
         raise ValueError("unexpected deployment project")
     services = config["services"]
-    if any(key == "WORKSPACE_EXECUTOR" or key.startswith("RUNTIME_")
+    if services["document-processor"].get("runtime") != "runc":
+        raise ValueError("document processor requires runc")
+    if any(key in {"WORKSPACE_EXECUTOR", "MATERIAL_PROCESSOR_RUNTIME"} or key.startswith("RUNTIME_")
            for service in services.values() for key in service.get("environment", {})):
         raise ValueError("unexpected legacy execution configuration")
     required = {"api", "document-processor", "postgres", "web"}

@@ -94,130 +94,25 @@ pub fn publish(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     )
 }
 
-fn runtime_path(info: &Value) -> Result<&str> {
-    let runtime = &info["Runtimes"]["runsc"];
-    docker_storage::require_workspace_backing("runsc", runtime)?;
-    let args = runtime["runtimeArgs"]
-        .as_array()
-        .or_else(|| runtime["Args"].as_array())
-        .ok_or("missing runtimeArgs")?;
-    let flags: Vec<_> = args
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|s| s.trim_start_matches('-').starts_with("in-sandbox-cgroup"))
-        .collect();
+fn require_engine(info: &Value) -> Result<()> {
     require(
-        flags == ["--in-sandbox-cgroup=v2"],
-        "register exactly one --in-sandbox-cgroup=v2",
+        info["ID"].as_str().is_some_and(|id| !id.is_empty())
+            && info["DockerRootDir"]
+                .as_str()
+                .is_some_and(|root| Path::new(root).is_absolute()),
+        "require local Docker daemon ID and absolute data root",
     )?;
-    let path = runtime["path"]
-        .as_str()
-        .or_else(|| runtime["Path"].as_str())
-        .ok_or("missing runsc path")?;
-    require(path.starts_with('/'), "register absolute runsc path")?;
-    Ok(path)
-}
-
-fn quota_active(state: &str) -> bool {
-    let mut lines = state
-        .lines()
-        .skip_while(|s| !s.trim_start().starts_with("Project quota state"))
-        .skip(1)
-        .map(str::split_whitespace);
-    lines
-        .next()
-        .is_some_and(|mut l| l.by_ref().eq(["Accounting:", "ON"]))
-        && lines
-            .next()
-            .is_some_and(|mut l| l.by_ref().eq(["Enforcement:", "ON"]))
-}
-
-fn xfs_features(info: &str) -> Result<()> {
-    for key in ["ftype", "reflink"] {
-        let mut values = info
-            .split(|c: char| c.is_ascii_whitespace() || c == ',')
-            .filter_map(|field| field.split_once('='))
-            .filter_map(|(name, value)| (name == key).then_some(value));
-        require(
-            values.next() == Some("1") && values.next().is_none(),
-            &format!("XFS requires {key}=1"),
-        )?;
-    }
-    Ok(())
-}
-
-fn storage(root: &str) -> Result<()> {
-    let opts = run("findmnt", &["-n", "-o", "OPTIONS", "-T", root])?;
     require(
-        opts.split(',').any(|s| matches!(s, "pquota" | "prjquota")),
-        "XFS pquota required",
+        info["CgroupVersion"] == "2" && info["Runtimes"]["runc"].is_object(),
+        "document processing requires cgroup v2 and Docker runc",
     )?;
-    let mount = run("findmnt", &["-nr", "-o", "TARGET", "-T", root])?;
-    let info = run("xfs_info", &[&mount])?;
-    xfs_features(&info)?;
-    let state = run("xfs_quota", &["-x", "-c", "state -p", &mount])?;
     require(
-        quota_active(&state),
-        "enable XFS project accounting and enforcement",
-    )?;
-    println!(
-        "PASS Docker {root}: classic overlay2, XFS ftype=1, reflink=1, enforced project quota"
-    );
-    Ok(())
-}
-
-fn daemon(root: &str) -> Result<()> {
-    let pid = run(
-        "systemctl",
-        &["show", "docker.service", "--property=MainPID", "--value"],
-    )?
-    .parse::<u32>()?;
-    let raw = fs::read_to_string(format!("/proc/{pid}/cmdline"))?;
-    let mut args = raw.split('\0');
-    require(
-        args.next().is_some_and(|s| s.ends_with("/dockerd")),
-        "expected systemd dockerd",
-    )?;
-    let mut flags = std::collections::HashMap::new();
-    while let Some(arg) = args.next() {
-        let (key, value) = arg
-            .split_once('=')
-            .map_or((arg, None), |(k, v)| (k, Some(v)));
-        if matches!(
-            key,
-            "--exec-root" | "--config-file" | "--containerd-namespace" | "--data-root"
-        ) {
-            let value = value
-                .or_else(|| args.next())
-                .ok_or("missing dockerd option value")?;
-            require(flags.insert(key, value).is_none(), "duplicate dockerd flag")?;
-        }
-    }
-    let path = flags
-        .get("--config-file")
-        .copied()
-        .unwrap_or("/etc/docker/daemon.json");
-    let config: Value = if Path::new(path).try_exists()? {
-        serde_json::from_slice(&fs::read(path)?)?
-    } else {
-        Value::Null
-    };
-    for (key, default, want) in [
-        ("exec-root", "/var/run/docker", "/run/docker"),
-        ("containerd-namespace", "moby", "moby"),
-        ("data-root", "/var/lib/docker", root),
-    ] {
-        let actual = flags
-            .get(format!("--{key}").as_str())
-            .copied()
-            .or_else(|| config[key].as_str())
-            .unwrap_or(default);
-        require(
-            actual == want,
-            &format!("require dockerd {key}={want}, observed {actual}"),
-        )?;
-    }
-    protected(Path::new("/run/docker"), None)
+        info["ServerVersion"]
+            .as_str()
+            .and_then(|s| s.split('.').next()?.parse::<u32>().ok())
+            .is_some_and(|major| major >= 28),
+        "Docker Engine 28 or newer required for loopback port isolation",
+    )
 }
 
 pub fn doctor() -> Result<Value> {
@@ -238,69 +133,18 @@ pub fn doctor() -> Result<Value> {
     }
     println!("PASS Debian 13 amd64, kernel {}", run("uname", &["-r"])?);
     let info: Value = serde_json::from_str(&docker(&["info", "--format", "{{json .}}"])?)?;
+    require_engine(&info)?;
+    let leftovers = docker(&["ps", "-aq", "--filter", "name=^/centaeris-document-probe-"])?;
     require(
-        info["CgroupVersion"] == "2" && info["ID"].as_str().is_some_and(|s| !s.is_empty()),
-        "require cgroup v2 and local Docker daemon ID",
+        leftovers.is_empty(),
+        &format!("unresolved document probe containers: {leftovers}, inspect before retrying"),
     )?;
-    require(
-        info["ServerVersion"]
-            .as_str()
-            .and_then(|s| s.split('.').next()?.parse::<u32>().ok())
-            .is_some_and(|major| major >= 28),
-        "Docker Engine 28 or newer required for loopback port isolation",
-    )?;
-    for kind in ["cpu", "memory"] {
-        let pressure = fs::read_to_string(format!("/proc/pressure/{kind}"))
-            .map_err(|_| format!("enable {kind} PSI"))?;
-        require(pressure.starts_with("some avg10="), "invalid PSI readings")?;
-    }
     println!(
-        "PASS CPU/memory PSI, cgroup v2, Docker {}, Compose {}",
+        "PASS cgroup v2, runc, Docker {}, Compose {}",
         info["ServerVersion"],
         docker(&["compose", "version", "--short"])?
     );
-    docker_storage::require_quota_backing(&info)?;
-    let root = info["DockerRootDir"]
-        .as_str()
-        .ok_or("missing Docker data root")?;
-    daemon(root)?;
-    storage(root)?;
-    let leftovers = docker(&["ps", "-aq", "--filter", "name=^/centaeris-quota-"])?;
-    require(
-        leftovers.is_empty(),
-        &format!("unresolved quota probe containers: {leftovers}, inspect before retrying"),
-    )?;
-    let runtime = runtime_path(&info)?;
-    for file in runtime_files(Path::new(runtime))? {
-        protected(&file, None)?;
-        require(file.is_file(), "expected a regular gVisor executable")?;
-        run("test", &["-x", file.to_str().ok_or("invalid runsc path")?])?;
-        println!(
-            "PASS {} sha256 {}",
-            file.display(),
-            hash(fs::read(file.as_path())?)
-        );
-    }
-    println!(
-        "PASS runsc --overlay2=none --in-sandbox-cgroup=v2: {}",
-        run(runtime, &["--version"])?
-    );
-    println!("PENDING active storage and runsc probes require authorized init");
     Ok(info)
-}
-
-fn runtime_files(runtime: &Path) -> Result<Vec<std::path::PathBuf>> {
-    let parent = runtime.parent().ok_or("invalid runsc path")?;
-    let mut files = vec![runtime.to_owned(), parent.join("containerd-shim-runsc-v1")];
-    let sidecars = parent.join("gvisor-bin");
-    for entry in fs::read_dir(&sidecars)? {
-        files.push(entry?.path());
-    }
-    require(
-        files.contains(&sidecars.join("gvisor_sentry")),
-        "missing gvisor-bin/gvisor_sentry in the gVisor release",
-    )?;
-    Ok(files)
 }
 
 pub fn legacy_stopped() -> Result<()> {
@@ -338,47 +182,29 @@ pub fn fresh() -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn xfs_info_accepts_delimiters_but_requires_unambiguous_features() {
-        for info in [
-            "reflink=1 bigtime=1\nnaming =version 2 ascii-ci=0, ftype=1, parent=0",
-            "reflink=1,ftype=1",
-        ] {
-            xfs_features(info).unwrap();
+    fn docker_identity_and_document_runtime_are_independent_of_the_image_store() {
+        let root = std::env::temp_dir();
+        let mut info = serde_json::json!({
+            "ID": "daemon", "DockerRootDir": root, "ServerVersion": "28.0.0",
+            "CgroupVersion": "2", "Runtimes": {"runc": {}}
+        });
+        for driver in ["overlayfs", "overlay2"] {
+            info["Driver"] = driver.into();
+            require_engine(&info).unwrap();
         }
-        for info in [
-            "ftype=1",
-            "ftype=0, reflink=1",
-            "ftype=1, reflink=0",
-            "ftype=10 reflink=1",
-            "noftype=1 reflink=1",
-            "ftype=0 ftype=1 reflink=1",
+        for (key, invalid) in [
+            ("ID", ""),
+            ("DockerRootDir", "relative"),
+            ("ServerVersion", "27.5.0"),
+            ("CgroupVersion", "1"),
+            ("Runtimes", ""),
         ] {
-            assert!(xfs_features(info).is_err());
+            let mut bad = info.clone();
+            bad[key] = invalid.into();
+            assert!(require_engine(&bad).is_err(), "accepted {key}={invalid}");
         }
     }
-    #[test]
-    fn require_packaged_sentry_and_include_all_companions() {
-        let root = std::env::temp_dir().join(hash(random().unwrap()));
-        let sidecars = root.join("gvisor-bin");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(&sidecars).unwrap();
-        let runtime = root.join("runsc");
-        let helper = sidecars.join("checkpointgofer");
-        fs::write(&helper, []).unwrap();
-        assert!(runtime_files(&runtime).is_err());
-        let sentry = sidecars.join("gvisor_sentry");
-        fs::write(&sentry, []).unwrap();
-        let files = runtime_files(&runtime).unwrap();
-        for file in [
-            runtime,
-            root.join("containerd-shim-runsc-v1"),
-            sentry,
-            helper,
-        ] {
-            assert!(files.contains(&file));
-        }
-        fs::remove_dir_all(root).unwrap();
-    }
+
     #[test]
     #[cfg(target_os = "linux")]
     #[ignore = "requires a disposable root-owned directory under /run"]
@@ -392,22 +218,5 @@ mod tests {
         protected(&private, Some(0o700)).unwrap();
         fs::remove_dir(private).unwrap();
         fs::remove_dir(root).unwrap();
-    }
-    #[test]
-    fn quota_must_be_enforced_for_projects() {
-        assert!(quota_active(
-            "Project quota state on /dev/x\n Accounting: ON\n Enforcement: ON"
-        ));
-        assert!(!quota_active("User quota state on /dev/x\n Accounting: ON\n Enforcement: ON\nProject quota state on /dev/x\n Accounting: ON\n Enforcement: OFF"));
-    }
-    #[test]
-    fn reject_conflicting_cgroup_modes() {
-        let mut info = serde_json::json!({"Runtimes":{"runsc":{"path":"/usr/bin/runsc","runtimeArgs":["--overlay2=none","--in-sandbox-cgroup=v2"]}}});
-        assert!(runtime_path(&info).is_ok());
-        info["Runtimes"]["runsc"]["runtimeArgs"]
-            .as_array_mut()
-            .unwrap()
-            .push("--in-sandbox-cgroup=v1".into());
-        assert!(runtime_path(&info).is_err());
     }
 }

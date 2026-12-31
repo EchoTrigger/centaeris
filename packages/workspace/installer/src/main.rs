@@ -1,8 +1,6 @@
 //! Local single-host installation. Only the verified, root-owned release is executable input.
-mod docker_storage;
 mod host;
 mod instance;
-mod probe;
 mod upgrade;
 
 use serde_json::Value;
@@ -104,7 +102,7 @@ fn install() -> Result<()> {
     if upgrade {
         println!("Confirm a matched backup of PostgreSQL, versioned objects, volumes and installation records. Drain work, disable the legacy supervisor and take the old Compose project down without removing volumes. Upgrade rotates this installation's database password and execution secrets and restarts only its database.");
     }
-    confirm("Write .env and installation records, pull pinned images, probe document isolation and storage, start dependencies, initialize storage, migrate the database and register the document processor.")?;
+    confirm("Write .env and installation records, pull pinned images, test isolated document conversion, start dependencies, initialize storage, migrate the database and register the document processor.")?;
     let lock = fs::File::open("/etc")?;
     lock.try_lock()
         .map_err(|_| "another installation in progress")?;
@@ -117,15 +115,5 @@ fn main() {
     if let Err(e) = install() {
         eprintln!("FAIL: {e}. See Workspace deployment instructions. Preserve existing state before retrying.");
         std::process::exit(1);
-    }
-}
-#[cfg(test)]
-mod docker_engine {
-    pub fn info() -> super::Result<super::Value> {
-        Ok(serde_json::from_str(&super::docker(&[
-            "info",
-            "--format",
-            "{{json .}}",
-        ])?)?)
     }
 }

@@ -168,6 +168,7 @@ class DistributionTests(unittest.TestCase):
             template = (folder / ".env.example").read_text()
             bundle = (folder / "compose.yaml").read_text()
             self.assertNotIn("BOOTSTRAP_SUPERADMIN", template + bundle)
+            self.assertNotIn("MATERIAL_PROCESSOR_RUNTIME", template + bundle)
             self.assertNotIn(str(ROOT), bundle)
             self.assertNotIn("fixture", bundle)
             for origin, limit in (("http://localhost:6767", "71303168"), ("http://localhost:7767", "73400320")):
@@ -203,6 +204,7 @@ class DistributionTests(unittest.TestCase):
                     self.assertFalse(any(key.startswith("RUNTIME_") for key in settings))
                     self.assertNotIn("WORKSPACE_LOCAL_SOCKET", settings)
                 self.assertEqual(services["material-worker"]["environment"]["MATERIAL_PROCESSOR_IMAGE"], self.images["document-processor"])
+                self.assertEqual(services["document-processor"]["runtime"], "runc")
                 probe = services["material-init"]
                 self.assertEqual(probe["profiles"], ["bootstrap"])
                 self.assertEqual(probe["entrypoint"], ["python", "manage.py", "initialize_material_processor"])

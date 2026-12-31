@@ -182,12 +182,13 @@ mod tests {
     #[test]
     fn upgrade_preserves_signature_and_encryption_keys_and_drops_retired_settings() {
         let original = format!(
-            "CENTAERIS_INSTALLATION_ID={}\nRUNTIME_PORT=9000\nPOSTGRES_PASSWORD=old\nINTERNAL_API_TOKEN=old\nAGENT_RUN_AUTHORIZATION_SIGNING_KEY=old\nCREDENTIAL_ENCRYPTION_KEY=padded=\nARTIFACT_S3_SECRET_ACCESS_KEY=durable\n",
+            "CENTAERIS_INSTALLATION_ID={}\nRUNTIME_PORT=9000\nPOSTGRES_PASSWORD=old\nINTERNAL_API_TOKEN=old\nAGENT_RUN_AUTHORIZATION_SIGNING_KEY=old\nCREDENTIAL_ENCRYPTION_KEY=padded=\nARTIFACT_S3_SECRET_ACCESS_KEY=durable\nCENTAERIS_WORKSPACE_DIRECTORY_POOL=original-pool\n",
             "a".repeat(64)
         );
         let template = original
             .replace("=old", "=fresh")
             .replace("RUNTIME_PORT=9000\n", "")
+            .replace("=original-pool", "=")
             .replace("=durable", "=new")
             .replace("=padded=", "=other=")
             .replace(&"a".repeat(64), &"b".repeat(64));
@@ -196,6 +197,10 @@ mod tests {
         assert_eq!(fields["CREDENTIAL_ENCRYPTION_KEY"], "padded=");
         assert_eq!(fields["ARTIFACT_S3_SECRET_ACCESS_KEY"], "durable");
         assert_eq!(fields["AGENT_RUN_AUTHORIZATION_SIGNING_KEY"], "old");
+        assert_eq!(
+            fields["CENTAERIS_WORKSPACE_DIRECTORY_POOL"],
+            "original-pool"
+        );
         for key in ["POSTGRES_PASSWORD", "INTERNAL_API_TOKEN"] {
             assert_eq!(fields[key], "fresh");
             for invalid in ["old", "", " "] {

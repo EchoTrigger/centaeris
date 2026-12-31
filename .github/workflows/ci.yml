@@ -234,39 +234,6 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: 22.21.0
-      - name: Install and verify pinned runsc on the disposable runner
-        shell: bash
-        run: bash scripts/workspace/install-ci-runsc.sh
-
-      - name: Prepare ext4 builder and XFS quota-backed runtime
-        env:
-          CENTAERIS_CI_DESTRUCTIVE_DOCKER: '1'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes xfsprogs
-          sudo --preserve-env=CENTAERIS_CI_DESTRUCTIVE_DOCKER,GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_TEMP \
-            bash scripts/workspace/prepare-ci-docker-storage.sh
-
-      - name: Verify native host runtime configuration
-        shell: bash
-        run: |
-          # Show the exact paths consumed by native host control before builds.
-          sudo python3 - "$(docker info --format '{{.ID}}')" <<'PY'
-          import json
-          import runpy
-          import subprocess
-          import sys
-          runtimes = json.loads(subprocess.check_output(
-              ["docker", "info", "--format", "{{json .Runtimes}}"], text=True))
-          arguments = runtimes["runsc"]["runtimeArgs"]
-          if ([value for value in arguments if value.startswith("--overlay")] != ["--overlay2=none"]
-                  or "--in-sandbox-cgroup=v2" not in arguments):
-              raise RuntimeError("CI runsc workspace backing or cgroup v2 configuration mismatch")
-          host = runpy.run_path("scripts/workspace/docker-fresh-start-host.py")
-          config = host["daemon_configuration"](sys.argv[1])
-          subprocess.run(["namei", "-l", *(config[key] for key in ("runtimePath", "dockerPath", "runtimeRoot"))], check=True)
-          PY
-
       - name: Build and validate empty-volume deployment
         env:
           CENTAERIS_CI_DESTRUCTIVE_DOCKER: '1'

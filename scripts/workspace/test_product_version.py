@@ -12,14 +12,13 @@ VERSION = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["versi
 
 class ProductVersionTests(unittest.TestCase):
     def test_advertised_service_versions_match_product(self):
-        for path, factory in [("packages/workspace/api/api/ninja_api.py", "NinjaAPI"),
-                              ("packages/workspace/api/app_core/platform_mcp.py", "Server")]:
-            tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
-            versions = [keyword.value.value for call in ast.walk(tree)
-                        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-                        and call.func.id == factory for keyword in call.keywords
-                        if keyword.arg == "version" and isinstance(keyword.value, ast.Constant)]
-            self.assertEqual(versions, [VERSION], path)
+        path = "packages/workspace/api/api/ninja_api.py"
+        tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+        versions = [keyword.value.value for call in ast.walk(tree)
+                    if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                    and call.func.id == "NinjaAPI" for keyword in call.keywords
+                    if keyword.arg == "version" and isinstance(keyword.value, ast.Constant)]
+        self.assertEqual(versions, [VERSION], path)
 
     def test_metadata_and_lockfiles_agree(self):
         root = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))

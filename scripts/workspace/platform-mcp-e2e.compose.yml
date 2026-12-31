@@ -6,7 +6,6 @@ services:
     image: centaeris-platform-mcp-e2e-api:local
     ports: !override ["127.0.0.1:0:8000"]
     environment:
-      PLATFORM_MCP_ALLOWED_HOSTS: localhost,127.0.0.1,api
       MCP_E2E_ISOLATED: "1"
       WEB_ORIGIN: http://127.0.0.1:43108
     volumes:

@@ -6,7 +6,7 @@ from pathlib import Path
 from datetime import timedelta
 from unittest.mock import Mock, patch
 
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
@@ -14,7 +14,7 @@ from . import material_processor
 from .material_contract import KnowledgeError
 from .material_leases import MAX_ATTEMPTS
 from .models import Installation, MaterialProcessingTask, MaterialProcessor, ProcessingSpecification
-from .test_platform_mcp import processing_specification
+from .material_test_support import processing_specification
 
 
 class ProcessorInitializationTests(TestCase):
@@ -31,7 +31,7 @@ class ProcessorInitializationTests(TestCase):
 
     def initialize(self):
         env = {"MATERIAL_PROCESSOR_NAMESPACE": "owned", "MATERIAL_PROCESSOR_IMAGE": "processor-image",
-               "MATERIAL_PROCESSOR_DEVICE": "cpu", "MATERIAL_PROCESSOR_RUNTIME": "runsc"}
+               "MATERIAL_PROCESSOR_DEVICE": "cpu"}
         with patch.dict(material_processor.os.environ, env), patch.object(
                 material_processor.docker, "from_env", return_value=self.client):
             return call_command("initialize_material_processor", stdout=io.StringIO())
@@ -66,25 +66,78 @@ class ProcessorInitializationTests(TestCase):
         self.assertFalse(MaterialProcessor.objects.exists())
 
 
+class ProcessorIsolationTests(SimpleTestCase):
+    def setUp(self):
+        self.client = Mock()
+        self.client.images.get.return_value.id = "sha256:" + "1" * 64
+        self.container = self.client.containers.create.return_value
+        self.container.attrs = {
+            "Config": {"User": "10001:10001"},
+            "HostConfig": {
+                "Runtime": "runc", "Privileged": False, "CapAdd": None, "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges"], "NetworkMode": "none", "ReadonlyRootfs": True,
+                "Memory": 4 << 30, "NanoCpus": 4_000_000_000, "PidsLimit": 512,
+            },
+            "Mounts": [{"Type": "volume", "Destination": "/data/" + name} for name in ("input", "output")],
+        }
+        self.container.wait.return_value = {"StatusCode": 0}
+
+    def probe(self):
+        env = {"MATERIAL_PROCESSOR_IMAGE": "processor", "MATERIAL_PROCESSOR_DEVICE": "cpu"}
+        with patch.dict(material_processor.os.environ, env), patch.object(
+                material_processor.docker, "from_env", return_value=self.client):
+            return call_command("initialize_material_processor", "--check-isolation", stdout=io.StringIO())
+
+    def test_probe_checks_conversion_and_removes_volumes_before_database_setup(self):
+        def output(path):
+            self.assertEqual(path, "/data/output")
+            source_path, data = self.container.put_archive.call_args.args
+            self.assertEqual(source_path, "/data/input")
+            with tarfile.open(fileobj=data) as inputs:
+                source = inputs.extractfile("source").read().decode()
+                request = json.load(inputs.extractfile("request.json"))
+            self.assertEqual(request["inputPath"], "/data/input/source")
+            self.assertEqual(request["outputDirectory"], path)
+            if wrong_bytes:
+                source = "unrelated"
+            files = {
+                "canonical.md": f"# {request['displayName']}\n\n## Page 1\n\n{source}\n\n",
+                "manifest.json": json.dumps({"pageCount": 1, "pages": [{"pageText": {"text": source}}]}),
+            }
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode="w") as archive:
+                for name, value in files.items():
+                    entry = tarfile.TarInfo("output/" + name)
+                    entry.size = len(value.encode())
+                    archive.addfile(entry, io.BytesIO(value.encode()))
+            return [stream.getvalue()], {}
+
+        self.container.get_archive.side_effect = output
+        wrong_bytes = False
+        self.assertEqual(self.probe(), "verified")
+        self.assertEqual(self.client.containers.create.call_args.args[1], ["process", "/data/input/request.json"])
+        self.container.remove.assert_called_once_with(force=True, v=True)
+        wrong_bytes = True
+        with self.assertRaises(CommandError):
+            self.probe()
+        self.assertEqual(self.container.remove.call_count, 2)
+
+    def test_unsafe_container_never_starts_and_cleanup_includes_its_volumes(self):
+        for key, value in (("Runtime", "unknown"), ("Privileged", True), ("CapAdd", ["NET_ADMIN"]),
+                           ("NetworkMode", "bridge"), ("ReadonlyRootfs", False), ("PidsLimit", 0),
+                           ("Memory", 0), ("NanoCpus", 0), ("SecurityOpt", [])):
+            with self.subTest(key=key), patch.dict(self.container.attrs["HostConfig"], {key: value}):
+                self.container.reset_mock()
+                with self.assertRaises(CommandError):
+                    self.probe()
+                self.container.start.assert_not_called()
+                self.container.remove.assert_called_once_with(force=True, v=True)
+
+
 class ProcessorArchiveTests(SimpleTestCase):
-    def test_processor_rejects_noncanonical_container_runtimes(self):
-        for runtime in ("", "RUNSC", " runsc ", "unknown", "runc,runsc"):
-            with self.subTest(runtime=runtime), self.assertRaisesRegex(ValueError, "material_processor_runtime_invalid"):
-                material_processor.container_options(runtime, "cpu")
-
-    def test_processor_uses_runsc_when_runtime_is_not_configured(self):
-        self.assert_created_runtime(None, "runsc")
-
-    def test_processor_preserves_explicit_runtime_without_fallback(self):
-        for runtime in ("runsc", "runc"):
-            with self.subTest(runtime=runtime):
-                self.assert_created_runtime(runtime, runtime)
-
-    def assert_created_runtime(self, configured, expected):
+    def test_processor_uses_only_runc_and_the_selected_image_id(self):
         environment = {"MATERIAL_PROCESSOR_NAMESPACE": "owned", "MATERIAL_PROCESSOR_IMAGE": "processor-image",
-                       "OCI_RUNTIME": "runc" if expected == "runsc" else "runsc"}
-        if configured is not None:
-            environment["MATERIAL_PROCESSOR_RUNTIME"] = configured
+                       "OCI_RUNTIME": "retired", "MATERIAL_PROCESSOR_RUNTIME": "retired"}
         client = Mock()
         client.images.get.return_value.id = "sha256:processor"
         client.containers.create.side_effect = RuntimeError("spec_creation_stopped")
@@ -92,15 +145,27 @@ class ProcessorArchiveTests(SimpleTestCase):
                 patch.object(material_processor.MaterialWorker, "cleanup_specifications"), \
                 self.assertRaisesRegex(RuntimeError, "spec_creation_stopped"):
             material_processor.MaterialWorker(client)
-        self.assertEqual(client.containers.create.call_args.kwargs["runtime"], expected)
+        self.assertEqual(client.containers.create.call_args.args[0], "sha256:processor")
+        self.assertEqual(client.containers.create.call_args.kwargs["runtime"], "runc")
         self.assertEqual(client.containers.create.call_count, 1)
 
     def test_processor_resources_support_office_and_ocr_on_four_core_hosts(self):
         for device in ("cpu", "gpu:0"):
             with self.subTest(device=device):
-                options = material_processor.container_options("runc", device)
+                options = material_processor.container_options(device)
+                self.assertEqual(options["runtime"], "runc")
+                self.assertEqual(options["user"], "10001:10001")
+                self.assertTrue(options["read_only"])
+                self.assertEqual(options["network_mode"], "none")
+                self.assertEqual(options["cap_drop"], ["ALL"])
+                self.assertEqual(options["security_opt"], ["no-new-privileges"])
+                self.assertEqual(options["mem_limit"], 4 << 30)
+                self.assertIn("size=4g", options["tmpfs"]["/tmp"])
                 self.assertEqual(options["nano_cpus"], 4_000_000_000)
                 self.assertEqual(options["pids_limit"], 512)
+                self.assertEqual("device_requests" in options, device == "gpu:0")
+        with self.assertRaisesRegex(ValueError, "material_processor_device_invalid"):
+            material_processor.container_options("gpu:1")
 
     def test_orphan_spec_cleanup_is_owned_and_does_not_interrupt_recent_creation(self):
         worker = object.__new__(material_processor.MaterialWorker)
@@ -147,6 +212,22 @@ class ProcessorArchiveTests(SimpleTestCase):
             self.assertEqual((root / "canonical.md").read_bytes(), b"text")
             with self.assertRaises(ValueError):
                 material_processor.unpack_outputs([self.archive("output/canonical.md", b"x" * 1001)], root, 1000)
+
+    def test_output_budget_is_shared_and_metadata_has_its_own_limit(self):
+        for name, size in (("preview.pdf", 4), ("manifest.json", (64 << 20) + 1),
+                           ("workbook.json", (16 << 20) + 1)):
+            with self.subTest(name=name), TemporaryDirectory() as directory:
+                stream = io.BytesIO()
+                with tarfile.open(fileobj=stream, mode="w") as archive:
+                    entry = tarfile.TarInfo("output/canonical.md")
+                    entry.size = 2
+                    archive.addfile(entry, io.BytesIO(b"ok"))
+                    entry = tarfile.TarInfo("output/" + name)
+                    entry.size = size
+                    archive.addfile(entry)
+                with self.assertRaisesRegex(ValueError, "material_archive_too_large"):
+                    maximum = 5 if name == "preview.pdf" else 256 << 20
+                    material_processor.unpack_outputs([stream.getvalue()], Path(directory), maximum)
 
 
 class MaterialWorkerFailureTests(TestCase):

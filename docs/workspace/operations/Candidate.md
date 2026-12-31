@@ -1,8 +1,8 @@
 # Workspace 候选真机验收
 
 适用于干净的 Debian 13 amd64 专机。4 核 16 GiB 是本次测试规格。先核对
-[宿主要求](SelfHosting.md#before-downloading--宿主准备)，特别是 XFS、配额、
-classic overlay2 和 runsc。缺少条件时停止，不修改现有存储或接管已有实例。
+[宿主要求](SelfHosting.md#before-downloading--宿主准备)，确认本机 Docker 支持
+`runc` 和 cgroup v2。缺少条件时停止，不修改现有存储或接管已有实例。
 验收分为三个独立步骤。暂存成功只说明 CI 能读取镜像。
 
 ## 1. 在可信工作站核验并传输

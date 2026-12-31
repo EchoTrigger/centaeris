@@ -58,9 +58,12 @@ starts a private scope on the first local command. Its processes share the
 Linux kernel. Use a dedicated unprivileged account, restrict the toolchain
 to trusted files and keep credentials out of guest input.
 
-The document worker can reach the local Docker daemon to start a registered
-runsc processor. Treat access to this worker and its Docker socket as
-privileged host access. See [document processing](../operations/DocumentProcessing.md).
+The document worker uses the local Docker daemon to start the registered
+processor image under `runc`. Each container shares the host kernel.
+It runs as UID 10001 with a read-only root, no network and all capabilities dropped.
+Only the worker and its installation probe mount the Docker socket.
+Treat access to either service as privileged host access.
+See [document processing](../operations/DocumentProcessing.md).
 
 ## Plugins
 
