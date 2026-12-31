@@ -7,7 +7,7 @@ import re
 import subprocess
 import tarfile
 
-ROLES = ("postgres", "runtime", "workspace-general", "api", "web", "document-processor")
+ROLES = ("postgres", "api", "web", "document-processor")
 
 
 def digest(path):
@@ -56,7 +56,12 @@ def verify(folder, repo, ref, revision, run, version, *, archives=None, accepted
             or any("build" in s or s["image"] not in (*images.values(), *data["upstream"].values())
                    for s in services.values())
             or services["api"]["environment"]["CENTAERIS_SOURCE_REVISION"] != revision
-            or services["runtime"]["environment"]["WORKSPACE_GENERAL_IMAGE"] != images["workspace-general"]
+            or any(name in services for name in ("runtime", "workspace-general", "platform-reconciler"))
+            or services["chat-worker"]["image"] != images["api"]
+            or services["chat-worker"]["entrypoint"] != [
+                "python", "manage.py", "wait_for_installation", "--", "python", "manage.py", "run_chat_worker",
+            ]
+            or any(m["type"] == "bind" for m in services["chat-worker"]["volumes"])
             or any(services[name]["environment"]["MATERIAL_PROCESSOR_IMAGE"] != images["document-processor"]
                    for name in ("material-init", "material-worker"))):
         raise ValueError("Compose does not match manifest")

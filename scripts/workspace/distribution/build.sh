@@ -15,6 +15,5 @@ cargo build --release --locked --manifest-path packages/workspace/installer/Carg
 python3 scripts/workspace/distribution/test_distribution.py
 python3 -c 'from scripts.workspace.distribution.compose import template; print(template())' >dist/build.env
 python3 scripts/workspace/build.py --env-file dist/build.env
-docker build --target build --tag centaeris-supervisor:build --file packages/workspace/executor/Dockerfile.agent .
 python3 scripts/workspace/distribution/package.py
 python3 scripts/workspace/distribution/smoke.py

@@ -18,15 +18,15 @@ class DaemonReferenceTests(unittest.TestCase):
         for host in ("", "unix:///run/builder/docker.sock"):
             with self.subTest(host=host), patch.dict(os.environ, DOCKER_HOST=host), \
                     patch("package.run") as copy, patch("package.subprocess.check_output", return_value=b"{}"):
-                export_oci(daemon_reference("runtime"), Path("runtime.tar"))
+                export_oci(daemon_reference("api"), Path("api.tar"))
                 options = ["--src-daemon-host", host] if host else []
                 copy.assert_called_once_with("skopeo", "copy", *options, "--format", "oci",
-                                             "docker-daemon:runtime:latest", "oci-archive:runtime.tar")
+                                             "docker-daemon:api:latest", "oci-archive:api.tar")
 
     def test_only_unqualified_names_get_the_docker_default_tag(self):
         digest = "sha256:" + "a" * 64
         for ref, expected in (
-            ("centaeris-workspace-runtime", "centaeris-workspace-runtime:latest"),
+            ("centaeris-workspace-agent-api", "centaeris-workspace-agent-api:latest"),
             ("localhost:5000/team/api", "localhost:5000/team/api:latest"),
             ("team/web:preview", "team/web:preview"),
             ("team/web@" + digest, "team/web@" + digest),
@@ -95,10 +95,10 @@ class DistributionTests(unittest.TestCase):
     images = {name: f"ghcr.io/example/{name}@sha256:{i:064x}" for i, name in enumerate(ROLES)}
     revision = "a" * 40
 
-    def test_all_six_local_build_references_are_explicit(self):
+    def test_all_four_local_build_references_are_explicit(self):
         services = source()["services"]
         refs = {name: daemon_reference(services[name]["image"]) for name in ROLES}
-        self.assertEqual(len(refs), 6)
+        self.assertEqual(len(refs), 4)
         for name, ref in refs.items():
             original = services[name]["image"]
             self.assertIn(":", ref.rsplit("/", 1)[-1])
@@ -125,18 +125,31 @@ class DistributionTests(unittest.TestCase):
                     ["docker", "compose", "--profile", "bootstrap", "config", "--format", "json"],
                     cwd=folder, env={k: v for k, v in os.environ.items() if k in {"PATH", "HOME", "DOCKER_CONFIG"}}))
                 services = rendered["services"]
-                self.assertEqual(len({s["image"] for s in services.values()}), 8)
+                self.assertEqual(len({s["image"] for s in services.values()}), 6)
                 self.assertFalse(any("build" in s or "-test" in name for name, s in services.items()))
                 self.assertEqual([k for k, v in services.items() if v.get("ports")], ["web"])
                 self.assertEqual(services["web"]["ports"][0]["host_ip"], "127.0.0.1")
                 self.assertEqual(services["web"]["restart"], "unless-stopped")
-                for name in ("api-init", "workspace-general", "document-processor", "artifact-init", "material-init"):
+                for name in ("api-init", "document-processor", "artifact-init", "material-init"):
                     self.assertEqual(services[name]["restart"], "no")
                 for name in ("api", "web"):
                     self.assertEqual(services[name]["environment"]["UPLOAD_BODY_MAX_BYTES"], limit)
                 self.assertEqual(services["api"]["environment"]["WEB_ORIGIN"], origin)
                 self.assertEqual(services["api"]["environment"]["DJANGO_DEBUG"], "0")
-                self.assertEqual(services["runtime"]["environment"]["WORKSPACE_GENERAL_IMAGE"], self.images["workspace-general"])
+                self.assertFalse({"runtime", "workspace-general", "platform-reconciler"} & services.keys())
+                worker = services["chat-worker"]
+                self.assertEqual(worker["image"], self.images["api"])
+                self.assertEqual(worker["entrypoint"], [
+                    "python", "manage.py", "wait_for_installation", "--", "python", "manage.py", "run_chat_worker",
+                ])
+                self.assertEqual(worker["depends_on"]["api-init"]["condition"], "service_completed_successfully")
+                self.assertEqual(worker["cap_drop"], ["ALL"])
+                self.assertFalse(any(m["type"] == "bind" for m in worker["volumes"]))
+                for name in ("api-init", "api", "chat-worker"):
+                    settings = services[name]["environment"]
+                    self.assertEqual(settings["WORKSPACE_EXECUTOR"], "worker")
+                    self.assertNotIn("RUNTIME_URL", settings)
+                    self.assertNotIn("WORKSPACE_LOCAL_SOCKET", settings)
                 self.assertEqual(services["material-worker"]["environment"]["MATERIAL_PROCESSOR_IMAGE"], self.images["document-processor"])
                 probe = services["material-init"]
                 self.assertEqual(probe["profiles"], ["bootstrap"])
@@ -151,9 +164,23 @@ class DistributionTests(unittest.TestCase):
                         self.assertEqual(variables["CENTAERIS_INSTALL_MODE"], "web")
                 for volume in rendered["volumes"].values():
                     self.assertEqual(volume["labels"]["centaeris.installation"], "instance")
-                self.assertTrue(all(m["source"].startswith("/run/") or m["source"].startswith("/opt/")
-                                    or m["source"] == "/var/run/docker.sock"
-                                    for m in services["runtime"]["volumes"] if m["type"] == "bind"))
+
+            local = json.loads(subprocess.check_output([
+                "docker", "compose", "-f", "compose.yaml", "-f", "docker-compose.local.yml",
+                "--profile", "bootstrap", "config", "--format", "json",
+            ], cwd=folder, env={k: v for k, v in os.environ.items() if k in {"PATH", "HOME", "DOCKER_CONFIG"}}))
+            for name, service in local["services"].items():
+                if name != "chat-worker":
+                    self.assertEqual(service, services[name])
+                    continue
+                socket_dir = "/run/centaeris-local"
+                self.assertEqual(service["environment"]["WORKSPACE_LOCAL_SOCKET"], socket_dir + "/worker.sock")
+                mounts = [m for m in service["volumes"] if m["type"] == "bind"]
+                self.assertEqual(len(mounts), 1)
+                self.assertEqual(mounts[0]["source"], socket_dir)
+                self.assertEqual(mounts[0]["target"], socket_dir)
+                self.assertTrue(mounts[0]["read_only"])
+                self.assertFalse(mounts[0]["bind"].get("create_host_path", False))
 
 
 if __name__ == "__main__":

@@ -39,15 +39,6 @@ def export_oci(ref, archive):
     return hashlib.sha256(subprocess.check_output(["skopeo", "inspect", "--raw", target])).hexdigest()
 
 
-def extract(image, path, dest):
-    container = run("docker", "create", image)
-    try:
-        run("docker", "cp", f"{container}:{path}", dest)
-        dest.chmod(0o755)
-    finally:
-        run("docker", "rm", container)
-
-
 def root_owned(info):
     info.uid = info.gid = 0
     info.uname = info.gname = "root"
@@ -76,12 +67,6 @@ def package():
     config = write(BUNDLE, images, revision)
     host = BUNDLE / "host"
     host.mkdir()
-    extract(services["workspace-general"]["image"], "/opt/centaeris/bin/execution_agent", host / "execution_agent")
-    extract("centaeris-supervisor:build", "/src/target/release/environment_host_supervisor", host / "environment_host_supervisor")
-    for name in ("environment-host-supervisor.service", "host-supervisor.example.json"):
-        shutil.copyfile(ROOT / "packages/workspace/executor/deploy" / name, host / name)
-    unit = host / "environment-host-supervisor.service"
-    unit.write_text(unit.read_text().replace("[Service]", "[Service]\nExecStartPre=/usr/bin/mkdir -p -m 0700 /run/docker/runtime-runc/moby"))
     shutil.copy(ROOT / "packages/workspace/installer/target/release/centaeris", BUNDLE)
     for name in ("rc", "LICENSE-MIT", "LICENSE-APACHE"):
         shutil.copy(DIST / "rustfs-cli" / name, host)

@@ -35,7 +35,7 @@ check_digest() {
   test "sha256:${actual%% *}" = "$2"
 }
 
-for role in postgres runtime api workspace-general web document-processor; do
+for role in postgres api web document-processor; do
   image=$(jq -er --arg role "$role" '.images[$role]' "$assets/release.json")
   target="docker://${image%@*}:$tag"
   digest=${image#*@}
