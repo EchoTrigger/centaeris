@@ -164,7 +164,7 @@ class WorkspaceModelAccessTests(TestCase):
             self.assertNotIn(changed["id"], self.listed(self.editor))
             self.assertNotIn(model["id"], self.listed(self.writer))
             model = changed
-        with patch("app_core.http.model_management.test_model_config", return_value=200) as send:
+        with patch("app_core.http.model_management.diagnose", return_value=200) as send:
             result = self.client.post(self.path + "/" + changed["id"] + "/test", {}, content_type="application/json")
             self.assertEqual(result.status_code, 200)
             self.assertTrue(result.json()["ok"])

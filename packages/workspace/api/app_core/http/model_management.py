@@ -1,19 +1,18 @@
 from time import perf_counter
 from functools import wraps
 
-from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from ninja import Status
 from pydantic import Field
 
 from app_core.model_access_admin import AccessError, locked_access, save_model_access
+from app_core.model_background import diagnose
 from app_core.model_adapter import (
     ModelProviderError,
     credential_for_provider,
     encrypt_credential_secret,
     safe_model_error_reason,
-    test_model_config,
 )
 from app_core.models import (
     MODEL_API_IDS,
@@ -415,11 +414,7 @@ def test_model(request, model_id: str, payload: EmptyRequest | None = None):
         model = ModelConfig.objects.select_related("provider").get(id=model_id, isCurrent=True, provider__workspace=getattr(request, "resource_workspace", None))
         locked_access(model)
         credential = credential_for_provider(model.provider)
-        if settings.WORKSPACE_EXECUTOR == "worker":
-            from app_core.model_background import diagnose
-            http_status = diagnose(model)
-        else:
-            http_status = test_model_config(model)
+        http_status = diagnose(model)
     except AccessError:
         raise
     except ModelConfig.DoesNotExist:
