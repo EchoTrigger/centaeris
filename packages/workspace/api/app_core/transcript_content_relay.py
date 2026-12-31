@@ -130,7 +130,9 @@ def create_transcript_content_client():
 async def stream_transcript_content(session_id, projection_version, generation, references, max_display_bytes, *, client=None):
     from .workspace_transcript import stream_worker_content, worker_generation
 
-    if settings.WORKSPACE_EXECUTOR == "worker" and generation == worker_generation(session_id):
+    if settings.WORKSPACE_EXECUTOR == "worker":
+        if generation != worker_generation(session_id):
+            raise TranscriptRuntimeError({"error": "transcript_view_invalidated"})
         async for item in stream_worker_content(session_id, projection_version, generation, references, max_display_bytes):
             yield item
         return

@@ -98,6 +98,10 @@ def run(reconciler, stopped):
 
 
 def main():
+    # Workers claim/recover Web turns directly. An obsolete service definition
+    # must not wake the previous executor during an upgrade.
+    if os.environ.get("WORKSPACE_EXECUTOR") == "worker":
+        return
     api = InternalApi(os.environ["API_INTERNAL_URL"], os.environ["INTERNAL_API_TOKEN"])
     stopped = threading.Event()
     for number in (signal.SIGTERM, signal.SIGINT):

@@ -27,8 +27,10 @@ def worker_generation(session_id):
 
 def _identity(body):
     session_id = body["sessionId"]
-    if settings.WORKSPACE_EXECUTOR != "worker" or not sealed_chat_history(session_id):
+    if settings.WORKSPACE_EXECUTOR != "worker":
         return None
+    if not sealed_chat_history(session_id):
+        _invalid()
     generation = worker_generation(session_id)
     if body["projectionGeneration"] not in (None, generation):
         _invalid()

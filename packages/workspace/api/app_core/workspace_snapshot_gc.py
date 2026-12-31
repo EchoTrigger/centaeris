@@ -16,6 +16,7 @@ import os
 import re
 import stat
 
+from django.conf import settings
 from django.core.files.storage import default_storage
 from django.db import transaction
 from django.db.models import Q
@@ -51,6 +52,10 @@ class WorkspaceSnapshotGcReport:
 
 def collect_workspace_snapshot_gc(cutoff, dry_run: bool, *, legacy_files_only=False) -> WorkspaceSnapshotGcReport:
     report = _collect_purged_workspace_snapshot_gc(cutoff, dry_run, legacy_files_only=legacy_files_only)
+    # The retired executor cannot attest to live roots. Retain every version
+    # for surviving owners. Only a committed purge authorizes reclamation.
+    if settings.WORKSPACE_EXECUTOR == "worker":
+        return report
     root = _local_storage_root()
     if root is not None:
         from .workspace_snapshot_reachability_gc import collect_reachable_workspace_gc
