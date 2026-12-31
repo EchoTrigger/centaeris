@@ -2,7 +2,7 @@ Centaeris Workspace is a self-hosted agent workspace for individuals and organiz
 
 - Ask questions across documents and follow citations to the original passages.
 - Connect model services, MCP tools and skills.
-- Run agent tasks in isolated environments.
+- Enable local tools on a prepared host.
 - Manage workspaces, members and access to shared documents in the browser.
 
 ### Install on Debian 13 amd64
@@ -33,7 +33,7 @@ Centaeris Workspace 是面向个人和组织的自托管智能体工作台。
 
 - 跨文档提问，点击引用核对原文。
 - 接入模型服务、MCP 工具和技能。
-- 在隔离环境中执行智能体任务。
+- 在配置好工具链的宿主上启用本地工具。
 - 通过浏览器管理工作区、成员和共享资料的访问权限。
 
 ### 在 Debian 13 amd64 上安装

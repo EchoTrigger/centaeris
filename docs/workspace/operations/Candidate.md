@@ -11,13 +11,13 @@ classic overlay2 和 runsc。缺少条件时停止，不修改现有存储或接
 登录有 Actions 读取权限的 gh。先独立核实 SSH 别名 `ecs-centaeris` 指向验收主机，
 已核对主机指纹并以 root 登录。以下命令在新目录中运行。
 从已审阅的提交和 Workspace Release 运行页分别取得完整 SHA 和运行编号。
-对于主线候选，把 BRANCH 改为 main。不要从待验证的清单推断预期身份。
+对于主线候选，分支填写 main。不要从待验证的清单推断预期身份。
 
 ```bash
 set -euo pipefail
 umask 077
 REPO=EchoTrigger/centaeris
-BRANCH=feat/workspace-distribution
+read -rp 'Reviewed branch: ' BRANCH
 VERSION=workspace-v0.1.0
 read -rp 'Run ID: ' RUN
 read -rp 'Reviewed commit SHA: ' SHA
@@ -39,7 +39,7 @@ ssh -o StrictHostKeyChecking=yes ecs-centaeris 'mkdir -m 0700 /root/centaeris-ca
 scp -o StrictHostKeyChecking=yes "$bundle" SHA256SUMS ecs-centaeris:/root/centaeris-candidate/
 ```
 
-保留原始文件、运行编号、分支、提交、八个 digest 和验证器输出的清单 SHA-256。
+保留原始文件、运行编号、分支、提交、六个 digest 和验证器输出的清单 SHA-256。
 核验失败时停止。无需把源码 ZIP、工作站凭据或构建工具复制到宿主。
 
 ## 2. 在验收主机安装
@@ -59,7 +59,7 @@ cd /opt/centaeris-workspace/centaeris
 ```
 
 [GHCR 新包默认私有](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)。
-私有包使用对六个包都有读取权限的账号和短期 classic PAT，仅授予
+私有包使用对四个包都有读取权限的账号和短期 classic PAT，仅授予
 `read:packages`。安装器使用本地系统 Docker 和 /root。确认没有现有登录配置，
 在同一会话中执行以下登录命令。若全部镜像可匿名读取，跳过此段。
 
@@ -81,7 +81,7 @@ docker compose ps --all
 docker compose --profile '*' config --images | sort -u
 ```
 
-将输出与工作站的八个引用一一比对。私有包会话结束时退出登录并撤销临时 PAT。
+将输出与工作站的六个引用一一比对。私有包会话结束时退出登录并撤销临时 PAT。
 需要重新拉取时重新授权。失败重试保留原目录、配置和卷，参见
 [恢复步骤](SelfHosting.md#recovery--恢复)。不要重新解包覆盖实例。
 
@@ -94,7 +94,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:6767:127.0.0.1:6767 ecs-centaeri
 
 确认 init 已输出文档处理器规格摘要。打开 http://localhost:6767 ，验证首登前业务被拒绝。填写邮箱、密码并确认密码，创建管理员
 及默认工作区，确认重放失败。登录并配置模型后立即上传 PDF，首次提交不等待也不重试，核对回答中的引用可打开
-原文件、页码和高亮。运行真实沙箱任务，验证跨用户访问被拒绝和任务清理。
+原文件、页码和高亮。验证跨用户访问被拒绝。按[本地工具说明](SelfHosting.md#optional-local-tools--可选本地工具)启用后，再运行真实本地任务并核对任务清理。
 经授权重启服务和宿主后复核账号、配置、模型凭据可用性、文件、引用和任务状态。
 逐项记录结果和失败恢复方式，排除令牌、密码及业务数据。
 
