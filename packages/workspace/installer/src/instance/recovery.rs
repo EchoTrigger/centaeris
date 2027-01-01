@@ -489,6 +489,12 @@ pub fn restore(info: &Value, backup: &Path) -> Result<Option<bool>> {
         }
     }
     stopped(&names)?;
+    if !local && installed_before.try_exists()? {
+        let previous_installation = read_record(text(&installed_before)?)?;
+        if local_enabled(&previous_installation)? {
+            crate::local::deactivate(&previous_installation["package"]["files"])?;
+        }
+    }
     for (staged, live) in pending {
         exchange(&staged, &live)?;
     }

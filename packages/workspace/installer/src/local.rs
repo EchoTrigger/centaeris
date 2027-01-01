@@ -116,19 +116,7 @@ fn stage(image: &str, root: &Path) -> Result<String> {
     Ok(name)
 }
 
-fn activate(root: &Path, name: &str) -> Result<()> {
-    let current = root.join("current");
-    if current.is_symlink() {
-        let old = fs::read_link(&current)?;
-        if old == Path::new(name) {
-            return Ok(());
-        }
-    } else {
-        require(
-            !current.try_exists()?,
-            "unexpected local toolchain directory",
-        )?;
-    }
+fn require_idle() -> Result<()> {
     require(
         run(
             "systemctl",
@@ -142,7 +130,60 @@ fn activate(root: &Path, name: &str) -> Result<()> {
         )?
         .is_empty(),
         "finish local tasks before switching the toolchain",
-    )?;
+    )
+}
+
+fn owned_unit(files: &Value, unit: &str, bytes: &[u8]) -> Result<()> {
+    require(
+        files[format!("host/{unit}")] == hash(bytes),
+        "local service configuration changed; preserve it before rollback",
+    )
+}
+
+pub fn deactivate(files: &Value) -> Result<()> {
+    let dir = Path::new("/etc/systemd/system");
+    let mut units = Vec::new();
+    for name in [SOCKET, SERVICE] {
+        let path = dir.join(name);
+        if path.try_exists()? || path.is_symlink() {
+            host::protected(&path, Some(0o644))?;
+            owned_unit(files, name, &fs::read(&path)?)?;
+            units.push(path);
+        }
+    }
+    require_idle()?;
+    if units.contains(&dir.join(SOCKET)) {
+        run("systemctl", &["disable", "--now", SOCKET])?;
+    }
+    require_idle()?;
+    for unit in units {
+        let retained = Path::new(STATE).join(format!(
+            ".retired-{}-{}",
+            hash(random()?),
+            unit.file_name().unwrap().to_string_lossy()
+        ));
+        fs::rename(unit, retained)?;
+    }
+    run("systemctl", &["daemon-reload"])?;
+    fs::File::open(dir)?.sync_all()?;
+    fs::File::open(STATE)?.sync_all()?;
+    Ok(())
+}
+
+fn activate(root: &Path, name: &str) -> Result<()> {
+    let current = root.join("current");
+    if current.is_symlink() {
+        let old = fs::read_link(&current)?;
+        if old == Path::new(name) {
+            return Ok(());
+        }
+    } else {
+        require(
+            !current.try_exists()?,
+            "unexpected local toolchain directory",
+        )?;
+    }
+    require_idle()?;
     let next = root.join(format!(".current-{}", hash(random()?)));
     run("ln", &["-s", name, next.to_str().unwrap()])?;
     fs::rename(next, current)?;
@@ -237,6 +278,14 @@ pub fn doctor() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_leaves_modified_or_unmanaged_units_alone() {
+        let files = serde_json::json!({"host/centaeris-local.socket":hash(b"managed")});
+        assert!(owned_unit(&files, SOCKET, b"managed").is_ok());
+        assert!(owned_unit(&files, SOCKET, b"custom").is_err());
+        assert!(owned_unit(&files, SERVICE, b"managed").is_err());
+    }
 
     #[test]
     fn actual_worker_mount_must_be_read_only_and_exclusive() {

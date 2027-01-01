@@ -45,7 +45,7 @@ scp -o StrictHostKeyChecking=yes "$bundle" SHA256SUMS ecs-centaeris:/root/centae
 ## 2. 在验收主机安装
 
 通过 `ssh -t ecs-centaeris` 在私密的 root Bash 会话中操作。不要录屏、开启
-shell 跟踪。以下步骤仅供首次安装。
+shell 跟踪。以下步骤仅供首次安装。首次执行 `init` 前选定是否启用本地工具。
 
 ```bash
 set -euo pipefail
@@ -74,6 +74,8 @@ docker login ghcr.io -u "$GH_USER"
 在密码提示中输入 PAT。核对 init 的变更计划后确认。安装器按 digest 拉取并
 校验本地 RepoDigests。若权限不足，停止并核对包访问权限。
 
+基础安装执行以下命令。验收本地工具时，改用[本地工具安装步骤](SelfHosting.md#optional-local-tools--可选本地工具)，然后执行 `docker compose -f compose.yaml -f docker-compose.local.yml --profile '*' config --images | sort -u`。
+
 ```bash
 ./centaeris init
 docker compose up -d
@@ -94,7 +96,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:6767:127.0.0.1:6767 ecs-centaeri
 
 确认 init 已输出文档处理器规格摘要。打开 http://localhost:6767 ，验证首登前业务被拒绝。填写邮箱、密码并确认密码，创建管理员
 及默认工作区，确认重放失败。登录并配置模型后立即上传 PDF，首次提交不等待也不重试，核对回答中的引用可打开
-原文件、页码和高亮。验证跨用户访问被拒绝。按[本地工具说明](SelfHosting.md#optional-local-tools--可选本地工具)启用后，再运行真实本地任务并核对任务清理。
+原文件、页码和高亮。验证跨用户访问被拒绝。已启用本地工具时，运行真实本地任务并核对任务清理。
 经授权重启服务和宿主后复核账号、配置、模型凭据可用性、文件、引用和任务状态。
 逐项记录结果和失败恢复方式，排除令牌、密码及业务数据。
 
