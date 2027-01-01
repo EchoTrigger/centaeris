@@ -5,6 +5,7 @@ from django.db import connection
 from django.test import Client, TestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
+from jsonschema import Draft202012Validator
 
 from .identity import register_provider
 from .models import (
@@ -24,6 +25,16 @@ SEARCH = "/rules/search"
 class RuleReadTests(PublicationFixture, TestCase):
     def links(self, group):
         return self.rule_request("get", GROUP, group_id=group.pk)
+
+    def roster(self, group):
+        path = "/api/workspaces/{workspace_id}/groups/{group_id}/members"
+        response = self.browser.get(path.format(workspace_id=self.workspace.pk, group_id=group.pk))
+        self.assertEqual(response.status_code, 200, response.content)
+        responses = self.schema["paths"][path]["get"]["responses"]
+        success = next(item for code, item in responses.items() if str(code) == "200")
+        schema = success["content"]["application/json"]["schema"]
+        Draft202012Validator({**schema, "components": self.schema["components"]}).validate(response.json())
+        return response.json()["members"]
 
     def sources(self):
         data = self.rule_request("get", CONTRIBUTORS, group_id=self.group.pk, membership_id=self.member.pk)
@@ -127,6 +138,7 @@ class RuleReadTests(PublicationFixture, TestCase):
         self.rule_request("get", RULE, rule_id=rule_id, status=404)
         source, = self.sources()
         self.assertEqual(source["state"], "deletedRetention")
+        self.assertEqual(self.roster(self.group)[0]["sourceCount"], 1)
         self.assertEqual(source["exclusionStatus"], "unavailable")
         self.assertEqual(source["availableActions"], ["revoke"])
         self.rule_action("revoke", rule_id)
@@ -173,6 +185,8 @@ class RuleReadTests(PublicationFixture, TestCase):
             valid_until=proof.expires_at,
         )
         self.assertCountEqual([source["ruleId"] for source in self.sources()], [original, second])
+        member, = self.roster(self.group)
+        self.assertEqual((member["membershipId"], member["sourceCount"]), (self.member.pk, 2))
         self.assertEqual(self.links(self.group)["effectiveCount"], 1)
         self.set_exclusive(self.group.pk, "category")
         conflicting = self.publish_rule({
@@ -182,6 +196,7 @@ class RuleReadTests(PublicationFixture, TestCase):
         self.assertEqual(self.sources(), [])
         current = self.links(self.group)
         self.assertEqual((current["effectiveCount"], current["conflictCount"]), (0, 1))
+        self.assertEqual(self.roster(self.group), [])
         self.assertEqual({
             item["group"]["id"]: {rule["ruleId"] for rule in item["rules"]} for item in current["conflicts"]
         }, {self.group.pk: {original, second}, self.second.pk: {conflicting}})
@@ -200,6 +215,11 @@ class RuleReadTests(PublicationFixture, TestCase):
             workspace=self.workspace, kind="all_members", defaults={"name": "Everyone", "createdBy": self.user},
         )
         self.rule_request("get", GROUP, group_id=system.pk, status=404)
+        for group in (self.group, system):
+            members = self.roster(group)
+            self.assertTrue(members)
+            for member in members:
+                self.assertNotIn("sourceCount", member)
 
     def test_rule_search_returns_only_ids_of_current_candidates_and_binds_the_revision(self):
         expression = self.save_candidate({**self.rule, "condition": {

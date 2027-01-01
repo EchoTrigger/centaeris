@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import { Search } from "lucide-react";
+import { ChevronRight, Search } from "lucide-react";
 import { t } from "../i18n";
 import { memberLabel } from "../memberLabel";
 import type { Failure } from "./IdentityGroupApi";
@@ -41,7 +41,7 @@ export function Picker({ label, options, choose, start, pending, disabled }: {
       aria-activedescendant={open && active >= 0 ? optionId(current) : undefined}
       onFocus={show} onClick={show} onBlur={() => setOpen(false)}
       onChange={event => { setSearch(event.target.value); setCurrent(""); show(); }}
-      onKeyDown={event => {
+      onKeyDownCapture={event => {
         if (event.nativeEvent.isComposing) return;
         if (event.key === "ArrowDown" || event.key === "ArrowUp") {
           event.preventDefault();
@@ -113,26 +113,35 @@ export function Expiry({ retention: { earliest, latest } }: { retention: Item["r
   })}</p> : null;
 }
 
-export function Status({ item }: { item: Item }) {
+export function Status({ item, compact = false }: { item: Item; compact?: boolean }) {
   return <div className="igStatus">
     <span data-state={item.state}>{t("identityGroups." + item.state)}</span>
-    {item.publication === "neverPublished" && <small>{t("identityGroups.never")}</small>}
-    {item.publication === "changed" && <small>{t("identityGroups.changes")}</small>}
-    {item.source.status !== "available" && <small>{t("identityGroups." + item.source.status)}</small>}
-    {item.retained.count > 0 && <small>{t("identityGroups.kept", { total: item.retained.count })}</small>}
+    {!compact && item.publication === "neverPublished" && <small>{t("identityGroups.never")}</small>}
+    {!compact && item.publication === "changed" && <small>{t("identityGroups.changes")}</small>}
+    {!compact && item.source.status !== "available" && <small>{t("identityGroups." + item.source.status)}</small>}
+    {!compact && item.retained.count > 0 && <small>{t("identityGroups.kept", { total: item.retained.count })}</small>}
   </div>;
 }
 
-export function RuleComparison({ detail, options, rule, previous, members, local }: {
+export function RuleChanges({ detail, members }: { detail: RuleDetails; members?: Member[] }) {
+  if (detail.summary.publication !== "changed" || !detail.published) return null;
+  return <details className="igImpact">
+    <summary><ChevronRight aria-hidden="true" />{t("identityGroups.reviewChanges")}</summary>
+    <RuleComparison detail={detail} previous={detail.published} rule={detail.candidate} members={members} variant="changes" />
+  </details>;
+}
+
+export function RuleComparison({ detail, options, rule, previous, members, local, variant }: {
   detail?: RuleDetails; options?: RuleOptions; rule: Rule; previous?: Rule | null; members?: Member[]; local?: boolean;
+  variant?: "candidate" | "changes";
 }) {
   const groups = options?.targets ?? (detail ? ruleGroups(detail.summary) : []);
   function cells(data: Rule) {
     const provider = options?.providers.find(p => p.id === data.providerId);
-    const source = provider ?? detail?.summary.source;
+    const source = provider ?? (detail?.summary.source.id === data.providerId ? detail.summary.source : undefined);
     return [
       data.name,
-      source ? source.displayName + " · " + source.id : data.providerId,
+      source && source.displayName !== source.id ? source.displayName + " · " + source.id : data.providerId,
       conditionText(data, provider?.directoryGroups ?? detail?.directoryGroups ?? []),
       data.targets.map(target => [groupName(groups, target.groupId), target.exclusiveSet].filter(Boolean).join(" · ")).join("\n"),
       data.excludedUserIds.map(id => {
@@ -143,13 +152,20 @@ export function RuleComparison({ detail, options, rule, previous, members, local
   }
   const before = previous && cells(previous);
   const labels = ["name", "source", "if", "assign", "exclude"];
-  return <div className="igTable">
+  const current = cells(rule);
+  if (variant === "candidate") return <dl className="igRuleFacts">
+    {current.map((value, index) => index !== 0 && <div key={labels[index]}>
+      <dt>{t("identityGroups." + labels[index])}</dt>
+      <dd>{value}</dd>
+    </div>)}
+  </dl>;
+  return <div className="igTable igRuleComparison">
     <table>
       <thead><tr><th aria-label={t("identityGroups.field")} />
         {before && <th>{t(local ? "identityGroups.latest" : "identityGroups.published")}</th>}
         <th>{t(local ? "identityGroups.local" : "identityGroups.savedContent")}</th>
       </tr></thead>
-      <tbody>{cells(rule).map((value, index) => <tr key={labels[index]}>
+      <tbody>{current.map((value, index) => variant === "changes" && before?.[index] === value ? null : <tr key={labels[index]}>
         <th scope="row">{t("identityGroups." + labels[index])}</th>
         {before && <td>{before[index]}</td>}
         <td>{before && before[index] !== value ? <strong>{value}</strong> : value}</td>

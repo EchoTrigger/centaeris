@@ -3,27 +3,29 @@ import { useBeforeUnload, useBlocker } from "react-router";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { useTranslation } from "../i18n";
 import { type Context, useEditorData, useMembers, usePreview, useWrite } from "./IdentityGroupApi";
-import { Assignments, Conditions } from "./IdentityGroupFields";
+import { Assignments, Conditions, RuleSelect } from "./IdentityGroupFields";
 import { type Draft, type RuleDetails, type RuleOptions, candidate, draft } from "./IdentityGroupRules";
 import { RuleTest } from "./IdentityGroupTest";
 import { Conflicts, ErrorNotice, RuleComparison } from "./IdentityGroupViews";
+import "./IdentityRuleForm.css";
 
 type Props = {
-  context: Context; initial: RuleOptions; detail?: RuleDetails; exclude?: string;
+  context: Context; initial: RuleOptions; initialTarget?: string; detail?: RuleDetails; exclude?: string;
   cancel: () => void; saved: (id: string) => void;
 };
 
-export function RuleEditor({ context, initial, detail, exclude, cancel, saved }: Props) {
+export function RuleEditor({ context, initial, initialTarget, detail, exclude, cancel, saved }: Props) {
   const { t } = useTranslation();
   const [options, setOptions] = useState(initial);
   const [live, setLive] = useState(detail);
-  const [form, setForm] = useState(() => {
-    const initialDraft = draft(detail?.candidate);
-    if (exclude && !initialDraft.excludedUserIds.includes(exclude)) {
-      initialDraft.excludedUserIds = [...initialDraft.excludedUserIds, exclude];
-    }
-    return initialDraft;
+  const target = !detail && initial.targets.find(item => item.id === initialTarget);
+  const [baseline] = useState(() => {
+    const value = draft(detail?.candidate);
+    if (target && !target.manualCount) value.targets = [{ groupId: target.id, exclusiveSet: target.exclusiveSet }];
+    return value;
   });
+  const [form, setForm] = useState(() => exclude && !baseline.excludedUserIds.includes(exclude)
+    ? { ...baseline, excludedUserIds: [...baseline.excludedUserIds, exclude] } : baseline);
   const [source, setSource] = useState<string>();
   const [comparing, setComparing] = useState(false);
   const [load, setLoad] = useState(false);
@@ -36,8 +38,11 @@ export function RuleEditor({ context, initial, detail, exclude, cancel, saved }:
   const ruleId = detail?.summary.ruleId;
   const provider = options.providers.find(p => p.id === form.providerId);
   const rule = candidate(form);
+  const unavailable = !detail && initialTarget && !baseline.targets.length
+    ? target && target.manualCount ? "manual_members" : "unavailable"
+    : undefined;
   const write = useWrite(context);
-  const dirty = JSON.stringify(form) !== JSON.stringify(draft(detail?.candidate));
+  const dirty = JSON.stringify(form) !== JSON.stringify(baseline);
   const blocker = useBlocker(() => (dirty || write.busy) && !complete.current);
   useBeforeUnload(event => {
     if (!complete.current && (dirty || write.busy)) event.preventDefault();
@@ -72,7 +77,7 @@ export function RuleEditor({ context, initial, detail, exclude, cancel, saved }:
     const field = fields.reverse().find(element => element.dataset.path &&
       (element.dataset.path === invalid || invalid.startsWith(element.dataset.path + ".")));
     const control = field?.matches("input, select") ? field
-      : field?.querySelector<HTMLElement>('input:not(:disabled), select, [contenteditable="true"]');
+      : field?.querySelector<HTMLElement>('input:not(:disabled, [type=radio]), select:not(:disabled), [contenteditable="true"]');
     if (!control) {
       if (write.error) saveButton.current?.focus();
       return;
@@ -131,24 +136,24 @@ export function RuleEditor({ context, initial, detail, exclude, cancel, saved }:
           onChange={event => update({ name: [...event.target.value].slice(0, 100).join("") })} />
         <label htmlFor="igProvider">{t("identityGroups.source")}</label>
         <div>
-          <select id="igProvider" required data-path="rule.providerId" value={form.providerId} disabled={live && !live.canChangeProvider}
+          <RuleSelect id="igProvider" required data-path="rule.providerId" value={form.providerId} disabled={live && !live.canChangeProvider}
             onChange={event => form.providerId ? setSource(event.target.value) : changeSource(event.target.value)}>
             <option disabled value="">{t("identityGroups.select")}</option>
             {form.providerId && !provider && <option disabled value={form.providerId}>{form.providerId} · {t("identityGroups.unavailable")}</option>}
             {options.providers.map(option => <option key={option.id} value={option.id}>{option.displayName}</option>)}
-          </select>
+          </RuleSelect>
           {(!options.providers.length || form.providerId && !provider) && <p>{t("identityGroups.noSources")}</p>}
         </div>
       </div>
       {provider && <Conditions draft={form} provider={provider} update={update} expressionError={expressionError} />}
-      <Assignments draft={form} options={options} members={members.data} loadMembers={() => setLoad(true)} update={update} />
+      <Assignments draft={form} options={options} unavailable={!form.targets.length ? unavailable : undefined} members={members.data} loadMembers={() => setLoad(true)} update={update} />
       <ErrorNotice error={members.error} retry={members.reload} />
-      {provider && <RuleTest key={sourceGeneration + form.mode} context={context} options={options}
+      {provider && <RuleTest key={sourceGeneration} context={context} options={options}
         rule={rule} draft={form} generation={generation} ruleId={ruleId} members={members.data}
         loadMembers={() => setLoad(true)} enabled={ready} />}
     </fieldset>
     <div aria-live="polite">
-      {preview.loading && t("identityGroups.checking")}
+      {preview.loading && <small className="igFormChecking">{t("identityGroups.checking")}</small>}
       <Conflicts groups={options.targets} preview={preview.data} />
       {!comparing && !expressionError && <ErrorNotice error={error} retry={!write.error ? preview.reload : undefined} compare={() => setComparing(true)} compareRef={compareButton} />}
       {comparing && <div className="igStack">

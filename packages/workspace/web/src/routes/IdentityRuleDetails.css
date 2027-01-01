@@ -1,0 +1,98 @@
+.igListLabel { display: none; }
+.ig .igList th:nth-child(2) { width: 21%; }
+.ig .igList thead th:nth-child(4) { width: 17%; }
+.ig .igList tbody tr:hover { background: var(--surface-hover); }
+.ig .igList td:last-child button { border: 0; background: transparent; }
+.ig .igList td:last-child button:hover { background: var(--surface-variant); }
+
+.themeConfirmDialog.shWorkspaceDialog.igRuleDialog {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 36px);
+  min-width: 0;
+  border: 0;
+  border-radius: 12px;
+  padding: 20px 24px;
+}
+.igRuleDialog > header { flex: none; align-items: center; }
+.igRuleDialog > header h2 { font-weight: 600; }
+:is(.igRuleDialog, .igActionDialog) > header > div {
+  max-height: 30dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.igRuleBody { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.igRuleBody .igSection { border-bottom: 0; padding-bottom: 4px; }
+.igRuleBody :is(button, input, summary):focus-visible { outline-offset: -1px; }
+.igRuleMeta, .igRuleMeta .igStatus, .igRuleExclude {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+.igRuleMeta, .igRuleExclude { justify-content: space-between; }
+.igRuleMeta button.igName { font-weight: 400; color: var(--process-text); }
+.igRuleBody .igNotice { margin-block: 6px; }
+.igRuleBody .igRuleFacts {
+  padding-block: 12px;
+  margin-top: 8px;
+  border-block: 1px solid var(--outline-variant);
+}
+.igRuleFacts > div { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 12px; padding-block: 5px; }
+.igRuleFacts dt { color: var(--process-text); }
+.igRuleFacts dd { white-space: pre-wrap; }
+.igRuleFacts + .igImpact { border-top: none; }
+.igRuleExclude { margin-top: 12px; }
+.igRuleExclude p { flex: 1 1 220px; margin: 0; }
+.igRuleComparison table { table-layout: fixed; }
+.igRuleComparison th:first-child { width: min(110px, 24%); }
+.igRuleComparison :is(th,td) { vertical-align: top; }
+.igRuleComparison tr:last-child :is(th,td) { border-bottom: none; }
+.igRuleDialog > footer:not(:empty) {
+  flex: none;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--outline-variant);
+}
+.igRuleDialog > footer button:not(.isPrimary) { border: 1px solid var(--outline-variant); }
+.igRuleDialog > footer button:hover:not(.isPrimary) { background: var(--surface-hover); }
+.igRetention { padding-bottom: 10px; }
+
+@container (max-width: 575px) {
+  .ig table.igList { min-width: 0; }
+  .igList thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .igList tbody { display: block; }
+  .igList tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto) 32px;
+    align-items: center;
+    gap: 4px 10px;
+    padding-block: 10px;
+    border-bottom: 1px solid var(--outline-variant);
+  }
+  .igList tbody :is(th, td) { border-bottom: 0; padding: 0; }
+  .igList tbody td:nth-child(4) { grid-area: 1 / 2; }
+  .igList tbody td:last-child { grid-area: 1 / 3; }
+  .igList tbody td:nth-child(2), .igList tbody td:nth-child(3) {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: minmax(0, 27%) minmax(0, 1fr);
+    gap: 8px;
+  }
+  .igListLabel { display: inline; color: var(--process-text); }
+}
+@container (max-width: 440px) {
+  .igRuleFacts > div { grid-template-columns: minmax(0, 27%) minmax(0, 1fr); gap: 8px; }
+  .igRuleComparison :is(th,td) { padding: 8px 4px; }
+}
+@media (max-width: 480px), (max-height: 440px) {
+  .themeConfirmDialog.shWorkspaceDialog.igRuleDialog { padding: 14px 17px; }
+  .igRuleDialog > footer:not(:empty) { padding-top: 8px; margin-top: 8px; }
+  .igRuleDialog > footer button { padding-inline: 8px; }
+}

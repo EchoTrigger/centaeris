@@ -2,10 +2,10 @@ import { ChevronRight } from "lucide-react";
 import { useState } from "react";
 import { WorkspaceDialog } from "../components/WorkspaceDialog";
 import { useTranslation } from "../i18n";
-import { type Context, useDetails, useMembers, useMissing, usePreview, useWrite } from "./IdentityGroupApi";
+import { type Context, useDetails, useMembers, useMissing, usePreview, useTestOptions, useWrite } from "./IdentityGroupApi";
 import type { Impact as MembershipImpact } from "./IdentityGroupContract";
 import { type Action, type GroupRules, type Item, ruleGroups } from "./IdentityGroupRules";
-import { Conflicts, ErrorNotice, Expiry, RuleComparison } from "./IdentityGroupViews";
+import { Conflicts, ErrorNotice, Expiry, RuleChanges } from "./IdentityGroupViews";
 
 export function actions(item: Item) {
   return item.availableActions.flatMap<Action>(intent =>
@@ -46,6 +46,10 @@ function Impact({ impact, intent, unpublished, retention }: {
         </dd>
       </div>;
     })}</dl>}
+    {!!retention?.count && <div className="igRetention">
+      {t("identityGroups.kept", { total: retention.count })}
+      <Expiry retention={retention} />
+    </div>}
     <details className="igImpact">
       <summary><ChevronRight aria-hidden="true" />{t("identityGroups.details")}</summary>
       <div>
@@ -55,7 +59,6 @@ function Impact({ impact, intent, unpublished, retention }: {
           : t("identityGroups.membersChanged", { members: effectiveMembersChanged })}
         {intent === "activate" && pending !== null && (groups.length > 1 || !pending) &&
           <p>{t("identityGroups.pending", { total: pending })}</p>}
-        {retention && <Expiry retention={retention} />}
         {!!distribution?.reissued && <p>{t("identityGroups.reassigned", { total: distribution.reissued })}</p>}
         <dl>
           {reasons.map(({ id, name, details }) => <div key={id}>
@@ -81,16 +84,21 @@ export function ActionDialog({ context, revision, action, item, group, name, onC
     ? { intent: "delete", ruleId: action.ruleId, revision, removeAssignments }
     : action.intent === "changeExclusiveSet" ? { ...action, revision } : { intent: action.intent, ruleId: action.ruleId, revision }, 0, item);
   const detail = useDetails(context, intent === "activate" && item?.publication === "changed" ? item.ruleId : undefined);
+  const options = useTestOptions(context, revision, intent === "activate");
+  const targets = options.data && new Map(options.data.targets.map(group => [group.id, group]));
+  const takeover = item?.candidateTargets.filter(group => targets?.get(group.id)?.managed === false) ?? [];
   const exclusions = detail.data?.candidate.excludedUserIds.length || detail.data?.published?.excludedUserIds.length;
   const members = useMembers(context, Boolean(exclusions));
   const write = useWrite(context);
-  const stale = detail.data && (detail.data.revision !== revision || !detail.data.summary.availableActions.includes("activate"));
-  const error = write.error ?? preview.error ?? detail.error ?? members.error ?? (stale ? { message: t("identityGroups.changed"), stale: true } : undefined);
+  const stale = (detail.data && (detail.data.revision !== revision || !detail.data.summary.availableActions.includes("activate")))
+    || (targets && item?.candidateTargets.some(group => !targets.has(group.id)));
+  const error = write.error ?? preview.error ?? detail.error ?? members.error ?? options.error ?? (stale ? { message: t("identityGroups.changed"), stale: true } : undefined);
   useMissing(error, refresh);
   const result = preview.data?.kind === "impact" ? preview.data : undefined;
   const unpublished = intent === "revoke" && item?.publication === "changed" && result
     ? item.candidateTargets.filter(target => !result.impact.groups.some(row => row.groupId === target.id)) : [];
-  const ready = result && !detail.loading && !detail.error && !members.loading && !members.error && !error?.stale;
+  const loading = preview.loading || detail.loading || members.loading || options.loading;
+  const ready = result && !loading && !detail.error && !members.error && !options.error && !error?.stale;
   async function apply() {
     if (!ready || !result || write.busy) return;
     if (await write.submit({ action, preview: result, removeAssignments })) onDone();
@@ -99,6 +107,7 @@ export function ActionDialog({ context, revision, action, item, group, name, onC
     if (error?.stale) refresh();
     else if (detail.error) detail.reload();
     else if (members.error) members.reload();
+    else if (options.error) options.reload();
     else preview.reload();
   }
   const revoke = intent === "revoke";
@@ -116,13 +125,15 @@ export function ActionDialog({ context, revision, action, item, group, name, onC
         {group?.exclusiveSet || t("identityGroups.none")}
         <ChevronRight aria-hidden="true" />{action.exclusiveSet || t("identityGroups.none")}
       </strong>}
-      {detail.data && !stale && <RuleComparison detail={detail.data} previous={detail.data.published}
-        rule={detail.data.candidate} members={members.data} />}
       <div aria-live="polite">
-        {(preview.loading || detail.loading || members.loading) && <p>{t("identityGroups.checking")}</p>}
+        {loading && <p>{t("identityGroups.checking")}</p>}
+        {result && !error?.stale && takeover.length > 0 && <p>{t("identityGroups.takeover", {
+          groups: takeover.map(group => group.name).join(t("identityGroups.separator")),
+        })}</p>}
         <Conflicts groups={item ? ruleGroups(item) : group ? [group] : []} preview={preview.data} />
         {result && !error?.stale && <Impact impact={result.impact} retention={result.retention} intent={intent} unpublished={unpublished} />}
       </div>
+      {detail.data && !error?.stale && <RuleChanges detail={detail.data} members={members.data} />}
       <ErrorNotice error={error} retry={write.error && !write.error.stale ? undefined : retry} />
     </div>
     <footer>

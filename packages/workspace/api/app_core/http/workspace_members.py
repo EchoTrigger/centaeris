@@ -10,7 +10,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Exists, OuterRef
+from django.db.models import Count, Exists, OuterRef
 from django.utils import timezone
 from ninja import Router, Status
 from pydantic import Field, field_validator
@@ -334,6 +334,7 @@ def delete_workspace_group(request, workspace_id: str, group_id: str):
     "/workspaces/{workspace_id}/groups/{group_id}/members",
     auth=session_auth,
     response={200: WorkspaceGroupMembersEnvelope} | COMMON_ERROR_RESPONSES,
+    exclude_none=True,
 )
 def list_workspace_group_members(request, workspace_id: str, group_id: str):
     membership = workspace_membership_for(
@@ -349,14 +350,15 @@ def list_workspace_group_members(request, workspace_id: str, group_id: str):
     ).first()
     if group is None:
         return Status(404, {"error": "workspace_group_not_found"})
-    if group.kind == "all_members":
-        members = membership.workspace.memberships
-    elif hasattr(group, "identity_group"):
-        matches = active_group_matches(workspace_id).filter(rule__target_id=group.pk)
-        members = membership.workspace.memberships.filter(pk__in=matches.values("verification__membership_id"))
-    else:
-        members = group.members
+    managed = group.kind == "custom" and hasattr(group, "identity_group")
+    members = membership.workspace.memberships if managed or group.kind == "all_members" else group.members
     members = members.select_related("user").order_by("created_at", "id")
+    if managed:
+        matches = active_group_matches(workspace_id).filter(rule__target_id=group.pk)
+        members = members.filter(identitygroupverification__matches__in=matches).annotate(
+            source_count=Count("identitygroupverification__matches__rule__definition_id", distinct=True),
+        )
+        return {"members": [{**_serialize_member(item), "sourceCount": item.source_count} for item in members]}
     return {"members": [_serialize_member(item) for item in members]}
 
 

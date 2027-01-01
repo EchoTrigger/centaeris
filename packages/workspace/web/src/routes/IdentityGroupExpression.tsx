@@ -1,7 +1,11 @@
 import { autocompletion, completeFromList, completionKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { bracketMatching, syntaxHighlighting } from "@codemirror/language";
+import { StateEffect } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
-import { useEffect, useEffectEvent, useId, useRef } from "react";
+import { classHighlighter } from "@lezer/highlight";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
+import { loadCodePreviewLanguage } from "../chat/loadCodePreviewLanguage.mjs";
 import { useTranslation } from "../i18n";
 
 const functions = ["size", "startsWith", "endsWith", "contains", "matches"];
@@ -14,6 +18,7 @@ export default function Expression({ expression, attributes, update, error }: {
   const label = t("identityGroups.expression");
   const errorId = useId();
   const message = error ?? ([...expression].length > 2048 ? t("identityGroups.invalidExpression") : "");
+  const [unavailable, setUnavailable] = useState(false);
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView>(null);
   const current = useEffectEvent(() => expression);
@@ -24,7 +29,8 @@ export default function Expression({ expression, attributes, update, error }: {
       parent: host.current,
       doc: current(),
       extensions: [
-        EditorView.lineWrapping, history(), EditorView.contentAttributes.of({ "aria-label": label, "aria-errormessage": errorId }),
+        EditorView.lineWrapping, history(), bracketMatching(), syntaxHighlighting(classHighlighter),
+        EditorView.contentAttributes.of({ "aria-label": label, "aria-errormessage": errorId }),
         autocompletion({ override: [completeFromList([
           ...attributes.map(field => ({ label: access(field), type: "property" })),
           ...functions.map(name => ({ label: name, type: "function" })),
@@ -34,8 +40,21 @@ export default function Expression({ expression, attributes, update, error }: {
       ],
     });
     view.current = editor;
+    // Only color the common expression tokens. Completions use the provider's
+    // allowlist and the server is the only authority on CEL syntax.
+    loadCodePreviewLanguage("javascript").then(({ language }) => {
+      if (view.current !== editor) return;
+      editor.dispatch({ effects: StateEffect.appendConfig.of(language) });
+      setUnavailable(false);
+    }).catch(() => {
+      if (view.current === editor) setUnavailable(true);
+    });
     return () => { editor.destroy(); view.current = null; };
   }, [attributes, label, errorId]);
+
+  useEffect(() => {
+    view.current?.contentDOM.setAttribute("aria-invalid", String(Boolean(message)));
+  }, [message]);
 
   function insert(field: string) {
     const editor = view.current;
@@ -45,12 +64,12 @@ export default function Expression({ expression, attributes, update, error }: {
   }
 
   return <div className="igStack" data-path="rule.condition.expression">
-    <div className="igInline">
+    <div className="igInline igInsert">
       <span>{t("identityGroups.insert")}</span>
       {attributes.map(field => <button key={field} type="button" onClick={() => insert(field)}>{field}</button>)}
     </div>
     <div ref={host} className="igExpression" />
     {message && <span id={errorId} className="igError" role="alert">{message}</span>}
-    <small>{t("identityGroups.functions")} · {functions.join(", ")}</small>
+    {unavailable && <small role="status">{t("codePreview.syntaxHighlightingUnavailable")}</small>}
   </div>;
 }

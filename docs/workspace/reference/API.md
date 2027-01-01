@@ -193,6 +193,7 @@ require an owner or administrator session. Send a CSRF token with every
 | `GET /identity-groups/options` | Returns `revision`, `providers` with allowed attributes and directory groups, `targets`, and `limits`. |
 | `POST /identity-groups/rules/search` | Searches candidate conditions. Accepts `{revision, query}` and returns `{revision, ruleIds}`. Keep expression text in the request body. |
 | `GET /identity-groups/groups/{groupId}/rules` | Returns the group, its actions and rule links, `effectiveCount`, `conflictCount`, and `conflicts` at a given `revision`. |
+| `GET /groups/{groupId}/members` | Returns the current members. Only automatically managed groups include `sourceCount` for each member, counting distinct rules that currently grant membership. |
 | `GET /identity-groups/groups/{groupId}/members/{membershipId}/rules` | Returns `revision`, `groupId`, `membershipId`, `userId`, and the current `sources` with their expiry times and exclusion status. |
 | `POST /identity-groups/preview` | Validates a candidate, tests one observation, or calculates the effect of an action without changing membership. |
 | `POST /identity-groups/rules` | Saves a new inactive candidate. Returns HTTP 201. |

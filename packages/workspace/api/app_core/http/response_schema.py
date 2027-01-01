@@ -76,8 +76,12 @@ class WorkspaceGroupsEnvelope(StrictSchema):
     groups: list[WorkspaceGroupResponse]
 
 
+class WorkspaceGroupMemberListItem(WorkspaceMemberResponse):
+    source_count: int | None = Field(default=None, ge=1)
+
+
 class WorkspaceGroupMembersEnvelope(StrictSchema):
-    members: list[WorkspaceMemberResponse]
+    members: list[WorkspaceGroupMemberListItem]
 
 
 class WorkspaceOwnershipTransferredResponse(StrictSchema):

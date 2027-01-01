@@ -1,0 +1,107 @@
+.igEditor {
+  max-width: var(--settings-form-width);
+  margin-inline: auto;
+}
+.igEditor > h2 { margin-block: 4px 8px; }
+.igEditor .igSection { padding-block: 16px; }
+.igEditor .igCondition label { color: var(--process-text); font-size: 12px; }
+@media (pointer: fine) {
+  .igEditor .igCondition :is(select, input) { font-size: 13px; }
+}
+.igFormChecking { padding-top: 6px; }
+
+.igSelect { display: block; position: relative; min-width: 0; }
+.ig .igSelect > select { appearance: none; padding-inline-end: 30px; }
+.igSelect > svg {
+  position: absolute;
+  pointer-events: none;
+  top: calc(50% - 7px);
+  inset-inline-end: 9px;
+  color: var(--process-text);
+}
+
+.igChoice {
+  display: flex;
+  gap: 3px;
+  flex-wrap: wrap;
+}
+.igChoice label {
+  display: flex;
+  align-items: center;
+  position: relative;
+  cursor: pointer;
+  min-height: var(--control-height-compact);
+  padding-inline: 10px;
+  border-radius: var(--control-radius);
+  color: var(--process-text);
+}
+.igChoice input { position: absolute; opacity: 0; }
+.igChoice label:hover { background: var(--surface-hover); }
+.igChoice label:has(:checked) {
+  background: var(--surface-variant);
+  color: var(--on-surface);
+  font-weight: 500;
+  box-shadow: 0 0 0 1px var(--outline-variant);
+}
+.igChoice label:has(:focus-visible), .igInitialSet summary:focus-visible {
+  outline: 2px solid var(--outline);
+  outline-offset: 2px;
+}
+
+.igTarget { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.igInitialSet { min-width: 0; max-width: 100%; }
+.igInitialSet summary {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  list-style: none;
+  cursor: pointer;
+  color: var(--process-text);
+  font-size: 12px;
+  min-height: var(--control-height-compact);
+}
+.igInitialSet summary::-webkit-details-marker { display: none; }
+.igInitialSet[open] summary svg { transform: rotate(90deg); }
+.igInitialSet[open] summary strong { display: none; }
+.igInitialSet[open] { order: 1; flex-basis: 100%; }
+.igInitialSet small { margin-top: 4px; }
+.igInitialSet strong { color: var(--on-surface); font-weight: 500; }
+.ig .igInsert button { font-family: var(--font-mono); font-size: 12px; min-height: 27px; }
+.igInsert > span { font-size: 12px; color: var(--process-text); }
+.igExpression {
+  --ig-string: #166534;
+  --ig-number: #9a3412;
+  --ig-keyword: #075985;
+}
+:root[data-theme="dark"] .igExpression {
+  --ig-string: #a1d4a0;
+  --ig-number: #e5b67e;
+  --ig-keyword: #8ac5fa;
+}
+.igExpression :is(.tok-string, .tok-string2) { color: var(--ig-string); }
+.igExpression :is(.tok-number, .tok-bool, .tok-null) { color: var(--ig-number); }
+.igExpression :is(.tok-keyword, .tok-operator, .tok-propertyName) { color: var(--ig-keyword); }
+.igExpression .tok-comment { color: var(--process-text); }
+.igTrialFeedback:empty { display: none; }
+.igTrialFeedback .igResult { display: grid; gap: 5px; }
+.igTrialFeedback .igResult strong { font-weight: 500; }
+.igTrialFeedback .igResult p { color: var(--on-surface); }
+
+@container (max-width: 500px) {
+  .igEditor .igCondition { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .igEditor .igCondition > button { margin-top: 0; justify-self: end; }
+  .igEditor .igCondition > p, .igEditor .igValues:has(button) { grid-column: 1 / -1; }
+  .igTrial .igSample > span:first-child { min-width: 0; }
+}
+@container (max-width: 365px) {
+  .igEditor .igCondition { grid-template-columns: minmax(0, 1fr); }
+  .igChoice label { padding-inline: 8px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .igInitialSet summary svg { transition: transform .15s ease; }
+}
+@media (forced-colors: active) {
+  .igChoice label:has(:checked) { border: 1px solid Highlight; }
+}

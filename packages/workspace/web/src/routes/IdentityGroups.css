@@ -11,7 +11,7 @@
 .ig small, .ig p { font-size: 12px; color: var(--process-text); }
 .ig small { display: block; }
 .ig svg { width: 15px; height: 15px; flex-shrink: 0; }
-.ig button, .igRoster button {
+.ig button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -23,12 +23,12 @@
   border-radius: var(--control-radius);
   overflow-wrap: anywhere;
 }
-.ig button:not(.shPrimaryButton), .igRoster button {
+.ig button:not(.shPrimaryButton) {
   background: var(--surface-color);
   border: 1px solid var(--outline-variant);
   color: var(--on-surface);
 }
-.ig button:not(.shPrimaryButton):hover:enabled, .igRoster button:hover { background: var(--surface-variant); }
+.ig button:not(.shPrimaryButton):hover:enabled { background: var(--surface-variant); }
 .ig button.igName { padding: 0; border: 0; font-weight: 500; text-align: start; justify-content: start; background: transparent; }
 .ig button.igName:hover:enabled { background: transparent; text-decoration: underline; }
 .ig button.igChip { background: var(--surface-variant); border: 0; }
@@ -197,19 +197,90 @@
   .igAction { margin-top: 8px; }
   .igDeltas > div { padding-block: 8px; }
 }
-.igManaged { padding-top: 10px; }
-.igManaged > .igStack { margin-top: 14px; }
-.igRoster {
+.shWorkspaceGroupDetail .igGroupHeading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  column-gap: 12px;
+}
+.shWorkspaceGroupDetail .igGroupHeading p { font-size: 12px; }
+.shWorkspaceGroupDetail .groupSections { max-width: 100%; overflow-x: auto; vertical-align: top; }
+.shWorkspaceGroupDetail .groupSections > button { flex: none; }
+.shWorkspaceGroupDetail .igGroupBack { display: none; }
+.igSystemMember { display: flex; gap: 10px; min-height: 52px; align-items: center; overflow-wrap: anywhere; }
+.igSystemMember + .igSystemMember { border-top: 1px solid var(--outline-variant); }
+.igSystemMember > span:last-child { display: grid; gap: 2px; }
+.igLinkedRows {
   display: grid;
-  grid-template-columns: 18px 32px minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  margin-top: 12px;
+  text-align: start;
+  font-size: 13px;
+}
+.igLinkedRows > button {
+  position: relative;
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+  min-height: 58px;
+  padding-block: 10px;
   align-items: center;
-  gap: 10px;
-  min-height: 56px;
+  color: var(--on-surface);
+  text-align: start;
   overflow-wrap: anywhere;
 }
-.igRoster + .igRoster { border-top: 1px solid var(--outline-variant); }
-.igRoster > span:nth-child(3) { display: grid; gap: 2px; }
-.igRoster button { font-size: 12px; }
+.igLinkedRows > button + button { border-top: 1px solid var(--outline-variant); }
+.igLinkedRows > button:is(:hover,:focus-visible) { color: var(--primary-color); }
+.igLinkedRows > button:is(:hover,:focus-visible) > svg { color: inherit; transform: translateX(2px); }
+.igLinkedRows > button > span:not(.shWorkspaceMemberAvatar, .igLinkedState, .igSourceCount) {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+}
+.igLinkedRows .shWorkspaceMemberAvatar { flex: none; margin-inline-end: 6px; background: var(--surface-input); }
+.igLinkedRows small, .igSourceCount, .igLinkedState {
+  color: var(--process-text);
+  font-size: 12px;
+  font-weight: 400;
+}
+.igLinkedRows small { display: flex; gap: 4px 10px; flex-wrap: wrap; margin-top: 3px; }
+.igLinkedRows > button > svg { flex: none; width: 14px; height: 14px; color: var(--muted); }
+.igSourceCount, .igLinkedState { max-width: 47%; }
+.igLinkedState { display: inline-flex; align-items: center; gap: 6px; }
+.igLinkedState::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--outline); flex: none; }
+.igLinkedState[data-state="active"]::before { background: var(--success); }
+.igLinkedState[data-state="pendingPublication"]::before { display: none; }
+.igConflictLink, .igAddLinked {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  min-height: 36px;
+  margin-top: 8px;
+  padding-inline: 4px;
+  color: var(--process-text);
+  border-radius: var(--control-radius);
+}
+.igConflictLink svg, .igAddLinked svg { width: 15px; height: 15px; }
+.igConflictLink svg:first-child { color: var(--warning, currentColor); }
+.igConflictLink:hover, .igAddLinked:hover { background-color: var(--surface-hover); color: var(--on-surface); }
+.igRelated > p { font-size: 13px; color: var(--process-text); }
+.igRelated .igLinkedRows { margin-top: 6px; }
+.igRelated .igExclusive { margin-top: 14px; }
+.igRelated .igExclusive label { flex: 1; min-width: min(100%, 200px); white-space: nowrap; }
+.igLinkedRows + p, .igDialog > p { font-size: 13px; color: var(--process-text); }
+@media (prefers-reduced-motion: no-preference) {
+  .igLinkedRows > button > svg { transition: transform .15s ease; }
+}
+@media (max-width: 760px) {
+  .shWorkspaceGroupLayout.igGroupChosen > aside, .shWorkspaceGroupLayout:not(.igGroupChosen) > .shWorkspaceGroupDetail { display: none; }
+  .shWorkspaceGroupDetail .igGroupBack { display: inline-flex; align-items: center; gap: 3px; margin-bottom: 10px; font-size: 13px; color: var(--process-text); }
+  .igGroupBack svg { width: 15px; }
+  .shWorkspaceGroupDetail .igGroupHeading { flex-direction: column; }
+  .shWorkspaceGroupDetail > header { flex-wrap: wrap; }
+  .shWorkspaceGroupDetail .groupSections > button { padding-inline: 8px; }
+  .igLinkedRows > button { min-height: 54px; }
+}
 @container (max-width: 610px) {
   .igSection { grid-template-columns: minmax(0, 1fr); gap: 8px; padding-block: 14px; }
   .igSample { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }

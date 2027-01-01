@@ -134,9 +134,9 @@ test("an unrelated member result may never be shown as a sample", async () => {
 
 test("a mismatched member source cannot authorize an exclusion", async () => {
   const { user, write } = await setup("", { memberRules: { ...memberRules, userId: "1234" } });
-  await user.click(await screen.findByRole("button", { name: "从规则排除" }));
+  await user.click(await screen.findByRole("button", { name: /Lee.*查看来源/ }));
   await screen.findByText(/配置或影响范围已变化/);
-  expect(screen.queryByRole("button", { name: /Short ID · Campus/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Short ID.*Campus/ })).toBeNull();
   expect(write).not.toHaveBeenCalled();
 });
 

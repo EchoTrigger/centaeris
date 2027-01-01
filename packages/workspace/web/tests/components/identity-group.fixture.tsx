@@ -24,7 +24,7 @@ const view = "?tab=rules&ruleId=" + ruleId;
 
 type Scenario = {
   rules?: Item[]; candidate?: Rule; groupRules?: GroupRules; memberRules?: MemberRules; options?: RuleOptions;
-  detail?: RuleDetails; index?: RuleIndex;
+  detail?: RuleDetails; index?: RuleIndex; groupMembers?: (typeof member & { sourceCount?: number })[];
 };
 
 async function setup(query = "?tab=rules", data: Scenario = {}, role = "admin", language = "zh-CN", roster = [member]) {
@@ -76,6 +76,7 @@ async function setup(query = "?tab=rules", data: Scenario = {}, role = "admin", 
   vi.mocked(apiJson).mockImplementation(async path => {
     if (path.endsWith("/groups")) return { groups: (data.options ?? options).targets.map(g =>
       ({ id: g.id, name: g.name, kind: "custom", identityManaged: g.managed })) };
+    if (path.endsWith("/groups/g1/members")) return { members: data.groupMembers ?? roster };
     if (path.endsWith("/members")) return { members: roster };
     if (path === "/api/workspaces") return { workspaces: [] };
     throw new Error(path);

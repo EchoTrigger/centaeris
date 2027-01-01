@@ -14,10 +14,60 @@ import {
 vi.mock("../../src/api", async original => ({ ...await original<typeof import("../../src/api")>(), apiJson: vi.fn(), apiResponse: vi.fn() }));
 afterEach(() => { cleanup(); vi.resetAllMocks(); vi.restoreAllMocks(); });
 
+test("a managed group lists only effective members and fetches multiple sources on demand", async () => {
+  const second = { ...member, displayName: "Other", userId: "58", membershipId: "m2" };
+  const { user, source, write, router } = await setup("?groupId=g1&section=members", {
+    groupMembers: [{ ...member, sourceCount: 2 }],
+    memberRules: { ...memberRules, sources: [contribution, { ...contribution, ruleId: otherId, name: "Directory" }] },
+  }, "admin", "zh-CN", [member, second]);
+  const row = await screen.findByRole("button", { name: /Lee.*2 个来源/ });
+  expect(screen.queryByText("Other")).toBeNull();
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  expect(source).not.toHaveBeenCalled();
+  await user.click(row);
+  const panel = await screen.findByRole("dialog", { name: "Lee 的来源" });
+  await within(panel).findByText("Directory");
+  expect(source).toHaveBeenCalledTimes(1);
+  expect(router.state.location.search).not.toContain("Lee");
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(write).not.toHaveBeenCalled();
+});
+
+test("blocked members remain outside the roster and pending targets open the shared rule detail", async () => {
+  const { user, write, router } = await setup("?groupId=g1", {
+    groupMembers: [],
+    groupRules: { ...groupRules, effectiveCount: 0, conflictCount: 1,
+      conflicts: [{ group, rules: [{ ruleId, name: item.name }] }],
+      links: [{ kind: "rule", summary: item, relations: ["candidateTarget"], retained: item.retained }],
+    },
+  });
+  await user.click(await screen.findByRole("button", { name: "1 人冲突" }));
+  expect(screen.queryByText("Lee")).toBeNull();
+  await screen.findByRole("dialog", { name: "分组冲突" });
+  await user.keyboard("{Escape}");
+  await user.click(await screen.findByRole("tab", { name: "关联规则" }));
+  await user.click(await screen.findByRole("button", { name: /Short ID.*待发布/ }));
+  await screen.findByRole("dialog", { name: item.name });
+  await user.click(button("返回关联规则"));
+  await screen.findByText("待发布");
+  expect(router.state.location.search).toContain("section=rules");
+  expect(write).not.toHaveBeenCalled();
+});
+
+test("an invalid group deep link cannot silently select another writable group", async () => {
+  const { write } = await setup("?groupId=removed&section=rules");
+  await screen.findByRole("alert");
+  expect(screen.queryByRole("tab", { name: "关联规则" })).toBeNull();
+  expect(screen.queryByText("Lee")).toBeNull();
+  expect(write).not.toHaveBeenCalled();
+});
+
 test("managed group rosters remain read-only and manual groups keep their controls", async () => {
   const { user } = await setup("");
   await screen.findByText("Lee");
-  expect(screen.getByRole<HTMLInputElement>("checkbox").disabled).toBe(true);
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  expect(screen.queryByText("互斥集")).toBeNull();
   expect(screen.queryByRole("button", { name: "删除 Target" })).toBeNull();
   await user.click(screen.getByText("Manual"));
   expect((await screen.findByRole<HTMLInputElement>("checkbox")).disabled).toBe(false);
@@ -25,7 +75,7 @@ test("managed group rosters remain read-only and manual groups keep their contro
 });
 
 test("new drafts use typed values, omit samples from saves, ignore double submission and remain inactive", async () => {
-  const { user, read, check, write } = await setup("", { rules: [] });
+  const { user, read, choices, check, write } = await setup("", { rules: [] });
   await user.click(screen.getByRole("link", { name: "规则" }));
   await user.click(await screen.findByRole("button", { name: "添加规则" }));
   await user.type(await screen.findByRole("textbox", { name: "名称" }), "Short ID");
@@ -51,6 +101,7 @@ test("new drafts use typed values, omit samples from saves, ignore double submis
   await screen.findByText("模拟 · 条件未命中");
   expect(check).toHaveBeenLastCalledWith(expect.objectContaining({ observation: { kind: "sample", sampleAttributes: { user: "000000011" } } }), expect.anything());
   read.mockResolvedValue({ ...index, revision: next });
+  choices.mockResolvedValue({ ...options, revision: next });
   await user.dblClick(button("保存"));
   await screen.findByText("已保存，尚未启用");
   expect(document.activeElement).toBe(button("Short ID"));
@@ -240,6 +291,10 @@ test("publication identifies newly excluded members and preserves their stable I
   await user.click(await screen.findByRole("button", { name: "操作 · Short ID" }));
   await user.click(await screen.findByRole("menuitem", { name: "启用" }));
   const modal = await screen.findByRole("dialog");
+  const disclosure = await within(modal).findByText("查看发布差异");
+  expect(disclosure.closest("details")?.open).toBe(false);
+  await user.click(disclosure);
+  expect(disclosure.closest("details")?.open).toBe(true);
   await within(modal).findByText("Lee · " + member.userId);
   expect(dialogButton("确认").disabled).toBe(false);
 });
@@ -247,20 +302,23 @@ test("publication identifies newly excluded members and preserves their stable I
 test("an exclusion limit is checked before suggesting deactivation, including after navigation", async () => {
   const full = { ...memberRules, sources: [{ ...contribution, exclusionStatus: "limitReached" as const }] };
   const first = await setup("", { rules: [active], memberRules: full });
-  await first.user.click(await screen.findByRole("button", { name: "从规则排除" }));
-  const choice = await screen.findByRole<HTMLButtonElement>("button", { name: /Short ID · Campus/ });
-  expect(choice.disabled).toBe(true);
-  expect(choice.textContent).toContain("已排除 100 人");
+  await first.user.click(await screen.findByRole("button", { name: /Lee.*查看来源/ }));
+  const choice = await screen.findByRole<HTMLButtonElement>("button", { name: /Short ID.*Campus/ });
+  await first.user.click(choice);
+  await screen.findByText(/已排除 100 人/);
+  expect(screen.queryByRole("button", { name: "从此规则排除" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "停用" })).toBeNull();
   expect(first.write).not.toHaveBeenCalled();
   cleanup();
 
   const { user, source, write } = await setup("", { rules: [active] });
-  await user.click(await screen.findByRole("button", { name: "从规则排除" }));
-  const available = await screen.findByRole("button", { name: /Short ID · Campus/ });
+  await user.click(await screen.findByRole("button", { name: /Lee.*查看来源/ }));
+  const available = await screen.findByRole("button", { name: /Short ID.*Campus/ });
   source.mockResolvedValueOnce(full);
   await user.click(available);
   await screen.findByText(/已排除 100 人/);
-  expect(screen.queryByRole("button", { name: "停用" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "从此规则排除" })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "停用" })).toBeNull();
   expect(write).not.toHaveBeenCalled();
 });
 
@@ -282,10 +340,10 @@ test("members who share a name and lack email can be distinguished and selected 
 
 test("excluding from a managed roster goes through the contributing rule and explicit activation", async () => {
   const { user, read, detail, source, write, check } = await setup("", { rules: [active] });
-  await user.click(await screen.findByRole("button", { name: "从规则排除" }));
-  const choice = await screen.findByRole("button", { name: /Short ID · Campus/ });
+  await user.click(await screen.findByRole("button", { name: /Lee.*查看来源/ }));
+  const choice = await screen.findByRole("button", { name: /Short ID.*Campus/ });
   await user.click(choice);
-  await user.click(await screen.findByRole("button", { name: "停用" }));
+  await user.click(await screen.findByRole("button", { name: "从此规则排除" }));
   await screen.findByRole("dialog", { name: "停用" });
   const inactive: Item = { ...active, state: "inactive", availableActions: item.availableActions,
     retained: { count: 1, earliest: member.createdAt, latest: member.createdAt } };
@@ -299,9 +357,12 @@ test("excluding from a managed roster goes through the contributing rule and exp
   expect(check.mock.lastCall?.[0].rule).toEqual(excluded);
   const pending: Item = { ...inactive, publication: "changed" };
   read.mockResolvedValue({ ...index, rules: [pending] });
+  source.mockResolvedValue({ ...memberRules, sources: [{ ...contribution, state: "inactive", exclusionStatus: "excluded" }] });
   detail.mockResolvedValue({ ...details, summary: pending, candidate: excluded, canChangeProvider: false, published: rule });
   await user.click(button("保存"));
   await screen.findByText("已保存，尚未启用");
+  await screen.findByText("有待启用的改动");
+  expect(screen.queryByRole("button", { name: "从此规则排除" })).toBeNull();
   expect(write.mock.calls.map(([url]) => url)).toEqual([endpoint + "/rules/" + ruleId + "/deactivate", endpoint + "/rules/" + ruleId]);
   await user.click(button("启用"));
   await screen.findByRole("dialog", { name: "启用" });
@@ -314,7 +375,8 @@ test("exclusive-set changes and early revocation of deleted rules are separate c
     kind: "deletedRetention", ruleId: otherId, name: "Legacy", availableActions: ["revoke"],
     retained: { count: 1, earliest: member.createdAt, latest: member.createdAt },
   }] } });
-  await screen.findByText("已删除规则保留的分配");
+  await user.click(await screen.findByRole("tab", { name: "关联规则" }));
+  await screen.findByText("Legacy");
   await user.clear(input("互斥集"));
   await user.type(input("互斥集"), "revised");
   await user.click(button("更改互斥集"));
@@ -323,7 +385,8 @@ test("exclusive-set changes and early revocation of deleted rules are separate c
   await user.click(dialogButton("确认"));
   expect(write.mock.lastCall).toEqual([endpoint + "/groups/g1/exclusive-set", "PUT",
     { revision, confirmation: "confirm-changeExclusiveSet", exclusiveSet: "revised", requestId: expect.any(String) }]);
-  await user.click(await screen.findByRole("button", { name: "撤销已有分配" }));
+  await user.click(await screen.findByRole("button", { name: /Legacy/ }));
+  await user.click(dialogButton("预览撤销"));
   const dialog = await screen.findByRole("dialog", { name: "撤销「Legacy」的全部分配" });
   expect(within(dialog).queryByRole("button", { name: "撤销已有分配" })).toBeNull();
   expect(check.mock.lastCall?.[0]).toEqual({ revision, intent: "revoke", ruleId: otherId });
@@ -485,7 +548,9 @@ test("revocation distinguishes real membership changes from rule assignments and
   expect(scope.getByText("教学服务")).toBeTruthy();
   expect(scope.getByText("尚未发布，不受影响")).toBeTruthy();
   await user.keyboard("{Escape}");
-  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "撤销「短编号核验」的全部分配" })).toBeNull();
+  await screen.findByRole("dialog", { name: "短编号核验" });
+  await waitFor(() => expect(document.activeElement).toBe(button("撤销已有分配")));
   expect(write).not.toHaveBeenCalled();
 });
 
@@ -526,7 +591,8 @@ test("an action replay refreshes only for the original request and never renders
   const { requestId } = write.mock.lastCall?.[2];
   write.mockResolvedValueOnce({ ...archived, requestId });
   await user.click(dialogButton("确认"));
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await screen.findByRole("dialog", { name: item.name });
+  expect(screen.queryByRole("dialog", { name: "启用" })).toBeNull();
   expect(write.mock.lastCall?.[2].requestId).toBe(requestId);
   expect(detail).toHaveBeenCalledTimes(2);
   expect(screen.queryByText(/新增 8 份分配/)).toBeNull();
@@ -552,5 +618,20 @@ test("dismissed menu actions and discarded edits return focus to the originating
   await user.click(await screen.findByRole("button", { name: "编辑规则" }));
   await user.click(await screen.findByRole("button", { name: "取消" }));
   await waitFor(() => expect(document.activeElement).toBe(button("编辑规则")));
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(document.activeElement).toBe(button(item.name)));
+  expect(write).not.toHaveBeenCalled();
+});
+
+test("activation identifies targets that become managed, with a separate safe confirmation", async () => {
+  const { user, write } = await setup(view, { options: {
+    ...options, targets: [{ ...group, managed: false, exclusiveSet: "", restrictedCount: 0 }],
+  } });
+  await user.click(await screen.findByRole("button", { name: "启用" }));
+  const modal = await screen.findByRole("dialog", { name: "启用" });
+  await within(modal).findByText(/Target.*不能再手工修改成员/);
+  expect(document.activeElement).toBe(dialogButton("取消"));
+  await user.keyboard("{Enter}");
+  await screen.findByRole("dialog", { name: item.name });
   expect(write).not.toHaveBeenCalled();
 });
