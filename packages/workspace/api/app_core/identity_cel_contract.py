@@ -35,11 +35,12 @@ class CelBatch:
     allowed: frozenset[str]
     revision: str
     invalid: frozenset[str] = field(default_factory=frozenset)
+    stored: bool = False
 
     _part_ends: tuple[int, ...] = field(init=False)
 
     @classmethod
-    def from_identity(cls, rules, principal: VerifiedIdentity, source: IdentitySource):
+    def from_identity(cls, rules, principal: VerifiedIdentity, source: IdentitySource, *, stored=False):
         if principal.provider_id != source.provider_id:
             raise CelInvalid(_INVALID)
         try:
@@ -50,7 +51,7 @@ class CelBatch:
         except ValueError:
             raise CelInvalid(_INVALID) from None
         return cls(snapshot, principal.attributes, source.allowed_attributes,
-                   source.revision, principal.invalid_attributes)
+                   source.revision, principal.invalid_attributes, stored=stored)
 
     def parts(self):
         """Keep each submission bounded without truncating a large set of valid rules."""
@@ -60,7 +61,7 @@ class CelBatch:
             start = end
 
     def __post_init__(self):
-        if (type(self.rules) is not tuple or not 1 <= len(self.rules) <= 512
+        if (type(self.stored) is not bool or type(self.rules) is not tuple or not 1 <= len(self.rules) <= 512
                 or type(self.attributes) is not tuple or len(self.attributes) > 32
                 or type(self.allowed) is not frozenset or len(self.allowed) > 32
                 or type(self.invalid) is not frozenset or not self.invalid <= self.allowed

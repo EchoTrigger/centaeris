@@ -8,6 +8,7 @@ from django.utils import timezone
 
 from .assets import store_bytes
 from .identity import register_provider
+from .identity_group_fixtures import create_group_rule
 from .models import (
     ExternalIdentity, IdentityAuditEvent, IdentityGroup, IdentityGroupMatch, IdentityGroupPause,
     IdentityGroupRule, IdentityGroupVerification, Source, SourceAudience, SourceGrant, SourceObject,
@@ -45,7 +46,7 @@ class IdentityGroupLoginTests(ProvisioningFlow, TestCase):
     def restricted(self, category):
         group = self.group(category)
         target = IdentityGroup.objects.create(group=group, exclusive_set="category")
-        IdentityGroupRule.objects.create(
+        create_group_rule(
             target=target, provider_id="campus",
             conditions={"match": "all", "conditions": [
                 {"attribute": "org.types", "operator": "contains", "values": [category]},
@@ -212,7 +213,7 @@ class IdentityGroupLoginTests(ProvisioningFlow, TestCase):
             provider_fingerprint=partner.fingerprint, subject=ExternalIdentity.objects.get().subject,
         )
         staff_rule = IdentityGroupRule.objects.get(target_id=self.staff.pk)
-        IdentityGroupRule.objects.create(target=staff_rule.target, provider_id="partner", conditions=staff_rule.conditions)
+        create_group_rule(target=staff_rule.target, provider_id="partner", conditions=staff_rule.policy.conditions)
         self.server.claims = {"org": {"types": ["staff"]}}
         guest = Client(enforce_csrf_checks=True)
         with patch.object(self.server, "redirect_uri", ORIGIN + "/api/sso/partner/callback"):
@@ -233,9 +234,9 @@ class IdentityGroupLoginTests(ProvisioningFlow, TestCase):
         other = Workspace.objects.create(name="Other", createdBy=self.user)
         member = WorkspaceMembership.objects.create(workspace=other, user=self.member().user, role="member")
         group = WorkspaceGroup.objects.create(workspace=other, createdBy=self.user, name="Other students", kind="custom")
-        IdentityGroupRule.objects.create(
+        create_group_rule(
             target=IdentityGroup.objects.create(group=group), provider_id="campus",
-            conditions=IdentityGroupRule.objects.get(target_id=self.student.pk).conditions,
+            conditions=IdentityGroupRule.objects.get(target_id=self.student.pk).policy.conditions,
         )
         self.assertEqual(self.visible(self.sign_in()), {"student"})
         self.assertFalse(IdentityGroupVerification.objects.filter(membership=member).exists())
@@ -253,15 +254,15 @@ class IdentityGroupLoginTests(ProvisioningFlow, TestCase):
     def test_rule_changes_require_replacement_and_invalidate_previous_matches(self):
         browser = self.sign_in()
         rule = IdentityGroupRule.objects.get(target_id=self.student.pk)
-        original = rule.conditions
-        rule.conditions = IdentityGroupRule.objects.get(target_id=self.staff.pk).conditions
+        original = rule.policy.conditions
+        rule.policy = IdentityGroupRule.objects.get(target_id=self.staff.pk).policy
         with self.assertRaisesMessage(ValueError, "identity_group_rule_immutable"):
             rule.save()
         with self.assertRaisesMessage(ValueError, "identity_group_rule_immutable"):
-            IdentityGroupRule.objects.filter(pk=rule.pk).update(conditions=rule.conditions)
+            IdentityGroupRule.objects.filter(pk=rule.pk).update(policy=rule.policy)
         with self.assertRaisesMessage(ValueError, "identity_group_rule_immutable"):
             IdentityGroupRule.objects.bulk_create(
-                [rule], update_conflicts=True, unique_fields=["id"], update_fields=["conditions"],
+                [rule], update_conflicts=True, unique_fields=["id"], update_fields=["policy"],
             )
         other = IdentityGroup.objects.create(group=self.group("project"))
         with self.assertRaisesMessage(ValueError, "identity_group_rule_immutable"):
@@ -270,7 +271,7 @@ class IdentityGroupLoginTests(ProvisioningFlow, TestCase):
         self.assertEqual(rule.target_id, self.student.pk)
         self.assertEqual(self.visible(browser), {"student"})
         rule.delete()
-        IdentityGroupRule.objects.create(target_id=self.student.pk, provider_id="campus", conditions=original)
+        create_group_rule(target=self.student.identity_group, provider_id="campus", conditions=original)
         self.assertEqual(self.visible(browser), set())
         self.sign_in()
         self.assertEqual(self.visible(browser), {"student"})

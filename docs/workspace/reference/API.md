@@ -187,30 +187,58 @@ owner or administrator session and send a CSRF token with each write.
 
 | Method and path | Result |
 |---|---|
-| `GET /identity-groups` | Returns `revision`, available `providers` with their allowed `attributes`, custom `groups` with `manualCount`, and current `rules`. |
-| `POST /identity-groups/preview` | Checks `{revision, rules}` and returns `affectedGroupIds` and `conflicts` without changing membership. |
-| `PUT /identity-groups` | Rechecks and saves the full rule list. Returns the updated editor data. |
+| `GET /identity-groups` | Returns `revision`, available `providers`, target `groups` and the saved `rules` with their status and allowed actions. |
+| `POST /identity-groups/preview` | Evaluates a condition against one sample or verified directory member. Returns `result` without changing membership. |
+| `POST /identity-groups/rules` | Creates an inactive rule. Returns 201 and `{id}`. |
+| `PUT /identity-groups/rules/{ruleId}` | Replaces an inactive rule. Returns 200 and `{id}`. |
+| `POST /identity-groups/rules/{ruleId}/activate` | Enables the saved rule and refreshes eligible directory assignments. Returns 204. |
+| `POST /identity-groups/rules/{ruleId}/deactivate` | Stops new matches and renewals. Returns 204. |
+| `DELETE /identity-groups/rules/{ruleId}?revision=…` | Removes the inactive rule and its matches. Returns 204. |
 | `PATCH /members/{membershipId}/identity-groups` | Sets and returns `{identityGroupsPaused}`. The existing member management hierarchy applies. |
 | `GET /sources/{sourceId}/audience` | Returns `revision`, eligible `groups`, and selected `groupIds`. |
 | `PUT /sources/{sourceId}/audience` | Saves `{revision, groupIds}` and returns the updated audience. An empty list removes the restriction. |
 
-Each rule names a `providerId`, a `groupId`, an `exclusiveSet` (empty for
-independent groups), a `match` mode (`all` or `any`) and 1–16 `conditions`.
-A condition names an allowed `attribute`, an `operator` and a `values` list.
-Use one value for `equals` or array `contains`, up to 64 distinct values for
-`in`, and an empty list for `exists`. Use one rule per group and provider.
-Groups with manual members cannot become automatic groups. A group needs
-the same exclusive set across providers. Preview and save reject identical
-conditions for different groups in the same set and provider. Audit events
-`identity_group_matched` and `identity_group_unmatched` record rule matches.
-Effective access also depends on other matches and membership status.
+Create and update send `revision`, `name`, `providerId`, `condition`,
+`targets` and `excludedUserIds`. Activation and deactivation send only
+`revision`. Get the current revision after a write. Only workspace members
+can be excluded. Exclusion applies to every target of this rule.
 
-Group list entries include `identityManaged`. Managed groups expose a read-only
-roster. Changing a rule clears its previous matches. The next successful
-sign-in evaluates the new rule. Conflicting matches in the same exclusive
-set grant neither group. When the workspace has managed groups, member list
-entries include `identityGroupsPaused`. Pausing blocks automatic access
-across sessions and preserves manual memberships.
+| Condition kind | Fields |
+|---|---|
+| `basic` | `match` is `all` or `any`. Each of the 1–16 `conditions` specifies an allowed `attribute`, an `operator` and `values`. Use one value for `equals` or array `contains`, up to 64 distinct values for `in` and an empty list for `exists`. |
+| `cel` | `expression` must return a boolean and refer to allowed string attributes with literal keys. Missing or invalid referenced values cannot match. |
+| `directory` | `directoryGroupId` identifies a group in the provider's managed directory. |
+
+For example, preview a length check with synthetic input.
+
+```json
+{
+  "providerId": "campus",
+  "condition": {"kind": "cel", "expression": "size(attributes[\"user\"]) <= 8"},
+  "attributes": {"user": "00123456"}
+}
+```
+
+Attribute previews take `providerId`, `condition` and `attributes`. Directory
+previews take `userId` instead of `attributes`. The result is `matched`,
+`notMatched` or, if there is no verified directory binding, `unknown`.
+Preview does not assign anyone to a group or establish an identity.
+
+Each of the 1–100 targets specifies `groupId` and `exclusiveSet`. Use an
+empty set name for independent groups. A group with manual members cannot
+become automatic. Each group allows one rule per provider and must share
+the same exclusive set across providers. Conflicting matches in one set
+grant neither group. A managed group exposes a read-only roster.
+
+An active rule must be deactivated before editing or deleting it.
+Deactivation leaves existing matches until the next relevant verification,
+directory reconciliation or expiry. Other access checks still apply.
+Saving a new condition or provider clears the old matches. Removing a target
+or excluding a user clears only the affected matches. Renaming alone keeps
+the matches. Reactivating an attribute rule needs a fresh sign-in or an
+authorized profile update to create new matches. Independent grants survive.
+Member-level pause blocks automatic access across sessions and preserves
+manual memberships.
 
 A restricted library requires a matching group grant. Selecting an audience
 does not create a grant. Owners and workspace administrators retain control.

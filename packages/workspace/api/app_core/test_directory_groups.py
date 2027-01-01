@@ -15,7 +15,9 @@ from jsonschema import Draft202012Validator
 from .effective_groups import effective_group_ids
 from .identity import register_provider
 from .identity_contract import VerifiedIdentity
-from .identity_groups import active_group_matches, reconcile_identity_groups, refresh_directory_groups
+from .identity_groups import (
+    active_group_matches, prepare_identity_groups, reconcile_identity_groups, refresh_directory_groups,
+)
 from .identity_provisioning import subject_digest
 from .migration_testing import isolated_migration_database
 from .models import (
@@ -60,8 +62,11 @@ class DirectoryGroupFixture(BrowserFlow):
             connection=DirectoryConnection.objects.create(provider_id="outside", managed=True), display_name="Private",
         )
         self.group = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Readers")
-        self.rule = {"groupId": self.group.pk, "providerId": "main", "exclusiveSet": "",
-                     "directoryGroupId": str(self.team.pk)}
+        self.rule = {
+            "name": "Readers", "providerId": "main",
+            "condition": {"kind": "directory", "directoryGroupId": str(self.team.pk)},
+            "targets": [{"groupId": self.group.pk, "exclusiveSet": ""}], "excludedUserIds": [],
+        }
         reader = get_user_model().objects.create_user(username="reader")
         self.member = WorkspaceMembership.objects.create(workspace=self.workspace, user=reader, role="member")
         self.identity = ExternalIdentity.objects.create(
@@ -72,6 +77,7 @@ class DirectoryGroupFixture(BrowserFlow):
             identity=self.identity, linked_user_id=reader.pk, subject_digest=subject_digest("main", self.identity.subject),
         )
         self.team.members.add(self.person)
+        self.sample = {"providerId": "main", "condition": self.rule["condition"], "userId": str(reader.pk)}
 
     def local_browser(self):
         reader = self.member.user
@@ -81,29 +87,49 @@ class DirectoryGroupFixture(BrowserFlow):
         local.force_login(reader)
         return local
 
-    @transaction.atomic
+    def observe(self, identity, principal, directory_user=None):
+        attempt = SsoAuthorizationAttempt()
+        prepared = prepare_identity_groups(self.provider, principal, identity)
+        with transaction.atomic():
+            reconcile_identity_groups(identity, self.provider, self.registration, principal, attempt,
+                                      directory_user=directory_user, prepared=prepared)
+
     def verify(self, *attributes):
         principal = VerifiedIdentity("main", self.identity.subject, "", frozenset({"login"}), attributes=attributes,
                                      directory_id=self.person.external_id)
-        reconcile_identity_groups(self.identity, self.provider, self.registration, principal, SsoAuthorizationAttempt(),
-                                  directory_user=self.person)
+        self.observe(self.identity, principal, self.person)
 
-    def request(self, method="get", payload=None, *, status=200, browser=None, csrf=True):
+    def request(self, method="get", suffix="", payload=None, *, rule_id=None, status=200, browser=None, csrf=True):
         client = browser or self.browser
-        path = "/identity-groups" + ("/preview" if method == "post" else "")
+        path = "/identity-groups" + suffix
+        url = self.prefix + path.format(rule_id=rule_id)
         headers = {"HTTP_X_CSRFTOKEN": client.get("/api/csrf").json()["csrfToken"]} if csrf else {}
-        response = getattr(client, method)(self.prefix + path, payload, content_type="application/json", **headers)
+        if method == "delete":
+            response = client.delete(url + "?revision=" + payload["revision"], **headers)
+        else:
+            response = getattr(client, method)(url, payload, content_type="application/json", **headers)
         self.assertEqual(response.status_code, status, response.content)
         responses = self.schema["paths"]["/api/workspaces/{workspace_id}" + path][method]["responses"]
         definition = next(value for key, value in responses.items() if str(key) == str(status))
+        if status == 204:
+            self.assertEqual(response.content, b"")
+            return
         schema = definition["content"]["application/json"]["schema"]
         Draft202012Validator({**schema, "components": self.schema["components"]}).validate(response.json())
         self.assertNotIn(b"directory-name", response.content)
         self.assertNotIn(b"Private", response.content)
         return response.json()
 
-    def update(self, *rules):
-        return {"revision": self.request()["revision"], "rules": list(rules)}
+    def revision(self):
+        return {"revision": self.request()["revision"]}
+
+    def transition(self, rule_id, action):
+        self.request("post", "/rules/{rule_id}/" + action, self.revision(), rule_id=rule_id, status=204)
+
+    def install_rule(self, fields=None):
+        saved = self.request("post", "/rules", self.revision() | (fields or self.rule), status=201)
+        self.transition(saved["id"], "activate")
+        return saved["id"]
 
     def assert_groups(self, *expected, issued=None):
         matches = active_group_matches(self.workspace.pk, issued_at=issued).filter(verification__membership=self.member)
@@ -122,19 +148,25 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
             "id": "main", "displayName": "main", "attributes": [],
             "directoryGroups": [{"id": str(self.team.pk), "name": "Readers"}],
         }])
+        self.assertEqual(self.request("post", "/preview", self.sample), {"result": "unknown"})
         self.verify()
-        payload = self.update(self.rule)
-        self.assertEqual(self.request("post", payload), {"affectedGroupIds": [self.group.pk], "conflicts": []})
+        self.assertEqual(self.request("post", "/preview", self.sample), {"result": "matched"})
         self.assert_groups()
-        saved = self.request("put", payload)
-        self.assertEqual(saved["rules"], [self.rule])
+        rule_id = self.request("post", "/rules", self.revision() | self.rule, status=201)["id"]
+        self.assert_groups()
+        self.transition(rule_id, "activate")
+        saved = self.request()
+        self.assertEqual(saved["rules"], [self.rule | {
+            "id": rule_id, "status": "active", "actions": ["view", "deactivate"],
+        }])
         self.assert_groups(self.group.pk)
         self.assertFalse(self.group.members.exists())
         self.team.display_name = "New name"
         self.team.save()
-        self.request("put", {"revision": saved["revision"], "rules": []}, status=409)
+        self.request("post", "/rules/{rule_id}/deactivate", {"revision": saved["revision"]},
+                     rule_id=rule_id, status=409)
         renamed = self.request()
-        self.assertEqual(renamed["rules"], [self.rule])
+        self.assertEqual(renamed["rules"], saved["rules"])
         self.assertEqual(renamed["providers"][0]["directoryGroups"][0]["name"], "New name")
         self.assert_groups(self.group.pk)
         self.team.deleted_at = timezone.now()
@@ -145,50 +177,77 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         refresh_directory_groups(self.directory, {self.person.pk})
         self.verify()
         self.assert_groups()
-        self.assertEqual(self.request("put", self.update(self.rule))["rules"], [self.rule])
-        self.request("put", self.update({**self.rule, "directoryGroupId": str(same_name.pk)}))
+        self.assertEqual(self.request()["rules"], saved["rules"])
+        self.transition(rule_id, "deactivate")
+        replacement = self.revision() | self.rule | {
+            "condition": {"kind": "directory", "directoryGroupId": str(same_name.pk)},
+        }
+        self.request("put", "/rules/{rule_id}", replacement, rule_id=rule_id)
+        self.assert_groups()
+        self.transition(rule_id, "activate")
         self.assert_groups(self.group.pk)
+
+    def test_preview_and_scim_reconciliation_respect_the_verified_binding_and_pause(self):
+        self.verify()
+        rule_id = self.install_rule()
+        self.assert_groups(self.group.pk)
+        self.transition(rule_id, "deactivate")
+        self.assert_groups(self.group.pk)
+        refresh_directory_groups(self.directory, {self.person.pk})
+        self.assert_groups()
+        self.assertEqual(self.request("post", "/preview", self.sample), {"result": "matched"})
+        self.team.members.remove(self.person)
+        self.assertEqual(self.request("post", "/preview", self.sample), {"result": "notMatched"})
+        self.team.members.add(self.person)
+        refresh_directory_groups(self.directory, {self.person.pk})
+        self.assert_groups()
+        self.transition(rule_id, "activate")
+        self.assert_groups(self.group.pk)
+        IdentityGroupVerification.objects.update(expires_at=timezone.now())
+        self.assertEqual(self.request("post", "/preview", self.sample), {"result": "unknown"})
+        self.assert_groups()
 
     def test_one_directory_group_cannot_fill_two_slots_in_an_exclusive_set(self):
         other = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Writers")
-        rule = {**self.rule, "exclusiveSet": "category"}
-        payload = self.update(rule, {**rule, "groupId": other.pk})
-        self.assertCountEqual(self.request("post", payload)["conflicts"], [
-            {"groupId": group.pk, "reason": "exclusive_set"} for group in (self.group, other)
-        ])
-        self.request("put", payload, status=409)
+        payload = self.revision() | self.rule | {
+            "targets": [{"groupId": group.pk, "exclusiveSet": "category"} for group in (self.group, other)],
+        }
+        conflict = self.request("post", "/rules", payload, status=409)
+        self.assertEqual(conflict, {"error": "identity_group_exclusive_set", "groupId": other.pk})
         self.assertEqual(self.request()["rules"], [])
-        payload["rules"][1]["exclusiveSet"] = ""
-        self.request("put", payload)
+        payload["targets"][1]["exclusiveSet"] = ""
+        self.request("post", "/rules", payload, status=201)
 
     def test_forbidden_provider_mixed_rule_unauthorized_and_unknown_fields(self):
-        payload = self.update(self.rule)
-        self.request("put", payload, status=403, csrf=False)
+        payload = self.revision() | self.rule
+        self.request("post", "/rules", payload, status=403, csrf=False)
         client = Client(enforce_csrf_checks=True)
         client.force_login(self.member.user)
         self.request(browser=client, status=404)
-        self.request("put", payload, browser=client, status=404)
+        self.request("post", "/rules", payload, browser=client, status=404)
+        self.request("post", "/preview", self.sample, browser=client, status=404)
+        self.request("post", "/preview", self.sample | {"attributes": {}}, status=400)
         for changes in [{"directory_group_id": str(self.team.pk)}, {"directoryGroupId": "not-an-id"}, {
             "match": "all", "conditions": [{"attribute": "role", "operator": "exists", "values": []}],
         }]:
-            self.request("put", self.update({**self.rule, **changes}), status=400)
+            self.request("post", "/rules", payload | {"condition": self.rule["condition"] | changes}, status=400)
         for provider in ["main", "outside"]:
-            invalid = self.update({**self.rule, "providerId": provider, "directoryGroupId": str(self.other.pk)})
-            self.assertEqual(self.request("post", invalid)["conflicts"],
-                             [{"groupId": self.group.pk, "reason": "attribute_unavailable"}])
-            self.request("put", invalid, status=409)
+            invalid = {"providerId": provider, "condition": {"kind": "directory", "directoryGroupId": str(self.other.pk)}}
+            error = self.request("post", "/preview", self.sample | invalid, status=409)
+            self.assertEqual(error["error"], "identity_group_attribute_unavailable")
+            self.request("post", "/rules", payload | invalid, status=409)
         self.assertFalse(IdentityGroupRule.objects.exists())
 
     def test_registration_only_and_profile_observations_cannot_grant_directory_groups(self):
         self.directory.managed = False
         self.directory.save()
         self.assertEqual(self.request()["providers"], [])
-        self.request("put", self.update(self.rule), status=409)
+        self.request("post", "/rules", self.revision() | self.rule, status=409)
         self.directory.managed = True
         self.directory.save()
-        self.request("put", self.update(self.rule))
+        self.install_rule()
         principal = VerifiedIdentity("main", self.identity.subject, "", frozenset())
-        reconcile_identity_groups(self.identity, self.provider, self.registration, principal, SsoAuthorizationAttempt())
+        self.observe(self.identity, principal)
         refresh_directory_groups(self.directory)
         self.assert_groups()
         self.verify()
@@ -211,9 +270,14 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         self.registration.active_revision = self.provider.revision
         self.registration.save()
         staff = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Staff")
-        profile = {"groupId": staff.pk, "providerId": "main", "exclusiveSet": "", "match": "all",
-                   "conditions": [{"attribute": "role", "operator": "equals", "values": ["staff"]}]}
-        self.request("put", self.update(self.rule, profile))
+        profile = {
+            "name": "Staff", "providerId": "main", "targets": [{"groupId": staff.pk, "exclusiveSet": ""}],
+            "condition": {"kind": "basic", "match": "all",
+                          "conditions": [{"attribute": "role", "operator": "equals", "values": ["staff"]}]},
+            "excludedUserIds": [],
+        }
+        directory_id = self.install_rule()
+        profile_id = self.install_rule(profile)
         self.verify(("role", "staff"))
         self.assert_groups(staff.pk, self.group.pk)
         issued = timezone.now()
@@ -231,7 +295,11 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         self.verify()
         self.assert_groups(self.group.pk)
         self.assert_groups(issued=issued)
-        self.request("put", self.update({**self.rule, "exclusiveSet": "role"}, {**profile, "exclusiveSet": "role"}))
+        for rule_id, fields in [(directory_id, self.rule), (profile_id, profile)]:
+            self.transition(rule_id, "deactivate")
+            fields["targets"][0]["exclusiveSet"] = "role"
+            self.request("put", "/rules/{rule_id}", self.revision() | fields, rule_id=rule_id)
+            self.transition(rule_id, "activate")
         self.verify(("role", "staff"))
         self.assert_groups()
         self.team.members.remove(self.person)
@@ -239,7 +307,7 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         self.assert_groups(staff.pk)
 
     def test_unlinking_and_switching_subjects_preserves_only_independent_authority(self):
-        self.request("put", self.update(self.rule))
+        self.install_rule()
         self.verify()
         reader = self.member.user
         manual = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Manual")
@@ -268,19 +336,21 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         self.assertEqual(set(effective_group_ids(self.workspace.pk, members)), {manual.pk, self.group.pk})
 
     def test_removing_a_mapping_and_recreating_it_does_not_restore_old_authority(self):
-        self.request("put", self.update(self.rule))
+        rule_id = self.install_rule()
         self.verify()
         issued = timezone.now()
-        self.request("put", self.update())
+        self.transition(rule_id, "deactivate")
+        self.assert_groups(self.group.pk)
+        self.request("delete", "/rules/{rule_id}", self.revision(), rule_id=rule_id, status=204)
         self.assert_groups()
-        self.request("put", self.update(self.rule))
+        self.install_rule()
         self.assert_groups(self.group.pk)
         self.assert_groups(issued=issued)
         self.verify()
         self.assert_groups(issued=issued)
 
     def test_only_the_selected_user_changes_in_a_large_group(self):
-        self.request("put", self.update(self.rule))
+        self.install_rule()
         self.verify()
         owner = ExternalIdentity.objects.create(
             user=self.user, provider_id="main", provider_fingerprint=self.provider.fingerprint, subject="owner",
@@ -295,8 +365,7 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         refresh_directory_groups(self.directory, {item.pk for item in [assigned, *unlinked]})
         self.assertEqual(IdentityGroupMatch.objects.count(), 1)
         login = VerifiedIdentity("main", owner.subject, "", frozenset({"login"}), directory_id=assigned.external_id)
-        reconcile_identity_groups(owner, self.provider, self.registration, login, SsoAuthorizationAttempt(),
-                                  directory_user=assigned)
+        self.observe(owner, login, assigned)
         self.assertEqual(IdentityGroupMatch.objects.count(), 2)
         issued = timezone.now()
         self.team.members.remove(assigned)
@@ -306,7 +375,7 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         self.assertEqual(WorkspaceMembership.objects.count(), 2)
 
     def test_mutable_authority_is_rechecked_even_before_reconciliation(self):
-        self.request("put", self.update(self.rule))
+        self.install_rule()
         self.verify()
         self.assert_groups(self.group.pk)
         for row, change in [
@@ -329,7 +398,7 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         self.assertTrue(IdentityGroupMatch.objects.exists())
 
     def test_restricted_library_retains_mapping_and_loses_access_on_removal(self):
-        self.request("put", self.update(self.rule))
+        rule_id = self.install_rule()
         self.verify()
         source = Source.objects.create(
             workspace=self.workspace, sourceType="fileTree", createdBy=self.user, name="Library", status="ready",
@@ -340,9 +409,10 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         pause = IdentityGroupPause.objects.create(workspace=self.workspace, user=self.member.user)
         self.assertFalse(can_select_shared_sources(self.member, (source.pk,)))
         pause.delete()
-        self.assertEqual(self.request("post", self.update())["conflicts"],
-                         [{"groupId": self.group.pk, "reason": "restricted_source"}])
-        self.request("put", self.update(), status=409)
+        self.transition(rule_id, "deactivate")
+        denied = self.request("delete", "/rules/{rule_id}", self.revision(), rule_id=rule_id, status=409)
+        self.assertEqual(denied, {"error": "identity_group_restricted_source", "groupId": self.group.pk})
+        self.transition(rule_id, "activate")
         self.assertTrue(can_select_shared_sources(self.member, (source.pk,)))
         self.team.members.remove(self.person)
         refresh_directory_groups(self.directory, {self.person.pk})
@@ -353,7 +423,7 @@ class DirectoryGroupConcurrencyTests(DirectoryGroupFixture, TransactionTestCase)
     serialized_rollback = True
 
     def check_removal(self, *, grant):
-        self.request("put", self.update(self.rule))
+        self.install_rule()
         if grant:
             self.team.members.remove(self.person)
         self.verify()
@@ -402,7 +472,7 @@ class DirectoryGroupConcurrencyTests(DirectoryGroupFixture, TransactionTestCase)
         self.assert_groups()
 
     def check_unlink(self, *, remove):
-        self.request("put", self.update(self.rule))
+        self.install_rule()
         self.verify()
         local = self.local_browser()
         path = self.prefix + f"/members/{self.member.pk}"
@@ -494,4 +564,25 @@ class DirectoryViewMigrationTests(TransactionTestCase):
             check_view(now)
             with self.assertRaises(IrreversibleError):
                 MigrationExecutor(db).migrate(previous)
+            check_view(now)
+
+            # Upgrade both kinds of pre-editor rules, including a deleted directory group.
+            apps = MigrationExecutor(db).migrate([("app_core", "0116_chat_child_retry_attempt")]).apps
+            directory = records("DirectoryConnection").create(provider_id=provider.pk, managed=True)
+            old_group = records("DirectoryGroup").create(connection=directory, display_name="Research", deleted_at=now)
+            target = records("WorkspaceGroup").create(workspace_id=workspace.pk, createdBy_id=owner.pk, name="Research")
+            mapping = records("IdentityGroupRule").create(
+                provider_id=provider.pk, target=records("IdentityGroup").create(group=target, exclusive_set="roles"),
+                directory_group=old_group, conditions={},
+            )
+            apps = MigrationExecutor(db).migrate([("app_core", "0118_share_group_conditions")]).apps
+            self.assertEqual(records("IdentityGroupPolicy").filter(workspace_id=workspace.pk, enabled=True).count(), 2)
+            restored = records("IdentityGroupRule").get(pk=rule.pk)
+            self.assertEqual(restored.policy.conditions, rule.conditions)
+            self.assertEqual(restored.policy.name, "campus · Staff")
+            self.assertEqual(restored.matches.get().verification.expires_at, verified.expires_at)
+            directory_rule = records("IdentityGroupRule").get(pk=mapping.pk)
+            self.assertEqual(directory_rule.directory_group_id, old_group.pk)
+            self.assertEqual(directory_rule.target.exclusive_set, "roles")
+            self.assertFalse(directory_rule.matches.exists())
             check_view(now)

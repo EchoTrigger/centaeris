@@ -9,9 +9,10 @@ from django.utils import timezone
 
 from .identity import register_provider
 from .identity_contract import VerifiedIdentity
-from .identity_groups import reconcile_identity_groups
+from .identity_groups import prepare_identity_groups, reconcile_identity_groups
+from .identity_group_fixtures import create_group_rule
 from .models import (
-    ExternalIdentity, IdentityGroup, IdentityGroupRule, IdentityGroupVerification,
+    ExternalIdentity, IdentityGroup, IdentityGroupVerification,
     IdentityProviderRegistration, ModelConfig, ModelProvider, ModelQuota, ModelRunLog,
     SsoAuthorizationAttempt, Workspace, WorkspaceGroup, WorkspaceMembership,
 )
@@ -298,7 +299,7 @@ class QuotaAdmissionTests(TestCase):
             user=self.alice, provider_id=source.provider_id, provider_fingerprint=source.fingerprint,
             provider_name="Campus", subject="teacher", display_name="Teacher",
         )
-        IdentityGroupRule.objects.create(
+        create_group_rule(
             target=IdentityGroup.objects.create(group=self.lab), provider=registration,
             conditions={"match": "all", "conditions": [
                 {"attribute": "role", "operator": "contains", "values": ["staff"]},
@@ -311,7 +312,8 @@ class QuotaAdmissionTests(TestCase):
         principal = VerifiedIdentity(
             "campus", identity.subject, "Teacher", frozenset({"login"}), attributes=(("role", ("staff",)),),
         )
-        reconcile_identity_groups(identity, source, registration, principal, SsoAuthorizationAttempt())
+        prepared = prepare_identity_groups(source, principal, identity)
+        reconcile_identity_groups(identity, source, registration, principal, SsoAuthorizationAttempt(), prepared=prepared)
         IdentityGroupVerification.objects.filter(identity=identity).update(revoked_at=START)
         self.check(exhausted=True)
         self.check(created=START + TICK)
