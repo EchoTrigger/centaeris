@@ -3,11 +3,13 @@ packages:
   - packages/visuals
   - packages/workspace/agent-worker
   - packages/workspace/web
+  - scripts/workspace/identity-rules
 
 enablePrePostScripts: true
 storeDir: .cache/pnpm
 
 allowBuilds:
+  esbuild: false
   fsevents: true
 
 overrides:
