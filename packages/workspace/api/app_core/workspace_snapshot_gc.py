@@ -13,12 +13,14 @@ import re
 import stat
 
 from django.core.files.storage import default_storage
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 
 from .assets import delete_stored_object_for_gc
+from .deleted_resource_gc import retired_storage_key_is_referenced
 from .models import AgentRun, Session, StorageCleanupRetry, WorkspaceSnapshotObject, WorkspaceSnapshotUpload
+from .retired_sessions import pending_uploads, released_session, unresolved_after_drain
 from .storage_gc_retry import claim_storage_key, clean_storage_key
 from . import workspace_observations as protection_observations
 
@@ -123,6 +125,11 @@ def _collect_purged_workspace_snapshot_gc(cutoff, dry_run: bool, *, legacy_files
                 with transaction.atomic():
                     owner = Session.objects.select_for_update().get(pk=session.pk)
                     if _owner_reclaimable(owner, session, cutoff):
+                        # Finalized stages cease to pin their objects only after
+                        # a permanent purge and a verified Runtime drain.
+                        WorkspaceSnapshotUpload.objects.filter(
+                            finalObject__session=owner, state="staged", updatedAt__lte=cutoff, finishedAt__lte=cutoff,
+                        ).delete()
                         retire_upload_metadata(owner, cutoff)
         except Exception as error:
             report.failures.append(f"session:{session.id}: {error}")
@@ -143,7 +150,7 @@ def _collect_purged_workspace_snapshot_gc(cutoff, dry_run: bool, *, legacy_files
                     # running. Do not spend attempts on this legitimate wait.
                     with transaction.atomic():
                         owner = Session.objects.select_for_update().get(pk=session.id)
-                        if not _owner_reclaimable(owner, session, cutoff):
+                        if not _owner_reclaimable(owner, session, cutoff, key):
                             report.blocked.append(key)
                             continue
                         from .workspace_snapshot_publication import collect_key
@@ -159,7 +166,7 @@ def _collect_purged_workspace_snapshot_gc(cutoff, dry_run: bool, *, legacy_files
                     owner = Session.objects.select_for_update().only(
                         "status", "purgedAt", "workspace_id",
                     ).get(pk=session.id)
-                    if not _owner_reclaimable(owner, session, cutoff):
+                    if not _owner_reclaimable(owner, session, cutoff, key):
                         report.blocked.append(key)
                         continue
                     try:
@@ -238,16 +245,29 @@ def _delete_observed_snapshot(key, *, session_id, encoding=None):
                         protection_observations.increment("gcReclaimedBytes", reclaimed)
 
 
-def _owner_reclaimable(owner, session, cutoff):
-    session_purged = owner.status == "deleted" and owner.purgedAt is not None and owner.purgedAt <= cutoff
-    return (
-        owner.workspace_id == session.workspace_id
-        and session_purged
-        and not WorkspaceSnapshotUpload.objects.filter(
-            Q(finalObject__session=owner) | Q(temporaryObject__session=owner),
-            state__in=("streaming", "staged"),
-        ).exists()
-    )
+def _owner_reclaimable(owner, session, cutoff, key=None):
+    if (owner.workspace_id != session.workspace_id or owner.status != "deleted"
+            or owner.purgedAt is None or owner.purgedAt > cutoff):
+        return False
+    if key is not None and retired_storage_key_is_referenced(key, purged_snapshot_owner=owner):
+        return False
+    pending = pending_uploads(owner)
+    if not pending.exists():
+        return True
+    if pending.exclude(state="staged", updatedAt__lte=cutoff, finishedAt__lte=cutoff,
+                       temporaryObject__collectedAt__lte=cutoff).exists():
+        return False
+    with connection.cursor() as cursor:
+        if not released_session(cursor, owner) or unresolved_after_drain(pending).exists():
+            return False
+    from .workspace_snapshot_publication import key_digest
+    prefix = _session_prefix(owner) + "/"
+    for upload in pending.select_related("finalObject", "temporaryObject"):
+        for obj in (upload.finalObject, upload.temporaryObject):
+            if (obj.pk != key_digest(obj.storageKey) or not obj.storageKey.startswith(prefix)
+                    or retired_storage_key_is_referenced(obj.storageKey, purged_snapshot_owner=owner)):
+                return False
+    return True
 
 
 def _session_prefix(session: Session) -> str:

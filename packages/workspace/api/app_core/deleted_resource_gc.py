@@ -394,16 +394,21 @@ class RetiredSessionGcReport:
     failures: list[str]
 
 
-def retired_storage_key_is_referenced(key):
+def retired_storage_key_is_referenced(key, *, purged_snapshot_owner=None):
     """Exact current owners protect shared bytes; never scan an unknown prefix."""
     from .models import (DerivedRepresentation, SessionWorkspacePreservation,
                          SourceObjectRevision, WorkspaceSnapshotObject)
     if any(model.objects.filter(storageKey=key).exists()
-           for model in (SourceObject, SourceObjectRevision, UserLibraryObject, WorkspaceSnapshotObject)):
+           for model in (SourceObject, SourceObjectRevision, UserLibraryObject)):
         return True
-    if Session.objects.filter(workspaceStorageKey=key).exists():
-        return True
-    if SessionWorkspacePreservation.objects.filter(storage_key=key).exists():
+    objects = WorkspaceSnapshotObject.objects.filter(storageKey=key)
+    sessions = Session.objects.filter(workspaceStorageKey=key)
+    receipts = SessionWorkspacePreservation.objects.filter(storage_key=key)
+    if purged_snapshot_owner is not None:
+        objects = objects.exclude(session=purged_snapshot_owner)
+        sessions = sessions.exclude(pk=purged_snapshot_owner.pk)
+        receipts = receipts.exclude(session=purged_snapshot_owner)
+    if objects.exists() or sessions.exists() or receipts.exists():
         return True
     if DerivedResource.objects.filter(resourceKey=key).exclude(state="cleaned").exists():
         return True

@@ -1,4 +1,5 @@
 """Cut over a PostgreSQL database without starting its previous executors."""
+from datetime import timedelta
 import hashlib
 from io import StringIO
 import json
@@ -434,6 +435,97 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
             cursor.execute("SELECT count(*) FROM runtime.subagent_job_bindings")
             self.assertEqual(cursor.fetchone(), (0,))
             self.assertEqual(prepare(), "workspace_worker_ready")
+
+        self.assert_expired_stage_reclaimed(upload)
+
+    def assert_expired_stage_reclaimed(self, upload):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from django.core.files.storage import default_storage
+
+        from .models import StorageCleanupRetry
+        from .workspace_snapshot_gc import collect_workspace_snapshot_gc
+
+        key = upload.finalObject.storageKey
+        row = WorkspaceSnapshotUpload.objects.filter(pk=upload.pk)
+        with TemporaryDirectory() as media, self.settings(MEDIA_ROOT=media):
+            path = Path(media) / key
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"retired snapshot")
+            cutoff = timezone.now() + timedelta(days=1)
+
+            def assert_blocked(*, stage_present=True):
+                for dry_run in (True, False):
+                    report = collect_workspace_snapshot_gc(cutoff, dry_run)
+                    self.assertEqual(report.failures, [])
+                    self.assertEqual(report.blocked, [key])
+                    self.assertEqual(row.exists(), stage_present)
+                    self.assertEqual(path.read_bytes(), b"retired snapshot")
+
+            for change in ({"finishedAt": None}, {"state": "streaming"}, {"temporaryPublicationToken": "c" * 32},
+                           {"finalPublicationToken": "d" * 32}, {"finishedAt": cutoff + timedelta(days=1)}):
+                with self.subTest(change=change), transaction.atomic():
+                    row.update(**change)
+                    assert_blocked()
+                    transaction.set_rollback(True)
+            with connection.cursor() as cursor:
+                cursor.execute("UPDATE runtime.agent_run_cleanup_receipts SET cleanup_complete=false")
+                assert_blocked()
+                cursor.execute("UPDATE runtime.agent_run_cleanup_receipts SET cleanup_complete=true")
+            with transaction.atomic():
+                WorkspaceSnapshotObject.objects.filter(pk=upload.finalObject_id).update(storageKey=key + ".invalid")
+                assert_blocked()
+                transaction.set_rollback(True)
+            other = create_session(workspace=self.workspace, owner=self.user)
+
+            def add_reference():
+                Session.objects.filter(pk=other.pk).update(
+                    workspaceStorageKey=key, workspaceGeneration=1, workspaceSnapshotSizeBytes=16,
+                    workspaceExpandedSizeBytes=16, workspaceFileCount=1, workspaceSnapshotSha256="sha256:" + "a" * 64,
+                    workspaceLastAdvancedAgentRun=upload.agent_run,
+                )
+
+            with transaction.atomic():
+                add_reference()
+                assert_blocked()
+                transaction.set_rollback(True)
+            plan = collect_workspace_snapshot_gc(cutoff, dry_run=True)
+            self.assertEqual(plan.planned, [key])
+            self.assertTrue(path.exists())
+            self.assertEqual(row.get().state, "staged")
+
+            def assert_reclaimed():
+                report = collect_workspace_snapshot_gc(cutoff, dry_run=False)
+                self.assertEqual(report.failures, [])
+                self.assertEqual(report.cleaned, [key])
+                self.assertFalse(path.exists())
+                self.assertFalse(row.exists())
+                self.assertFalse(WorkspaceSnapshotObject.objects.filter(pk=upload.temporaryObject_id).exists())
+                self.assertEqual(collect_workspace_snapshot_gc(cutoff, dry_run=False).cleaned, [])
+
+            with transaction.atomic():
+                assert_reclaimed()
+                transaction.set_rollback(True)
+
+            path.write_bytes(b"retired snapshot")
+            with patch.object(default_storage, "delete", side_effect=OSError("unlink failed")):
+                failed = collect_workspace_snapshot_gc(cutoff, dry_run=False)
+            self.assertEqual(failed.failures, [f"{key}: unlink failed"])
+            self.assertFalse(row.exists())
+            retry = StorageCleanupRetry.objects.get(storageKey=key)
+            self.assertEqual((retry.state, retry.cleanupAttempts), ("failed", 1))
+            with patch("django.utils.timezone.now", return_value=retry.nextCleanupAt):
+                with transaction.atomic():
+                    add_reference()
+                    assert_blocked(stage_present=False)
+                    retry.refresh_from_db()
+                    self.assertEqual((retry.state, retry.cleanupAttempts), ("failed", 1))
+                    transaction.set_rollback(True)
+                assert_reclaimed()
+            retry.refresh_from_db()
+            self.assertEqual((retry.state, retry.cleanupAttempts), ("cleaned", 2))
+            self.assertEqual(retry.publicationToken, upload.finalPublicationToken)
 
     async def test_stale_generation_never_opens_a_legacy_stream(self):
         with patch("httpx.AsyncClient") as legacy:
