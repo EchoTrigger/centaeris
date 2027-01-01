@@ -7,6 +7,7 @@ from .chat_children import CHILD_TOOLS, child_tool, validate_child
 from .chat_inputs import ask
 from .chat_local import grant_local, local_actions, local_result
 from .chat_mcp import McpToolError, invoke_mcp, recheck_mcp
+from .local_files import checked_artifacts
 from .workspace_chat import append_locked, append_tool_result_locked
 from .workspace_run_lease import guard_workspace_run
 
@@ -56,7 +57,21 @@ def _unresolved(run, name, arguments):
     ).exclude(payload__payload__callId__in=finished).exists()
 
 
-def execute_tool(lease, call_id, name, arguments, remote, recheck, *, outcome=None):
+def authorize_local(run, tool, arguments, key, staged, *, before_sequence=None):
+    # Every local action, including a plugin, can read the same guest filesystem.
+    # The current command's explicit input is checked by local_actions below.
+    if staged:
+        ref = arguments.get("input_ref") if tool["name"] == "exec_command" else None
+        retained = [item for prior, item in staged.items() if prior != ref]
+        if retained:
+            try:
+                checked_artifacts(run, retained)
+            except ArtifactPublishError as exc:
+                raise McpToolError("chat_tool_denied") from exc
+    local_actions(run, tool, arguments, key, before_sequence=before_sequence)
+
+
+def execute_tool(lease, call_id, name, arguments, remote, recheck, *, outcome=None, staged=None):
     key = f"{lease.run_id}:{call_id}" if name == "count_words" else _key(lease, call_id)
     tool = remote.get(name) if name != "count_words" else None
     local = tool and tool.get("local")
@@ -64,7 +79,7 @@ def execute_tool(lease, call_id, name, arguments, remote, recheck, *, outcome=No
 
     def recheck_local(current):
         recheck(current)
-        local_actions(current, tool, arguments, key)
+        authorize_local(current, tool, arguments, key, staged)
 
     error = None
     with guard_workspace_run(lease) as run:
@@ -81,7 +96,7 @@ def execute_tool(lease, call_id, name, arguments, remote, recheck, *, outcome=No
                 if tool and receipt["resultState"] == "successWithOutput":
                     try:
                         if local:
-                            local_actions(run, tool, arguments, key, before_sequence=intent.sequence)
+                            authorize_local(run, tool, arguments, key, staged, before_sequence=intent.sequence)
                         else:
                             recheck_mcp(run, tool)
                     except McpToolError as exc:
@@ -128,6 +143,10 @@ def execute_tool(lease, call_id, name, arguments, remote, recheck, *, outcome=No
                     grant = grant_local(run, tool, arguments, key)
                     with guard_workspace_run(lease) as current:
                         recheck_local(current)
+                    if staged is not None and name == "exec_command":
+                        for item in tool.get("priorOutputs", ()):
+                            if item["inputRef"] == arguments["input_ref"]:
+                                staged[item["inputRef"]] = item
                     return {"local": grant}
                 result, publication = local_result(lease, tool, arguments, key, outcome, recheck_local)
             except McpToolError as exc:
@@ -164,7 +183,7 @@ def execute_tool(lease, call_id, name, arguments, remote, recheck, *, outcome=No
         if tool and not error:
             try:
                 if local:
-                    local_actions(run, tool, arguments, key)
+                    authorize_local(run, tool, arguments, key, staged)
                 else:
                     recheck_mcp(run, tool)
             except McpToolError:

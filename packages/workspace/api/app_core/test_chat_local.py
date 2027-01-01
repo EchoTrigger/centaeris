@@ -63,7 +63,9 @@ class LocalDispatchFixture(WebRunFixture):
     def takeover(self):
         AgentRun.objects.filter(pk=self.run_record.pk).update(lease_expires_at=timezone.now())
         self.dispatch = ChatDispatch(claim_workspace_run(self.run_record.pk))
-        self.assertEqual(len(self.dispatch.start(True)["replay"]), 1)
+        resumed = self.dispatch.start(True)
+        self.assertEqual(len(resumed["replay"]), 1)
+        self.assertEqual(resumed["messages"], self.initial["messages"])
 
 
 @override_settings(WORKSPACE_LOCAL_ROOT=_ROOT)
@@ -191,7 +193,7 @@ class LocalFileContinuationTests(LocalDispatchFixture, TransactionTestCase):
                              operationId=operation, text=operation, **changes)
         self.assertEqual(response.status_code, 202, response.content)
         self.start(AgentRun.objects.get(pk=response.json()["agentRunId"]))
-        return next(tool["description"] for tool in self.initial["workspaceTools"] if tool["name"] == "exec_command")
+        return self.initial["messages"][-1]["content"]
 
     def request_file(self, ref):
         self.args["input_ref"] = ref
@@ -199,7 +201,9 @@ class LocalFileContinuationTests(LocalDispatchFixture, TransactionTestCase):
         return self.begin()
 
     def test_continue_without_reattaching_and_restore_earlier_same_name_after_compaction(self):
+        tools = self.initial["workspaceTools"]
         versions = json.loads(self.follow().splitlines()[-1])
+        self.assertEqual(self.initial["workspaceTools"], tools)
         self.assertEqual([v["input_ref"] for v in versions], [self.first])
         self.assertEqual(self.run_record.authorization.payload["messageAssetRefs"], [])
         second, = self.publish(b"two", source=versions[0]["input_ref"], expected=b"one")
@@ -231,9 +235,9 @@ class LocalFileContinuationTests(LocalDispatchFixture, TransactionTestCase):
     def test_revoking_one_of_two_results_does_not_make_the_other_a_unique_candidate(self):
         removed, remaining = self.publish_pair()
         self.run_record.artifacts.filter(displayName="notes.bin").update(status="deleted", deletedAt=timezone.now())
-        description = self.follow("next")
+        message = self.follow("next")
         for ref in (removed, remaining, self.first):
-            self.assertNotIn(ref, description)
+            self.assertNotIn(ref, message)
         self.assertIn("denied", self.request_file(remaining)["result"])
 
     def test_eight_file_limit_omits_the_whole_reply_split_at_the_boundary(self):
@@ -262,16 +266,34 @@ class LocalFileContinuationTests(LocalDispatchFixture, TransactionTestCase):
         packed, = self.begin("attached")["local"]["inputs"]
         self.assertEqual(b64decode(packed["data"], validate=True), b"replacement")
 
-    def test_attachment_delivered_mid_run_revokes_the_initial_offer(self):
-        self.assertIn(self.first, self.follow())
+    def supplement(self, **changes):
         run = self.run_record
         url = f"/api/sessions/{run.session_id}/agent-runs/{run.pk}/supplements"
-        data = {"supplementId": "replace", "message": "use this", "attachmentRefs": [self.upload()]}
+        data = {"supplementId": "more", "message": "more", **changes}
         response = self.client.post(url, json.dumps(data), content_type="application/json")
         self.assertEqual(response.status_code, 202, response.content)
-        self.dispatch.reserve("b" * 64)
+        self.dispatch.reserve("c" * 64)
         self.dispatch.receive(success("draft"))
         self.assertIn("messages", self.dispatch.receive({"op": "continue", "finalOutput": "draft"}))
+
+    def test_republished_reference_keeps_its_first_delivery_across_a_supplement(self):
+        self.follow()
+        self.output("draft", "table.bin", b"two")
+        self.supplement()
+        self.output("extra", "notes.bin", b"notes")
+        repeated, extra = self.publish(b"two")
+        publications = self.run_record.events.filter(payload__type="artifact_published",
+                                                     payload__payload__artifactRef=repeated)
+        self.assertEqual(publications.count(), 2)
+        versions = json.loads(self.follow("next").splitlines()[-1])
+        self.assertEqual([v["input_ref"] for v in versions], [extra, repeated, self.first])
+        self.assertNotEqual(versions[0]["turn"], versions[1]["turn"])
+        packed, = self.request_file(repeated)["local"]["inputs"]
+        self.assertEqual(b64decode(packed["data"], validate=True), b"two")
+
+    def test_attachment_delivered_mid_run_revokes_the_initial_offer(self):
+        self.assertIn(self.first, self.follow())
+        self.supplement(attachmentRefs=[self.upload()])
         self.assertIn("denied", self.request_file(self.first)["result"])
 
     def test_published_reference_cannot_cross_sessions(self):
@@ -283,17 +305,31 @@ class LocalFileContinuationTests(LocalDispatchFixture, TransactionTestCase):
         self.follow()
         latest, = self.publish(b"two", source=self.first, expected=b"one")
         self.run_record.artifacts.update(status="deleted", deletedAt=timezone.now())
-        description = self.follow("next")
-        self.assertNotIn(latest, description)
-        self.assertNotIn(self.first, description)
+        message = self.follow("next")
+        self.assertNotIn(latest, message)
+        self.assertNotIn(self.first, message)
         self.assertIn("denied", self.request_file(latest)["result"])
+
+    def delete_first(self):
+        deleted = Artifact.objects.filter(pk=self.first.removeprefix("artifact:")).update(
+            status="deleted", deletedAt=timezone.now(),
+        )
+        self.assertEqual(deleted, 1)
+
+    def test_deleted_input_blocks_later_command_without_a_ref_in_the_same_sandbox(self):
+        self.follow()
+        self.assertIn("local", self.request_file(self.first))
+        self.assertTrue(self.authorize())
+        self.assertEqual(self.finish("success"), {"result": "hi"})
+        self.delete_first()
+        self.args.update(cmd="cat input.bin", input_ref="")
+        self.accept("again")
+        self.assertIn("denied", self.begin("again")["result"])
 
     def test_recheck_deletion_after_staging_before_execution(self):
         self.follow()
         self.assertIn("local", self.request_file(self.first))
-        Artifact.objects.filter(pk=self.first.removeprefix("artifact:")).update(
-            status="deleted", deletedAt=timezone.now(),
-        )
+        self.delete_first()
         self.assertFalse(self.authorize())
         self.assertIn("denied", self.finish("denied")["result"])
 

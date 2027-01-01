@@ -55,13 +55,13 @@ def prior_outputs(run, recent_files):
     if len(recent_files) == recent_files.maxlen:
         oldest_turn = recent_files[0][1]
         recent_files = [entry for entry in recent_files if entry[1] != oldest_turn]
-    files = {
-        (event.agent_run_id, event.payload["payload"]["artifactRef"]): event
-        for event in _output_events(run).filter(
-            agent_run_id__in={run_id for run_id, _, _ in recent_files},
-            payload__payload__artifactRef__in=[ref for _, _, ref in recent_files],
-        )
-    }
+    files = {}
+    events = _output_events(run).filter(
+        agent_run_id__in={run_id for run_id, _, _ in recent_files},
+        payload__payload__artifactRef__in=[ref for _, _, ref in recent_files],
+    ).order_by("sequence")
+    for event in events:
+        files.setdefault((event.agent_run_id, event.payload["payload"]["artifactRef"]), event)
     receipts = ArtifactPublication.objects.select_related("artifact").in_bulk(
         event.payload["payload"]["publicationId"] for event in files.values()
     )
@@ -86,16 +86,28 @@ def previous_artifact(run, ref, outputs, *, before_sequence=None):
     if (not selected or run.authorization.payload["messageAssetRefs"]
             or any(item["attachments"] for item in consumed_supplements(run, before_sequence=before_sequence))):
         raise ArtifactPublishError("artifact_scope_mismatch", 403)
-    try:
-        event = _output_events(run).get(pk=selected["eventId"])
-        receipt = ArtifactPublication.objects.select_related("artifact").get(pk=event.payload["payload"]["publicationId"])
-        artifact = _verified_output(event, receipt)
-    except (SessionEvent.DoesNotExist, ArtifactPublication.DoesNotExist, ValueError) as exc:
-        raise ArtifactPublishError("artifact_input_unavailable", 403) from exc
-    if (ref != f"artifact:{artifact.pk}" or selected["filename"] != artifact.displayName
-            or selected["sha256"] != artifact.sha256 or selected["generation"] != artifact.contentGeneration):
-        raise ArtifactPublishError("artifact_scope_mismatch", 403)
-    return artifact
+    return checked_artifacts(run, [selected])[ref]
+
+
+def checked_artifacts(run, outputs):
+    # A new attachment changes selection, not authority over already staged files.
+    events = _output_events(run).in_bulk(item["eventId"] for item in outputs)
+    receipts = ArtifactPublication.objects.select_related("artifact").in_bulk(
+        event.payload["payload"]["publicationId"] for event in events.values()
+    )
+    artifacts = {}
+    for item in outputs:
+        try:
+            event = events[item["eventId"]]
+            artifact = _verified_output(event, receipts[event.payload["payload"]["publicationId"]])
+        except (KeyError, ValueError) as exc:
+            raise ArtifactPublishError("artifact_input_unavailable", 403) from exc
+        ref = item["inputRef"]
+        if (ref != f"artifact:{artifact.pk}" or item["filename"] != artifact.displayName
+                or item["sha256"] != artifact.sha256 or item["generation"] != artifact.contentGeneration):
+            raise ArtifactPublishError("artifact_scope_mismatch", 403)
+        artifacts[ref] = artifact
+    return artifacts
 
 
 def _personal_input(run, ref, before_sequence=None):
@@ -107,6 +119,11 @@ def _personal_input(run, ref, before_sequence=None):
     return item
 
 
+def input_name(filename):
+    suffix = PurePosixPath(filename).suffix
+    return "input" + (suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,16}", suffix) else "")
+
+
 def input_file(run, ref, *, previous=None):
     try:
         if previous is None:
@@ -116,10 +133,8 @@ def input_file(run, ref, *, previous=None):
         else:
             source = content_source(previous)
             filename, size, digest = previous.displayName, previous.sizeBytes, previous.sha256
-        suffix = PurePosixPath(filename).suffix
-        name = "input" + (suffix if re.fullmatch(r"\.[A-Za-z0-9]{1,16}", suffix) else "")
         with verified_copy(source, size, digest) as verified:
-            return {"name": name, "data": base64.b64encode(verified.read()).decode("ascii")}
+            return {"name": input_name(filename), "data": base64.b64encode(verified.read()).decode("ascii")}
     except (DeferredInputBindingError, DeferredInputResolutionError, FileNotFoundError) as error:
         raise ArtifactPublishError("artifact_input_unavailable", 403) from error
     except ArtifactStorageError as error:

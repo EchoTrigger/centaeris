@@ -13,9 +13,9 @@ from .chat_children import child_attempts
 from .chat_compaction import ChatCompaction, ChatRequest, PendingRequest, RetryGate
 from .chat_inputs import accept_supplements, initial_message, input_messages, queued, recheck_inputs
 from .chat_materials import ChatMaterials
-from .chat_local import add_local_tools, local_actions
+from .chat_local import add_local_tools, previous_files_message
 from .chat_mcp import McpToolError, load_mcp_tools, signed_mcp_packages
-from .chat_tools import _key, execute_tool, validate_tool
+from .chat_tools import _key, authorize_local, execute_tool, validate_tool
 from .credentials import decrypt_credential_secret
 from .material_receipts import CITABLE_TOOLS
 from .material_tool_catalog import VALIDATORS
@@ -144,6 +144,7 @@ class ChatDispatch:
     remote: dict = field(default_factory=dict)
     replay_inputs: list = field(default_factory=list)
     delivered_inputs: list = field(default_factory=list)
+    staged_outputs: dict = field(default_factory=dict)
     local_call: str | None = None
     local_authorized: bool = False
     released: bool = False
@@ -275,6 +276,8 @@ class ChatDispatch:
                 messages.insert(-1, {"role": "user", "content": render_shared_material_message(self.materials.sources)})
         if run.authorization.payload["messageAssetRefs"]:
             messages[-1] = input_messages(run, [initial_message(run)])[0]
+        else:
+            messages[-1]["content"] += previous_files_message(self.remote)
         self.route = route
         return {
             "op": "run", "model": self.route.model, "baseUrl": self.route.base_url,
@@ -417,7 +420,7 @@ class ChatDispatch:
         try:
             with guard_workspace_run(self.lease) as run:
                 self._recheck(run)
-                local_actions(run, self.remote[name], args, _key(self.lease, call_id))
+                authorize_local(run, self.remote[name], args, _key(self.lease, call_id), self.staged_outputs)
         except McpToolError:
             return False
         return True
@@ -436,7 +439,8 @@ class ChatDispatch:
                     or (not self.local_authorized and outcome.get("status") == "success")):
                 raise ValueError("chat_worker_message_invalid")
             name, args = self.calls[call_id]
-            result = execute_tool(self.lease, call_id, name, args, self.remote, self._recheck, outcome=outcome)
+            result = execute_tool(self.lease, call_id, name, args, self.remote, self._recheck,
+                                  outcome=outcome, staged=self.staged_outputs)
             self.local_call = None
             self.completed.add(call_id)
             return {"result": result}
@@ -468,7 +472,8 @@ class ChatDispatch:
                     if name in CITABLE_TOOLS:
                         result = self.materials.execute(self.lease, call_id, name, accepted)
                     else:
-                        result = execute_tool(self.lease, call_id, name, accepted, self.remote, self._recheck)
+                        result = execute_tool(self.lease, call_id, name, accepted, self.remote, self._recheck,
+                                              staged=self.staged_outputs)
                         if isinstance(result, dict):
                             self.local_call = call_id
                             self.local_authorized = False
