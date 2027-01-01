@@ -14,7 +14,6 @@ const limits = { cpuMillis: 1000, memoryBytes: 512 * 1024 ** 2, pidsLimit: 256, 
 const names = ['runsc', 'srt'];
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const now = () => performance.now();
-const put = (session, path, content) => session.materializeEntry({ path, entry: { type: 'file', content } });
 const get = (session, path) => session.readFile({ path });
 const lines = input => createInterface({ input })[Symbol.asyncIterator]();
 
@@ -43,10 +42,10 @@ async function measureSession({ localClient, createBackend }, input, sessions, c
   const signal = AbortSignal.timeout(60_000);
   let backend;
   let timings = {};
-  const client = localClient(() => {
+  const client = localClient(signal, () => {
     assert.equal(backend, undefined);
     return backend = createBackend();
-  }, signal, (key, elapsed) => { timings[key] = elapsed; });
+  }, (key, elapsed) => { timings[key] = elapsed; });
   const begin = now();
   const session = await client.create();
   timings.session = now() - begin;
@@ -55,16 +54,20 @@ async function measureSession({ localClient, createBackend }, input, sessions, c
     await session.close();
     if (group) await assert.rejects(stat(group), { code: 'ENOENT' });
   });
-  await put(session, 'input.xlsx', input);
-  assert.equal(sha(await get(session, 'input.xlsx')), sha(input));
-  assert.equal((await session.listDir({ path: '.' })).length, 1);
+  const inputs = [{ name: 'input.xlsx', data: input.toString('base64') }];
+  assert.deepEqual(await session.listDir({ path: '.' }), []);
   assert.equal(backend, undefined);
   const rows = [];
   for (const temperature of ['cold', 'warm']) {
     if (temperature === 'warm') timings = {};
     const start = now();
-    const result = await session.exec({ cmd: calculateCommand(temperature) });
+    const outcome = await session.perform({
+      limits, inputs: temperature === 'cold' ? inputs : [], hooks: [],
+      action: { kind: 'command', cmd: calculateCommand(temperature), outputFile: '' },
+    }, async () => true);
     timings.firstCommand = now() - start;
+    assert.equal(outcome.status, 'success', outcome.text.slice(0, 200));
+    const result = JSON.parse(outcome.text);
     assert.equal(result.exitCode, 0, result.stderr.slice(0, 200));
     const transfer = now();
     const csv = await download(await get(session, 'report-' + temperature + '.csv'));
@@ -75,6 +78,9 @@ async function measureSession({ localClient, createBackend }, input, sessions, c
     const expected = verifyResult(input, csv, output);
     assert.deepEqual(JSON.parse(result.stdout), expected);
     timings.endToEnd = now() - start;
+    assert.equal(sha(await get(session, 'input.xlsx')), sha(input));
+    const files = await session.listDir({ path: '.' });
+    assert.equal(files.filter(entry => entry.name === 'input.xlsx').length, 1);
     group = backend.cgroupPath;
     if (capacityRun) break;
     const cgroupPeakBytes = Number(await readFile(group + '/memory.peak', 'utf8'));
