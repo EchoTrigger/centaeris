@@ -219,6 +219,37 @@ class LocalFileContinuationTests(LocalDispatchFixture, TransactionTestCase):
         self.assertEqual(self.begin()["local"]["inputs"], [{"name": "input.bin", "data": b64encode(b"one").decode()}])
         self.assertTrue(self.authorize())
 
+    def test_latest_published_version_survives_failed_reply(self):
+        self.follow("edit")
+        self.output("edit", "table.bin", b"two", source=self.first, expected=b"one")
+        self.dispatch.reserve("c" * 64)
+        self.dispatch.receive({"op": "settle", "status": "error", "error": "provider_response_invalid", "usage": None})
+        self.dispatch.finish(False)
+        self.run_record.refresh_from_db()
+        self.assertEqual(self.run_record.status, "failed")
+        response = self.client.get(f"/api/sessions/{self.run_record.session_id}/outputs")
+        self.assertEqual(response.status_code, 200)
+        latest, original = [item["artifactRef"] for item in response.json()["outputs"]]
+        self.assertEqual(original, self.first)
+        versions = json.loads(self.follow("next").splitlines()[-1])
+        self.assertEqual([v["input_ref"] for v in versions], [latest, original])
+        packed, = self.request_file(latest)["local"]["inputs"]
+        self.assertEqual(b64decode(packed["data"], validate=True), b"two")
+        self.assertTrue(self.authorize())
+
+    def test_published_group_survives_cancelled_reply(self):
+        self.follow("edit")
+        self.output("notes", "notes.bin", b"notes")
+        self.output("edit", "table.bin", b"two")
+        self.dispatch.reserve("c" * 64)
+        self.dispatch.receive({"op": "text", "text": "unfinished reply"})
+        cancel_workspace_run(self.run_record)
+        versions = json.loads(self.follow("next").splitlines()[-1])
+        self.assertNotIn("unfinished reply", str(self.initial["messages"]))
+        self.assertCountEqual([v["filename"] for v in versions[:2]], ["table.bin", "notes.bin"])
+        self.assertEqual(versions[0]["turn"], versions[1]["turn"])
+        self.assertEqual(versions[2]["input_ref"], self.first)
+
     def publish_pair(self):
         self.follow()
         self.output("extra", "notes.bin", b"notes")
