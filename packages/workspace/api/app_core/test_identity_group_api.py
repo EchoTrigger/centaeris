@@ -33,7 +33,7 @@ class ManagementApiTests(PublicationFixture, TestCase):
     def confirmation(self, action, rule_id, **options):
         revision = self.rule_request()["revision"]
         preview = self.preview_rule(action, revision=revision, ruleId=rule_id, **options)
-        self.assertEqual(preview["conflicts"], [])
+        self.assertEqual(preview["kind"], "impact")
         self.assertTrue(preview["confirmation"])
         return {"revision": revision, "requestId": str(uuid4()), "confirmation": preview["confirmation"], **options}
 
@@ -44,9 +44,9 @@ class ManagementApiTests(PublicationFixture, TestCase):
         self.save_candidate(edited, rule)
         self.rule_action("activate", rule)
         detail = self.rule_request("get", RULE, rule_id=rule)
-        self.assertFalse(detail["item"]["hasChanges"])
-        self.assertEqual(detail["item"]["version"], 2)
-        self.assertEqual(detail["item"]["rule"], edited)
+        self.assertEqual(detail["summary"]["publication"], "unchanged")
+        self.assertEqual(detail["summary"]["version"], 2)
+        self.assertEqual(detail["candidate"], edited)
 
     def test_removed_advanced_field_disables_activation_without_evaluator_on_list_or_revoke(self):
         rule = self.publish_rule(self.expression)
@@ -54,7 +54,7 @@ class ManagementApiTests(PublicationFixture, TestCase):
         with self.settings(SSO_PROVIDERS=[login_provider("main", allowedAttributes=["department"])]), patch(
             "app_core.identity_group_plan._evaluator", side_effect=AssertionError("unexpected CEL"),
         ):
-            self.assertFalse(self.rule_request()["rules"][0]["sourceAvailable"])
+            self.assertEqual(self.rule_request()["rules"][0]["source"]["status"], "attributeUnavailable")
             self.rule_action("deactivate", rule)
             self.rule_action("revoke", rule)
             self.assertFalse(IdentityGroupMatch.objects.exists())
@@ -67,13 +67,15 @@ class ManagementApiTests(PublicationFixture, TestCase):
                 ({"user": ["00000001"]}, "invalid_type"),
             ]:
                 with self.subTest(mode=rule["condition"]["mode"], attributes=attributes):
-                    preview = self.preview_rule("test", rule=rule, sampleAttributes=attributes)
-                    self.assertIsNone(preview["confirmation"])
-                    result = preview["test"]
-                    self.assertEqual(result["reason"], expected)
-                    self.assertIs(result["matched"], expected == "matched")
-                    self.assertIsNone(result["verifiedAt"])
-                    self.assertNotIn("00000001", str(result))
+                    preview = self.preview_rule("test", rule=rule, observation={
+                        "kind": "sample", "sampleAttributes": attributes,
+                    })
+                    self.assertEqual(preview["kind"], "test")
+                    self.assertNotIn("confirmation", preview)
+                    self.assertEqual(preview["result"], {
+                        "kind": "sample", "reason": expected, "matched": expected == "matched",
+                    })
+                    self.assertNotIn("00000001", str(preview))
         for model in (IdentityGroupRuleDefinition, IdentityGroupRuleReceipt, IdentityGroupVerification,
                       IdentityGroupMatch, IdentityGroup):
             self.assertFalse(model.objects.exists())
@@ -82,39 +84,49 @@ class ManagementApiTests(PublicationFixture, TestCase):
         self.assertFalse(self.group.members.exists())
 
     def test_preview_requires_one_typed_observation_and_only_allowed_attributes(self):
-        for fields in [
-            {}, {"membershipId": self.member.pk, "sampleAttributes": {}},
-            {"membershipId": None, "sampleAttributes": {}}, {"membershipId": self.member.user_id},
-            {"sampleAttributes": {"privateField": "private-value"}},
-            *({"sampleAttributes": {"user": value}} for value in (True, None, 1.5, {}, [1, "2"], [True])),
+        sample = {"kind": "sample", "sampleAttributes": {}}
+        member = {"kind": "member", "membershipId": self.member.pk}
+        for observation in [
+            None, {}, {**sample, **member}, {**sample, "membershipId": None},
+            {**member, "sampleAttributes": None}, {**member, "membershipId": self.member.user_id},
+            {**sample, "sampleAttributes": {"privateField": "private-value"}},
+            {**sample, "sampleAttributes": {"invalid key": "private-value"}},
+            {**sample, "sampleAttributes": {f"a{i}": "x" for i in range(33)}},
+            *({**sample, "sampleAttributes": {"user": value}} for value in (
+                True, None, 1.5, {}, [1, "2"], [True], ["x"] * 257, [1] * 257, "x" * 4097, 2**53,
+            )),
         ]:
-            with self.subTest(fields=fields):
-                self.preview_rule("test", rule=self.profile, status=400, **fields)
-        self.preview_rule("test", rule=self.rule, sampleAttributes={}, status=400)
-        self.preview_rule("save", rule=self.profile, sampleAttributes={}, status=400)
+            with self.subTest(observation=observation):
+                self.preview_rule("test", rule=self.profile, status=400, observation=observation)
+        self.preview_rule("test", rule=self.profile, status=400)
+        self.preview_rule("test", rule=self.profile, sampleAttributes={}, status=400)
+        self.preview_rule("test", rule=self.profile, membershipId=self.member.pk, status=400)
+        self.preview_rule("test", rule=self.rule, observation=sample, status=400)
+        self.preview_rule("save", rule=self.profile, observation=sample, status=400)
         other = Workspace.objects.create(createdBy=self.user, name="Other")
         foreign = WorkspaceMembership.objects.create(workspace=other, user=self.member.user)
-        self.preview_rule("test", rule=self.profile, membershipId=foreign.pk, status=400)
+        self.preview_rule("test", rule=self.profile, observation={**member, "membershipId": foreign.pk}, status=400)
         self.rule_request("get", CONTRIBUTORS, group_id=self.group.pk, membership_id=foreign.pk, status=404)
 
     def test_member_preview_uses_no_stored_login_attributes_and_reports_verified_directory_evidence(self):
         self.verify(("user", "00000001"))
-        result = self.preview_rule("test", rule=self.profile, membershipId=self.member.pk)["test"]
+        observation = {"kind": "member", "membershipId": self.member.pk}
+        result = self.preview_rule("test", rule=self.profile, observation=observation)["result"]
         self.assertIsNone(result["matched"])
         self.assertEqual(result["reason"], "needs_verification")
         self.assertIsNotNone(result["verifiedAt"])
-        member = {"rule": self.rule, "membershipId": self.member.pk}
-        result = self.preview_rule("test", **member)["test"]
+        member = {"rule": self.rule, "observation": observation}
+        result = self.preview_rule("test", **member)["result"]
         self.assertTrue(result["matched"])
         self.assertFalse(result["paused"])
         self.assertFalse(result["excluded"])
         self.assertIsNotNone(result["verifiedAt"])
         excluded = {**self.rule, "excludedUserIds": [str(self.member.user_id)]}
-        result = self.preview_rule("test", rule=excluded, membershipId=self.member.pk)["test"]
+        result = self.preview_rule("test", rule=excluded, observation=observation)["result"]
         self.assertTrue(result["matched"])
         self.assertTrue(result["excluded"])
         IdentityGroupPause.objects.create(workspace=self.workspace, user=self.member.user)
-        self.assertTrue(self.preview_rule("test", **member)["test"]["paused"])
+        self.assertTrue(self.preview_rule("test", **member)["result"]["paused"])
         self.assert_groups()
         self.assertFalse(IdentityGroupMatch.objects.exists())
 
@@ -190,17 +202,19 @@ class ManagementApiTests(PublicationFixture, TestCase):
         data = {"revision": self.rule_request()["revision"], "requestId": str(uuid4()), "rule": self.expression}
         saved = self.rule_request("post", "/rules", data, browser=admin, status=201)
         rule_id = saved["ruleId"]
-        self.assertIsNone(saved["impact"])
+        self.assertEqual(saved["kind"], "saved")
+        self.assertEqual(saved["requestId"], data["requestId"])
+        self.assertNotIn("impact", saved)
         detail = self.rule_request("get", RULE, rule_id=rule_id)
         self.assertIsNone(detail["published"])
-        self.assertEqual((detail["item"]["version"], detail["item"]["state"]), (0, "inactive"))
+        self.assertEqual((detail["summary"]["version"], detail["summary"]["state"]), (0, "inactive"))
         self.rule_action("activate", rule_id)
         events = IdentityAuditEvent.objects.count()
         reordered = {**data, "rule": dict(reversed(list(self.expression.items())))}
         retried = self.rule_request("post", "/rules", reordered, browser=admin, status=201)
         self.assertEqual(retried, saved)
         altered = self.rule_request("post", "/rules", {**data, "rule": self.rule}, browser=admin, status=409)
-        self.assertEqual(altered["error"], "identity_groups_conflict")
+        self.assertEqual(altered, {"error": "identity_groups_conflict", "reason": "requestIdReused"})
         self.rule_request("put", RULE, data, rule_id=rule_id, browser=admin, status=409)
         self.rule_request("post", "/rules", data, status=409)
         self.member.role = "member"
@@ -222,14 +236,16 @@ class ManagementApiTests(PublicationFixture, TestCase):
         with patch("django.core.signing.time") as clock:
             clock.time.return_value = time() - 301
             expired = self.confirmation("activate", rule_id)
-        self.rule_request("post", RULE + "/activate", expired, rule_id=rule_id, status=409)
+        expired_result = self.rule_request("post", RULE + "/activate", expired, rule_id=rule_id, status=409)
+        self.assertEqual(expired_result["reason"], "confirmationExpired")
         request = self.confirmation("activate", rule_id)
         self.rule_request("post", RULE + "/activate", request, rule_id=rule_id, browser=admin, status=409)
         previous = self.preview_rule("activate", ruleId=rule_id)
         self.verify()
         current = self.preview_rule("activate", ruleId=rule_id)
         self.assertEqual(previous["impact"], current["impact"])
-        self.rule_request("post", RULE + "/activate", request, rule_id=rule_id, status=409)
+        changed = self.rule_request("post", RULE + "/activate", request, rule_id=rule_id, status=409)
+        self.assertEqual(changed["reason"], "impactChanged")
         self.assertFalse(IdentityGroupRule.objects.exists())
         self.assert_groups()
         self.rule_action("activate", rule_id)
@@ -253,8 +269,12 @@ class ManagementApiTests(PublicationFixture, TestCase):
         deleted = self.rule_request("post", RULE + "/delete", request, rule_id=rule_id)
         catalog = self.rule_request()
         self.assertEqual(catalog["rules"], [])
-        group = next(g for g in catalog["groups"] if g["id"] == self.group.pk)
-        self.assertEqual(group["retainedRules"], [{"ruleId": rule_id, "name": self.rule["name"], "count": 1}])
+        group = self.rule_request("get", "/groups/{group_id}/rules", group_id=self.group.pk)
+        retention, = group["links"]
+        self.assertEqual(retention["kind"], "deletedRetention")
+        self.assertEqual(retention["ruleId"], rule_id)
+        self.assertEqual(retention["name"], self.rule["name"])
+        self.assertEqual(retention["retained"]["count"], 1)
         self.assertEqual(IdentityGroupMatch.objects.get().valid_until, expiry)
         self.assert_groups(self.group.pk)
         revoke = self.confirmation("revoke", rule_id)
@@ -299,14 +319,13 @@ class ManagementApiTests(PublicationFixture, TestCase):
         self.verify(("user", "00000001"))
         self.assert_groups(self.group.pk, self.second.pk)
         for target, rule_id in [(self.group, reader_id), (self.second, staff_id)]:
-            self.assertEqual(self.rule_request(
-                "get", CONTRIBUTORS, group_id=target.pk, membership_id=self.member.pk,
-            ), {"ruleIds": [rule_id]})
+            result = self.rule_request("get", CONTRIBUTORS, group_id=target.pk, membership_id=self.member.pk)
+            self.assertEqual([row["ruleId"] for row in result["sources"]], [rule_id])
         evidence = list(IdentityGroupMatch.objects.order_by("pk").values_list("pk", "valid_until"))
         revision = self.rule_request()["revision"]
         preview = self.preview_rule("changeExclusiveSet", groupId=self.group.pk, exclusiveSet="role")
         self.assertEqual(preview["impact"]["conflicts"], 1)
-        self.assertCountEqual(preview["affectedGroupIds"], [self.group.pk, self.second.pk])
+        self.assertCountEqual([g["groupId"] for g in preview["impact"]["groups"]], [self.group.pk, self.second.pk])
         data = {"revision": revision, "requestId": str(uuid4()), "exclusiveSet": "role",
                 "confirmation": preview["confirmation"]}
         self.rule_request("put", EXCLUSIVE, data, group_id=self.second.pk, status=409)
@@ -324,7 +343,7 @@ class ManagementApiTests(PublicationFixture, TestCase):
             self.assertIsNone(group["distribution"])
             self.assertEqual(group["effective"], {"gained": 0, "lost": 1, "unchanged": 0})
             self.assertEqual(group["conflicts"], 1)
-        self.assertIsNone(changed["ruleId"])
+        self.assertEqual(changed["subject"], {"kind": "group", "groupId": self.group.pk})
         self.assert_groups()
         resolved = self.set_exclusive(self.group.pk, "")
         self.assertEqual(resolved["impact"]["resolved"], 1)
@@ -348,7 +367,7 @@ class ManagementApiTests(PublicationFixture, TestCase):
         self.rule_action("deactivate", rule_id)
         self.save_candidate(alternate, rule_id, status=409)
         detail = self.rule_request("get", RULE, rule_id=rule_id)
-        self.assertEqual(detail["item"]["rule"], self.profile)
+        self.assertEqual(detail["candidate"], self.profile)
         self.assertEqual(detail["published"], self.profile)
 
     def test_edit_keeps_original_until_publication_and_old_jobs_remain_revoked_after_regrant(self):
@@ -361,9 +380,9 @@ class ManagementApiTests(PublicationFixture, TestCase):
         self.save_candidate(edited, rule_id)
         detail = self.rule_request("get", RULE, rule_id=rule_id)
         self.assertEqual(detail["published"], self.profile)
-        self.assertEqual(detail["item"]["rule"], edited)
-        self.assertTrue(detail["item"]["hasChanges"])
-        self.assertEqual(detail["item"]["retained"]["count"], 1)
+        self.assertEqual(detail["candidate"], edited)
+        self.assertEqual(detail["summary"]["publication"], "changed")
+        self.assertEqual(detail["summary"]["retained"]["count"], 1)
         self.assert_groups(self.group.pk)
         result = self.rule_action("activate", rule_id)
         self.assertEqual(result["impact"]["distribution"]["removed"], 1)

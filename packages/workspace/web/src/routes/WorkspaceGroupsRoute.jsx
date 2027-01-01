@@ -1,20 +1,21 @@
 import { t } from "../i18n";
 import { useTranslation } from "../i18n";
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Tabs } from "@centaeris/ui/primitives/tabs";
 import { GroupFeatures } from "../components/GroupFeatures";
 import { GroupChatPolicy } from "../components/GroupChatPolicy";
 import { Plus, Trash2, UsersRound } from "lucide-react";
 import { Link, Navigate, useNavigate, useRouteLoaderData, useSearchParams } from "react-router";
 import { ApiError, apiJson, jsonOptions } from "../api";
-import { withRuleLabels } from "./IdentityGroupRules";
-import { IdentityGroupRulesPage } from "./IdentityGroupRulesPage";
-import { IdentityManagedGroup } from "./IdentityManagedGroup";
-import { memberLabel } from "../memberLabel";
+import { memberLabel, withRuleLabels } from "../memberLabel";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ModelPermissionsDialog } from "../components/ModelAudience";
 import { ShellPage } from "../shell/ShellPage";
 import { redirectAfterWorkspaceNotFound } from "../workspaceAccess";
+import "./IdentityGroups.css";
+
+const IdentityGroupRulesPage = lazy(() => import("./IdentityGroupRulesPage"));
+const IdentityManagedGroup = lazy(() => import("./IdentityManagedGroup"));
 
 const ADMIN_ROLES = new Set(["owner", "admin"]);
 const ERRORS = () => ({
@@ -43,6 +44,7 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
   const [groups, setGroups] = useState(null);
   const [members, setMembers] = useState(null);
   const [selectedId, setSelectedId] = useState("");
+  const selected = groups?.find((group) => group.id === selectedId) || null;
   const [groupMemberIds, setGroupMemberIds] = useState(new Set());
   const [loading, setLoading] = useState(true);
   const [rosterLoading, setRosterLoading] = useState(false);
@@ -115,26 +117,35 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
       setGroupMemberIds(new Set());
       return undefined;
     }
-    let active = true;
-    setRosterLoading(true);
-    apiJson(`/api/workspaces/${encodeURIComponent(workspace.id)}/groups/${encodeURIComponent(selectedId)}/members`)
-      .then((result) => {
-        if (active) {
+    let current;
+    function refreshRoster() {
+      current?.abort();
+      current = new AbortController();
+      const { signal } = current;
+      setRosterLoading(true);
+      apiJson(`/api/workspaces/${encodeURIComponent(workspace.id)}/groups/${encodeURIComponent(selectedId)}/members`, { signal })
+        .then((result) => {
+          if (signal.aborted) return;
           if (!Array.isArray(result.members)) throw new Error("workspace_group_members_invalid");
           setGroupMemberIds(new Set(result.members.map((member) => member.membershipId)));
-        }
-      })
-      .catch(async (error) => {
-        if (!active) return;
-        if (error instanceof ApiError && error.message === "workspace_not_found") await lostAccess();
-        else {
-          setNotice({ kind: "error", text: errorText(error) });
-          if (error instanceof ApiError && error.message === "workspace_group_not_found") await load();
-        }
-      })
-      .finally(() => { if (active) setRosterLoading(false); });
-    return () => { active = false; };
-  }, [load, loading, lostAccess, selectedId, workspace.id, rulesTab]);
+        })
+        .catch(async (error) => {
+          if (signal.aborted) return;
+          if (error instanceof ApiError && error.message === "workspace_not_found") await lostAccess();
+          else {
+            setNotice({ kind: "error", text: errorText(error) });
+            if (error instanceof ApiError && error.message === "workspace_group_not_found") await load();
+          }
+        })
+        .finally(() => { if (!signal.aborted) setRosterLoading(false); });
+    }
+    refreshRoster();
+    if (selected?.identityManaged) window.addEventListener("focus", refreshRoster);
+    return () => {
+      current.abort();
+      window.removeEventListener("focus", refreshRoster);
+    };
+  }, [load, loading, lostAccess, selectedId, selected?.identityManaged, workspace.id, rulesTab]);
 
   useEffect(() => {
     if (!notice) return undefined;
@@ -236,7 +247,6 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
 
   if (!canManageWorkspace) return <Navigate replace to={`${base}/app`} state={{ workspaceNotice: t("settingsRoute.youDoNotHaveAccessToWorkspaceSettings") }} />;
   if (denied) return null;
-  const selected = groups?.find((group) => group.id === selectedId) || null;
   const deleteBusy = deleteTarget ? busyKeys.has(`delete:${deleteTarget.id}`) : false;
 
   const content = <>
@@ -256,8 +266,8 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
           : <Link to={`${base}/settings/groups?tab=rules`}>{t("identityGroups.title")}</Link>}
       </nav>
 
-      {rulesTab ? <IdentityGroupRulesPage workspaceId={workspace.id} onLostAccess={lostAccess} onChanged={onModelsChanged}
-        exclusion={exclusion} clearExclusion={() => setExclusion(undefined)} /> : <>
+      {rulesTab ? <Suspense fallback={<p role="status">{t("identityGroups.checking")}</p>}><IdentityGroupRulesPage key={workspace.id} workspaceId={workspace.id} onLostAccess={lostAccess} onChanged={onModelsChanged}
+        exclusion={exclusion} clearExclusion={() => setExclusion(undefined)} /></Suspense> : <>
       {loading ? <div className="shWorkspaceSettingsState" aria-live="polite">{t("workspaceGroupsRoute.loadingGroups")}</div> : null}
       {!loading && pageError ? <div className="shWorkspaceSettingsState isError" role="alert">{t("workspaceGroupsRoute.unableToLoadGroups")}{pageError}<button type="button" onClick={() => void load()}>{t("router.reloadPage")}</button></div> : null}
       {!loading && !pageError && groups && members ? <div className="shWorkspaceGroupLayout">
@@ -267,7 +277,7 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
           <nav>
             {groups.map((group) => (
               <button key={group.id} type="button" aria-current={group.id === selectedId ? "true" : undefined}
-                onClick={() => { setSelectedId(group.id); setRenaming(false); }}>
+                onClick={() => { setSelectedId(group.id); setRenaming(false); setExcludeMember(undefined); }}>
                 <span><UsersRound aria-hidden="true" />{group.name}</span>
                 <small>{group.kind === "all_members" ? t("libraryRoute.system") : group.identityManaged ? t("identityGroups.managed") : t("workspaceGroupsRoute.custom")}</small>
               </button>
@@ -288,18 +298,23 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
                 <Tabs.Tab value="features">{t("groupFeatures.title")}</Tabs.Tab>
               </Tabs.List>
               <Tabs.Panel value="members">
-                {selected.identityManaged && <IdentityManagedGroup key={selected.id} workspaceId={workspace.id}
+                {selected.identityManaged && <Suspense fallback={<p role="status">{t("identityGroups.checking")}</p>}><IdentityManagedGroup key={selected.id} workspaceId={workspace.id}
                   groupId={selected.id} member={excludeMember} onLostAccess={lostAccess}
                   onClose={() => setExcludeMember(undefined)}
+                  onMissing={() => {
+                    setExcludeMember(undefined);
+                    setNotice({ kind: "error", text: t("identityGroups.changed") });
+                    void load();
+                  }}
                   onSelect={(ruleId, member) => {
-                    setExclusion({ ruleId, userId: member.userId, label: member.ruleLabel });
+                    setExclusion({ ruleId, groupId: selected.id, membershipId: member.membershipId, userId: member.userId, label: member.ruleLabel });
                     setParams({ tab: "rules", ruleId });
                   }}
                   onChanged={() => {
                     setNotice({ kind: "success", text: t("interface.saved") });
                     onModelsChanged?.();
                     void load();
-                  }} />}
+                  }} /></Suspense>}
                 {rosterLoading ? <div className="shWorkspaceSettingsState">{t("workspaceGroupsRoute.loadingGroupMembers")}</div> : <div className="settingsPanel settingsListPanel shWorkspaceGroupMembers">
                   {members.map((member) => {
                     const label = selected.identityManaged ? member.ruleLabel : memberLabel(member);

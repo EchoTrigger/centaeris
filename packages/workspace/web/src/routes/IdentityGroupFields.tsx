@@ -1,7 +1,7 @@
 import { lazy, Suspense } from "react";
 import { Minus, Plus, X } from "lucide-react";
 import { useTranslation } from "../i18n";
-import { type Catalog, type Draft, type Field, type Member, type Provider, blankField, exclusionLimit, invalid, operators } from "./IdentityGroupRules";
+import { type RuleOptions, type Draft, type Field, type Member, type Provider, blankField, invalid, operators } from "./IdentityGroupRules";
 import { Picker, memberOptions } from "./IdentityGroupViews";
 
 const Expression = lazy(() => import("./IdentityGroupExpression"));
@@ -45,7 +45,7 @@ function Condition({ path, field, attributes, update, remove }: {
       <div className="igValues" data-path={path + ".values"}>
         {field.values.map((value, i) => <div key={i}>
           <label>{i === 0 && t("identityGroups.value")}
-            <input required inputMode={field.numeric ? "numeric" : "text"} aria-label={t("identityGroups.value")} maxLength={256} value={value}
+            <input required inputMode={field.numeric ? "numeric" : "text"} aria-label={t("identityGroups.value")} value={value}
               onChange={e => update({ ...field, values: replace(field.values, i, e.target.value) })} />
           </label>
           {multi && field.values.length > 1 && <button type="button" aria-label={t("identityGroups.removeValue")}
@@ -106,12 +106,12 @@ export function Conditions({ draft, provider, update, expressionError }: Props &
   </section>;
 }
 
-export function Assignments({ draft, catalog, members, loadMembers, update }: Props & {
-  catalog: Catalog; members?: Member[]; loadMembers: () => void;
+export function Assignments({ draft, options, members, loadMembers, update }: Props & {
+  options: RuleOptions; members?: Member[]; loadMembers: () => void;
 }) {
   const { t } = useTranslation();
   const { targets, excludedUserIds } = draft;
-  const choices = catalog.groups.filter(group => !targets.some(row => row.groupId === group.id))
+  const choices = options.targets.filter(group => !targets.some(row => row.groupId === group.id))
     .map(group => ({
       id: group.id, disabled: group.manualCount > 0, label: [group.name, group.exclusiveSet,
         group.manualCount ? t("identityGroups.manual_members") : "",
@@ -124,7 +124,7 @@ export function Assignments({ draft, catalog, members, loadMembers, update }: Pr
       <h3>{t("identityGroups.assign")}</h3>
       <div className="igStack">
         {targets.map((target, index) => {
-          const group = catalog.groups.find(item => item.id === target.groupId);
+          const group = options.targets.find(item => item.id === target.groupId);
           const name = group?.name ?? target.groupId;
           return <div key={target.groupId} className="igInline">
             <button className="igChip" type="button" aria-label={t("identityGroups.remove", { name })}
@@ -138,9 +138,9 @@ export function Assignments({ draft, catalog, members, loadMembers, update }: Pr
             {Boolean(group?.restrictedCount) && <small>{t("identityGroups.restricted", { total: group?.restrictedCount })}</small>}
           </div>;
         })}
-        {catalog.groups.length ? <Picker label={t("identityGroups.findGroup")} options={choices} disabled={targets.length >= 100}
+        {options.targets.length ? <Picker label={t("identityGroups.findGroup")} options={choices} disabled={targets.length >= options.limits.targets}
           choose={groupId => update({ targets: [...targets, {
-            groupId, exclusiveSet: catalog.groups.find(group => group.id === groupId)?.exclusiveSet ?? "",
+            groupId, exclusiveSet: options.targets.find(group => group.id === groupId)?.exclusiveSet ?? "",
           }] })} /> : <p>{t("identityGroups.noGroups")}</p>}
       </div>
     </section>
@@ -155,10 +155,10 @@ export function Assignments({ draft, catalog, members, loadMembers, update }: Pr
               onClick={() => update({ excludedUserIds: excludedUserIds.filter(key => key !== id) })}>{name}<X aria-hidden="true" /></button>;
           })}
         </div>}
-        <Picker label={t("identityGroups.findExclusion")} start={loadMembers} disabled={excludedUserIds.length >= exclusionLimit}
+        <Picker label={t("identityGroups.findExclusion")} start={loadMembers} disabled={excludedUserIds.length >= options.limits.exclusions}
           pending={!members} options={memberOptions(members, "userId").filter(item => !excludedUserIds.includes(item.id))}
           choose={id => update({ excludedUserIds: [...excludedUserIds, id] })} />
-        <small>{t(excludedUserIds.length >= exclusionLimit ? "identityGroups.exclusionLimit" : "identityGroups.exclusionHint")}</small>
+        <small>{t(excludedUserIds.length >= options.limits.exclusions ? "identityGroups.exclusionLimit" : "identityGroups.exclusionHint")}</small>
       </div>
     </section>
   </>;

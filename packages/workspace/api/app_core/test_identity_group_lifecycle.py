@@ -94,7 +94,7 @@ class RuleLifecycleTests(PublicationFixture, TestCase):
 
     def test_later_observation_is_not_reused_when_a_frozen_rule_is_enabled(self):
         active = self.change(activate_rule, self.save(self.advanced))
-        condition = self.rule_request()["rules"][0]["rule"]["condition"]
+        condition = self.rule_request("get", RULE, rule_id=active.pk)["candidate"]["condition"]
         self.assertEqual(condition, {"mode": "advanced", "expression": self.advanced["conditions"]["expression"]})
         self.verify(("user", "00000001"))
         frozen = IdentityGroupMatch.objects.get()
@@ -291,9 +291,9 @@ class RuleLifecycleTests(PublicationFixture, TestCase):
         self.assertEqual(original.version, 1)
         self.change(deactivate_rule, original)
         detail = self.rule_request("get", RULE, rule_id=rule_id)
-        self.assertEqual(detail["item"]["state"], "inactive")
+        self.assertEqual(detail["summary"]["state"], "inactive")
         self.assertEqual(detail["published"]["targets"], [{"groupId": self.group.pk, "exclusiveSet": "group"}])
-        self.assertEqual(detail["item"]["rule"], detail["published"])
+        self.assertEqual(detail["candidate"], detail["published"])
         self.assertTrue(original.rules.exists())
 
 

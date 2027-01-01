@@ -209,7 +209,7 @@ class MembershipImpactTests(PublicationFixture, TestCase):
         self.change(activate_rule, other)
         join = self.prepare("changeExclusiveSet", group_id=self.second.pk, exclusive_set="cohort")
         self.assertCountEqual(preview_change(join).conflicts, [
-            {"groupId": gid, "reason": "exclusive_set"} for gid in [self.group.pk, self.second.pk]
+            {"scope": "target", "groupId": gid, "reason": "exclusive_set"} for gid in [self.group.pk, self.second.pk]
         ])
         with self.assertRaises(SsoRejected):
             apply_change(join, check=lambda _: None)
@@ -337,7 +337,7 @@ class MembershipImpactTests(PublicationFixture, TestCase):
             for intent in ("save", "test"):
                 prepared = self.prepare(intent, provider_id="main", name="Rule", draft=self.basic)
                 self.assertEqual(preview_change(prepared).conflicts, [
-                    {"groupId": self.group.pk, "reason": "attribute_unavailable"},
+                    {"scope": "field", "field": "rule.providerId", "reason": "attribute_unavailable"},
                 ])
             with self.assertRaises(SsoRejected) as disabled:
                 self.save(self.basic)

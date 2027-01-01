@@ -36,6 +36,20 @@ isolation, empty-volume startup, worker health and persistence after API
 replacement. See [release checks](../workspace/eval/ReleaseGate.md) for
 candidate verification and host acceptance.
 
+## Identity rule contracts
+
+Django Ninja defines the request and response schemas for identity group rules.
+After a schema change, regenerate the Web validators from the repository root.
+
+```sh
+pnpm --filter @centaeris/identity-rules install --frozen-lockfile
+uv run --frozen --package api python scripts/workspace/identity-rules/generate.py
+```
+
+The Contracts gate runs the same export with `--check` and fails on drift.
+The Web tests cover the generated operations and cross-field checks.
+Keep form drafts separate from validated requests.
+
 ## Test quality
 
 Reuse existing behavioral coverage before adding tests. Add a focused regression

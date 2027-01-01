@@ -9,18 +9,18 @@ def active_members(workspace_id):
     )
 
 
-def _assignments(workspace_id, members, *, issued_at=None):
+def _assignments(workspace_id, members, *, issued_at=None, at=None):
     # A managed group can only grant access through a current identity match.
     manual = WorkspaceGroup.members.through.objects.filter(
         workspacegroup__workspace_id=workspace_id, workspacegroup__kind="custom",
         workspacegroup__identity_group__isnull=True, workspacemembership__in=members,
     )
-    automatic = active_group_matches(workspace_id, issued_at=issued_at).filter(verification__membership__in=members)
+    automatic = active_group_matches(workspace_id, issued_at=issued_at, at=at).filter(verification__membership__in=members)
     return manual, automatic
 
 
-def effective_group_ids(workspace_id, members, *, issued_at=None):
-    manual, automatic = _assignments(workspace_id, members, issued_at=issued_at)
+def effective_group_ids(workspace_id, members, *, issued_at=None, at=None):
+    manual, automatic = _assignments(workspace_id, members, issued_at=issued_at, at=at)
     return manual.values_list("workspacegroup_id", flat=True).union(
         automatic.values_list("rule__target_id", flat=True)
     )

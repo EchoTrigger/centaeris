@@ -1,23 +1,34 @@
 """Workspace administration of sign-in rules and restricted library audiences."""
+from datetime import timedelta
 from uuid import UUID
 
 from django.core import signing
 from django.db import transaction
+from django.http import HttpResponse
+from django.utils import timezone
 from ninja import Body, Router, Status
 from pydantic import Field
 
 from app_core.identity_contract import SsoRejected
-from app_core.identity_group_lifecycle import apply_change, prepare_change, preview_change
-from app_core.identity_group_receipts import RuleRequest
-from app_core.identity_groups import active_group_matches, retained_only_groups
-from app_core.models import IdentityAuditEvent, Source, SourceAudience, WorkspaceGroup, WorkspaceMembership
+from app_core.identity_group_lifecycle import (
+    InvalidRuleState, apply_change, prepare_change, preview_change, rule_snapshot,
+)
+from app_core.identity_group_receipts import RequestIdReused, RuleRequest, impact_subject
+from app_core.identity_groups import retained_only_groups
+from app_core.models import IdentityAuditEvent, Source, SourceAudience, WorkspaceGroup
 from app_core.workspace_access import WORKSPACE_ADMIN_ROLES, locked_workspace_membership_for, workspace_membership_for
 
-from .identity_group_catalog import candidate_draft, catalog, editor_revision, revision as _revision
+from .identity_group_catalog import (
+    candidate_draft, details, editor_revision, group_rules, index, member_rules, options, revision as _revision,
+    search_rules,
+)
 from .identity_group_observation import observe
+from .identity_group_read_schema import (
+    GroupRules, MemberRules, RuleDetails, RuleIndex, RuleOptions, RuleSearch, RuleSearchResult,
+)
 from .identity_group_schema import (
-    ChangeExclusiveSet, ContributingRules, DeleteRule, GroupOption, HistoricalRuleResult, PreviewRequest,
-    RuleAction, RuleDetails, RuleEditor, RuleFieldError, RulePreview, RuleResult, SaveRule,
+    AppliedRule, ChangeExclusiveSet, DeleteRule, GroupOption, HistoricalRuleResult, PreviewRequest,
+    RuleAction, RuleChangeError, RuleFieldError, RulePreview, SaveRule, SavedRule,
 )
 from .response_schema import COMMON_ERROR_RESPONSES
 from .schema import ErrorResponse, StrictSchema
@@ -28,9 +39,12 @@ router = Router(tags=["workspace-members"], by_alias=True)
 RULES = "/workspaces/{workspace_id}/identity-groups"
 RULE = RULES + "/rules/{rule_id}"
 AUDIENCE = "/workspaces/{workspace_id}/sources/{source_id}/audience"
-CONFIRMATION_SALT = "workspace.identity-groups.confirmation.v2"
-WRITE_RESULT = RuleResult | HistoricalRuleResult
-RULE_ERRORS = COMMON_ERROR_RESPONSES | {400: RuleFieldError | ErrorResponse}
+CONFIRMATION_SALT = "workspace.identity-groups.confirmation.v3"
+CONFIRMATION_LIFETIME = timedelta(minutes=5)
+READ_ERRORS = {401: ErrorResponse, 403: ErrorResponse, 404: ErrorResponse, 500: ErrorResponse}
+RULE_ERRORS = READ_ERRORS | {400: RuleFieldError | ErrorResponse, 409: RuleChangeError, 503: ErrorResponse}
+SAVE_RESULT = SavedRule | HistoricalRuleResult
+ACTION_RESULT = AppliedRule | HistoricalRuleResult
 
 
 class AudienceUpdate(StrictSchema):
@@ -47,48 +61,87 @@ def _admin(request, workspace_id, *, lock=False):
     return lookup(request.user, workspace_id, allowed_roles=WORKSPACE_ADMIN_ROLES)
 
 
-@router.get(RULES, auth=session_auth, response={200: RuleEditor} | COMMON_ERROR_RESPONSES)
-def workspace_identity_groups(request, workspace_id: str):
+@router.get(RULES, auth=session_auth, operation_id="identityRuleIndex", response={200: RuleIndex} | READ_ERRORS)
+def workspace_identity_groups(request, response: HttpResponse, workspace_id: str):
+    response["Cache-Control"] = "no-store"
     if not _admin(request, workspace_id):
         return Status(404, {"error": "workspace_not_found"})
-    return catalog(workspace_id)[0]
+    return index(workspace_id)
 
 
-@router.get(RULE, auth=session_auth, response={200: RuleDetails} | COMMON_ERROR_RESPONSES)
-def identity_group_rule(request, workspace_id: str, rule_id: str):
+@router.get(RULES + "/options", auth=session_auth, operation_id="identityRuleOptions",
+            response={200: RuleOptions} | READ_ERRORS)
+def identity_rule_options(request, response: HttpResponse, workspace_id: str):
+    response["Cache-Control"] = "no-store"
     if not _admin(request, workspace_id):
         return Status(404, {"error": "workspace_not_found"})
-    editor, published = catalog(workspace_id)
-    for item in editor["rules"]:
-        if item["ruleId"] == rule_id:
-            return {"revision": editor["revision"], "item": item, "published": published.get(rule_id)}
-    return Status(404, {"error": "identity_group_rule_not_found"})
+    return options(workspace_id)
+
+
+@router.post(RULES + "/rules/search", auth=session_auth, operation_id="searchIdentityRules",
+             response={200: RuleSearchResult, 400: ErrorResponse, 409: RuleChangeError} | READ_ERRORS)
+def search_identity_rules(request, response: HttpResponse, workspace_id: str, payload: RuleSearch):
+    response["Cache-Control"] = "no-store"
+    if not _admin(request, workspace_id):
+        return Status(404, {"error": "workspace_not_found"})
+    result = search_rules(workspace_id, payload)
+    if result is None:
+        return Status(409, {"error": "identity_groups_changed", "reason": "revisionChanged"})
+    return result
+
+
+@router.get(RULE, auth=session_auth, operation_id="identityRuleDetails", response={200: RuleDetails} | READ_ERRORS)
+def identity_group_rule(request, response: HttpResponse, workspace_id: str, rule_id: str):
+    response["Cache-Control"] = "no-store"
+    if not _admin(request, workspace_id):
+        return Status(404, {"error": "workspace_not_found"})
+    return details(workspace_id, rule_id) or Status(404, {"error": "identity_group_rule_not_found"})
+
+
+@router.get(RULES + "/groups/{group_id}/rules", auth=session_auth, operation_id="identityGroupRules",
+            response={200: GroupRules} | READ_ERRORS)
+def group_identity_rules(request, response: HttpResponse, workspace_id: str, group_id: str):
+    response["Cache-Control"] = "no-store"
+    if not _admin(request, workspace_id):
+        return Status(404, {"error": "workspace_not_found"})
+    return group_rules(workspace_id, group_id) or Status(404, {"error": "identity_group_rule_not_found"})
 
 
 @router.get(RULES + "/groups/{group_id}/members/{membership_id}/rules", auth=session_auth,
-            response={200: ContributingRules} | COMMON_ERROR_RESPONSES)
-def contributing_identity_group_rules(request, workspace_id: str, group_id: str, membership_id: str):
+            operation_id="identityMemberRules", response={200: MemberRules} | READ_ERRORS)
+def contributing_identity_group_rules(
+    request, response: HttpResponse, workspace_id: str, group_id: str, membership_id: str,
+):
+    response["Cache-Control"] = "no-store"
     if not _admin(request, workspace_id):
         return Status(404, {"error": "workspace_not_found"})
-    if (not WorkspaceMembership.objects.filter(workspace_id=workspace_id, pk=membership_id).exists()
-            or not WorkspaceGroup.objects.filter(workspace_id=workspace_id, kind="custom", pk=group_id).exists()):
-        return Status(404, {"error": "identity_group_rule_not_found"})
-    ids = active_group_matches(workspace_id).filter(
-        verification__membership_id=membership_id, rule__target_id=group_id, rule__definition__deleted_at=None,
-    ).values_list("rule__definition_id", flat=True)
-    return {"ruleIds": sorted(set(map(str, ids)))}
+    result = member_rules(workspace_id, group_id, membership_id)
+    return result or Status(404, {"error": "identity_group_rule_not_found"})
+
+
+class _Changed(SsoRejected):
+    def __init__(self, reason):
+        super().__init__("identity_groups_changed", 409)
+        self.reason = reason
 
 
 def _failure(error):
     body = {"error": error.code}
     if error.code == "identity_group_expression_invalid":
         body["field"] = "rule.condition.expression"
+    if error.status == 409:
+        if isinstance(error, RequestIdReused):
+            body["reason"] = "requestIdReused"
+        elif isinstance(error, _Changed):
+            body["reason"] = error.reason
+        else:
+            body["reason"] = "invalidState" if error.code == "identity_groups_conflict" else "impactChanged"
     return Status(error.status, body)
 
 
 def _validate_revision(workspace_id, revision):
     if revision != editor_revision(workspace_id):
-        raise SsoRejected("identity_groups_changed", 409)
+        raise _Changed("revisionChanged")
 
 
 def _prepare(actor, workspace_id, intent, payload, rule_id, group_id):
@@ -116,35 +169,53 @@ def _binding(change, revision, preview):
     return _revision([
         change.actor.pk, change.workspace_id, revision, change.intent,
         str(change.rule.pk) if change.rule else None, change.remove_assignments, change.group_id,
-        change.exclusive_set, preview.fingerprint, preview.impact,
+        change.exclusive_set, preview.fingerprint, preview.impact, preview.retention,
     ])
 
 
 def _check_confirmation(change, payload, preview):
     try:
-        token = signing.loads(payload.confirmation, salt=CONFIRMATION_SALT, max_age=300, fallback_keys=[])
+        token = signing.loads(
+            payload.confirmation, salt=CONFIRMATION_SALT, max_age=CONFIRMATION_LIFETIME, fallback_keys=[],
+        )
+    except signing.SignatureExpired:
+        raise _Changed("confirmationExpired") from None
     except signing.BadSignature:
-        raise SsoRejected("identity_groups_changed", 409) from None
+        raise _Changed("impactChanged") from None
     if token != _binding(change, payload.revision, preview):
-        raise SsoRejected("identity_groups_changed", 409)
+        raise _Changed("impactChanged")
 
 
-@router.post(RULES + "/preview", auth=session_auth, response={200: RulePreview} | RULE_ERRORS)
-def preview_identity_groups(request, workspace_id: str, payload: Body[PreviewRequest]):
+@router.post(RULES + "/preview", auth=session_auth, operation_id="identityRulePreview",
+             response={200: RulePreview} | RULE_ERRORS)
+def preview_identity_groups(request, response: HttpResponse, workspace_id: str, payload: Body[PreviewRequest]):
+    response["Cache-Control"] = "no-store"
     if not _admin(request, workspace_id):
         return Status(404, {"error": "workspace_not_found"})
+    base = {"intent": payload.intent, "revision": payload.revision}
+    rule_id = getattr(payload, "rule_id", None)
+    group_id = getattr(payload, "group_id", None)
     try:
-        change = _prepare(request.user, workspace_id, payload.intent, payload,
-                          getattr(payload, "rule_id", None), getattr(payload, "group_id", None))
-        preview = preview_change(change, validate=lambda: _validate_revision(workspace_id, payload.revision))
-        test = observe(change, payload) if payload.intent == "test" and not preview.conflicts else None
-        token = None
-        if payload.intent not in ("save", "test") and not preview.conflicts:
-            token = signing.dumps(_binding(change, payload.revision, preview), salt=CONFIRMATION_SALT)
+        change = _prepare(request.user, workspace_id, payload.intent, payload, rule_id, group_id)
+        with rule_snapshot() as at:
+            _validate_revision(workspace_id, payload.revision)
+            preview = preview_change(change)
+            if preview.conflicts:
+                return {**base, "kind": "conflict", "issues": preview.conflicts}
+            if payload.intent == "save":
+                return {**base, "kind": "validation", "affectedGroupIds": preview.affected_group_ids}
+            if payload.intent == "test":
+                return {**base, "kind": "test", "result": observe(change, payload.observation, at)}
+        expires_at = timezone.now().replace(microsecond=0) + CONFIRMATION_LIFETIME
         return {
-            "affectedGroupIds": preview.affected_group_ids, "conflicts": preview.conflicts,
-            "impact": preview.impact, "test": test, "confirmation": token,
+            **base, "kind": "impact", "subject": impact_subject(rule_id, group_id), "impact": preview.impact,
+            "confirmation": signing.dumps(_binding(change, payload.revision, preview), salt=CONFIRMATION_SALT),
+            "expiresAt": expires_at.isoformat(), "retention": preview.retention,
         }
+    except InvalidRuleState as error:
+        return {**base, "kind": "conflict", "issues": [
+            {"scope": "rule", "ruleId": rule_id, "reason": error.reason},
+        ]}
     except SsoRejected as error:
         return _failure(error)
 
@@ -188,37 +259,44 @@ def _write(request, workspace_id, payload, intent, *, rule_id=None, group_id=Non
         return _failure(error)
 
 
-@router.post(RULES + "/rules", auth=session_auth, response={201: WRITE_RESULT} | RULE_ERRORS)
+@router.post(RULES + "/rules", auth=session_auth, operation_id="createIdentityRule",
+             response={201: SAVE_RESULT} | RULE_ERRORS)
 def create_identity_group_rule(request, workspace_id: str, payload: SaveRule):
     return _write(request, workspace_id, payload, "save")
 
 
-@router.put(RULE, auth=session_auth, response={200: WRITE_RESULT} | RULE_ERRORS)
+@router.put(RULE, auth=session_auth, operation_id="updateIdentityRule",
+            response={200: SAVE_RESULT} | RULE_ERRORS)
 def update_identity_group_rule(request, workspace_id: str, rule_id: str, payload: SaveRule):
     return _write(request, workspace_id, payload, "save", rule_id=rule_id)
 
 
-@router.post(RULE + "/activate", auth=session_auth, response={200: WRITE_RESULT} | RULE_ERRORS)
+@router.post(RULE + "/activate", auth=session_auth, operation_id="activateIdentityRule",
+             response={200: ACTION_RESULT} | RULE_ERRORS)
 def activate_identity_group_rule(request, workspace_id: str, rule_id: str, payload: RuleAction):
     return _write(request, workspace_id, payload, "activate", rule_id=rule_id)
 
 
-@router.post(RULE + "/deactivate", auth=session_auth, response={200: WRITE_RESULT} | RULE_ERRORS)
+@router.post(RULE + "/deactivate", auth=session_auth, operation_id="deactivateIdentityRule",
+             response={200: ACTION_RESULT} | RULE_ERRORS)
 def deactivate_identity_group_rule(request, workspace_id: str, rule_id: str, payload: RuleAction):
     return _write(request, workspace_id, payload, "deactivate", rule_id=rule_id)
 
 
-@router.post(RULE + "/revoke", auth=session_auth, response={200: WRITE_RESULT} | RULE_ERRORS)
+@router.post(RULE + "/revoke", auth=session_auth, operation_id="revokeIdentityRule",
+             response={200: ACTION_RESULT} | RULE_ERRORS)
 def revoke_identity_group_rule(request, workspace_id: str, rule_id: str, payload: RuleAction):
     return _write(request, workspace_id, payload, "revoke", rule_id=rule_id)
 
 
-@router.post(RULE + "/delete", auth=session_auth, response={200: WRITE_RESULT} | RULE_ERRORS)
+@router.post(RULE + "/delete", auth=session_auth, operation_id="deleteIdentityRule",
+             response={200: ACTION_RESULT} | RULE_ERRORS)
 def delete_identity_group_rule(request, workspace_id: str, rule_id: str, payload: DeleteRule):
     return _write(request, workspace_id, payload, "delete", rule_id=rule_id)
 
 
-@router.put(RULES + "/groups/{group_id}/exclusive-set", auth=session_auth, response={200: WRITE_RESULT} | RULE_ERRORS)
+@router.put(RULES + "/groups/{group_id}/exclusive-set", auth=session_auth, operation_id="changeIdentityExclusiveSet",
+            response={200: ACTION_RESULT} | RULE_ERRORS)
 def change_identity_group_exclusive_set(request, workspace_id: str, group_id: str, payload: ChangeExclusiveSet):
     return _write(request, workspace_id, payload, "changeExclusiveSet", group_id=group_id)
 

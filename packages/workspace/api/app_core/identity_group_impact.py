@@ -74,6 +74,7 @@ class ChangePreview:
     conflicts: list[dict]
     impact: dict | None = None
     fingerprint: str = ""
+    retention: dict | None = None
     expected: ExpectedMemberships | None = field(default=None, compare=False, repr=False)
 
 
@@ -280,4 +281,18 @@ def project_impact(change, scope, keep, own, *, lock=False):
         expected = ExpectedMemberships(
             scope.related, after, effective, (before - after) | reissued, min(deadlines, default=None), expiries,
         )
-    return ChangePreview([row["groupId"] for row in impact["groups"]], [], impact, digest, expected)
+    retention = None
+    if change.intent == "deactivate" or (change.intent == "delete" and not change.remove_assignments):
+        # Existing assignments keep their original deadlines. Ignore unrelated
+        # contributions to the same targets, even from the same exclusive set.
+        until = [
+            min(row.valid_until, row.verification__expires_at)
+            for row in evidence["matches"] if row.rule_id in own
+        ]
+        retention = {
+            "count": impact["members"], "earliest": min(until).isoformat() if until else None,
+            "latest": max(until).isoformat() if until else None,
+        }
+    return ChangePreview(
+        [row["groupId"] for row in impact["groups"]], [], impact, digest, retention=retention, expected=expected,
+    )

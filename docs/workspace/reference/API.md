@@ -182,14 +182,19 @@ administrator's local account.
 
 ## Sign-in groups and library access
 
-The following paths are relative to `/api/workspaces/{workspaceId}`. Use an
-owner or administrator session and send a CSRF token with each write.
+The paths below are relative to `/api/workspaces/{workspaceId}`. Rule operations
+require an owner or administrator session. Send a CSRF token with every
+`POST`, `PUT`, and `PATCH`, including searches and previews.
 
 | Method and path | Result |
 |---|---|
-| `GET /identity-groups` | Returns `revision`, available providers and directory groups, target groups, and live rule summaries. |
-| `GET /identity-groups/rules/{ruleId}` | Returns `revision`, the summary `item` and the last `published` rule, or `null` before first activation. |
-| `POST /identity-groups/preview` | Validates a candidate, tests one observation or calculates the effect of an action. Never changes membership. |
+| `GET /identity-groups` | Returns `revision`, `rules`, and the actions available or blocked for rule creation. |
+| `GET /identity-groups/rules/{ruleId}` | Returns `revision`, `summary`, `candidate`, `published`, `canChangeProvider`, and the referenced `directoryGroups`. Before first activation, `published` is `null`. |
+| `GET /identity-groups/options` | Returns `revision`, `providers` with allowed attributes and directory groups, `targets`, and `limits`. |
+| `POST /identity-groups/rules/search` | Searches candidate conditions. Accepts `{revision, query}` and returns `{revision, ruleIds}`. Keep expression text in the request body. |
+| `GET /identity-groups/groups/{groupId}/rules` | Returns the group, its actions and rule links, `effectiveCount`, `conflictCount`, and `conflicts` at a given `revision`. |
+| `GET /identity-groups/groups/{groupId}/members/{membershipId}/rules` | Returns `revision`, `groupId`, `membershipId`, `userId`, and the current `sources` with their expiry times and exclusion status. |
+| `POST /identity-groups/preview` | Validates a candidate, tests one observation, or calculates the effect of an action without changing membership. |
 | `POST /identity-groups/rules` | Saves a new inactive candidate. Returns HTTP 201. |
 | `PUT /identity-groups/rules/{ruleId}` | Updates an inactive candidate. The provider is fixed after first activation. |
 | `POST /identity-groups/rules/{ruleId}/activate` | Publishes the saved candidate and reconciles assignments supported by current evidence. |
@@ -197,41 +202,52 @@ owner or administrator session and send a CSRF token with each write.
 | `POST /identity-groups/rules/{ruleId}/revoke` | Revokes this inactive rule's assignments, including assignments retained after deletion. |
 | `POST /identity-groups/rules/{ruleId}/delete` | Deletes an inactive rule. Send `removeAssignments` explicitly. The editor defaults to `false`. |
 | `PUT /identity-groups/groups/{groupId}/exclusive-set` | Changes `exclusiveSet` for a managed group across all sources. An empty string removes the group from its set. |
-| `GET /identity-groups/groups/{groupId}/members/{membershipId}/rules` | Lists the live rules currently contributing this assignment. |
 | `PATCH /members/{membershipId}/identity-groups` | Sets and returns `{identityGroupsPaused}`. The existing member management hierarchy applies. |
 | `GET /sources/{sourceId}/audience` | Returns `revision`, eligible `groups`, and selected `groupIds`. |
 | `PUT /sources/{sourceId}/audience` | Saves `{revision, groupIds}` and returns the updated audience. An empty list removes the restriction. |
 
-#### Save and test a rule
+### Rule summaries and group links
 
-Read the editor first. Send `{revision, requestId, rule}` to create or update
-one rule. The previous whole-list `PUT /identity-groups` is no longer available.
-Existing single-target rules keep their IDs. A rule names a provider, 1–100
-custom groups and up to 100 excluded workspace user IDs. The example uses
-synthetic IDs and a string length condition.
+The index omits conditions and expressions. Each summary reports `state`,
+`source.status`, `availableActions`, and `blockedActions` with reasons.
+`publication` is `neverPublished`, `unchanged`, or `changed`. Compare
+`candidateTargets` and `publishedTargets` to see which groups each version
+targets. `retained` reports the member count and the first and last deadlines.
+
+Group `links` with `kind: "rule"` list one or more `relations` from
+`candidateTarget`, `publishedTarget`, and `retainedAssignment`. Deleted rules
+leave the index. A `deletedRetention` link identifies a deleted rule whose
+remaining assignments can still be revoked.
+
+### Save and test a rule
+
+Use the same `revision` across the index, details, and options. Send
+`{revision, requestId, rule}` to create or update one rule. A rule names a
+provider, 1 to 100 custom groups, and up to 100 distinct workspace user IDs
+to exclude. The example `rule` uses synthetic IDs and a string length condition.
 
 ```json
 {
-  "name": "Short identifiers",
-  "providerId": "campus",
-  "condition": {
-    "mode": "basic",
-    "match": "all",
-    "conditions": [
-      {"attribute": "user", "operator": "lengthAtMost", "values": [8]}
-    ]
-  },
-  "targets": [{"groupId": "group_example", "exclusiveSet": ""}],
-  "excludedUserIds": []
+	"name": "Short identifiers",
+	"providerId": "campus",
+	"condition": {
+		"mode": "basic",
+		"match": "all",
+		"conditions": [
+			{"attribute": "user", "operator": "lengthAtMost", "values": [8]}
+		]
+	},
+	"targets": [{"groupId": "group_example", "exclusiveSet": ""}],
+	"excludedUserIds": []
 }
 ```
 
-- `basic` accepts `all` or `any` with 1–16 conditions. Supply one value for
+- `basic` accepts `all` or `any` with 1 to 16 conditions. Supply one value for
   `equals` or array `contains`, up to 64 distinct values for `in`, no values
   for `exists`, or one positive integer for `lengthAtMost`.
 - `advanced` accepts a single `expression` in the restricted CEL environment.
-  Both modes use the same isolated evaluator. The provider allowlist applies
-  to both. See [Sign-in group rules](Configuration.md#sign-in-group-rules).
+  Both modes use the same isolated evaluator and provider allowlist.
+  See [Sign-in group rules](Configuration.md#sign-in-group-rules).
 - `directory` takes a stable `directoryGroupId` from a managed connection.
   Recreating a group with the same display name produces a different ID.
 
@@ -240,39 +256,73 @@ Groups with manual members cannot become automatic groups. A first publication
 can set an initial exclusive set. For managed groups send the existing value.
 Conflicting matches within a set grant neither group.
 
-Preview sends `revision` and `intent`. For `save` or `test`, include the candidate
-`rule` and its `ruleId` when editing. For `test`, supply exactly one of
-`sampleAttributes` or `membershipId`. Directory tests require a member.
-A synthetic sample cannot create evidence. A member test can report current
-effective groups, conflicts, exclusions and the verification time. If the
-needed sign-in attributes were never stored, `matched` is `null` with reason
-`needs_verification`. Missing directory evidence yields `directory_unavailable`.
+Every preview requires `revision` and `intent`. For `save` or `test`, include
+the candidate `rule` and its `ruleId` when editing. A successful `save` preview
+returns `kind: "validation"` with `affectedGroupIds`. A `test` preview returns
+`kind: "test"` with a `result` for one required `observation`.
 
-#### Confirm and apply a change
+| Value of `observation` | Result |
+|---|---|
+| `{"kind":"sample","sampleAttributes":{"user":"00000001"}}` | With the example rule, `matched` is `true`. The nine-character string `"000000001"` returns `false`. A numeric `user` yields `invalid_type`. An absent `user` yields `missing`. |
+| `{"kind":"member","membershipId":"member_example"}` | Reports `paused`, `excluded`, `currentEffectiveGroupIds`, `currentConflictingGroupIds`, `observedAt`, and `verifiedAt` alongside `matched` and `reason`. |
 
-Preview `activate`, `deactivate`, `revoke` or `delete` with `ruleId`. Include
+The server never echoes sample attributes or uses them as identity evidence.
+A member test cannot replay past sign-in attributes. It returns `matched: null`
+with `needs_verification` for sign-in conditions. Directory tests require a
+member. Missing current directory evidence yields `directory_unavailable`.
+
+### Preview and apply a change
+
+Preview `activate`, `deactivate`, `revoke`, or `delete` with `ruleId`. Include
 `removeAssignments` for deletion. Preview `changeExclusiveSet` with `groupId`
-and `exclusiveSet`. Check `conflicts` and `affectedGroupIds`. The `impact`
-distinguishes unique members from member/group assignments. An assignment
-replaced under a different condition counts once in both `removed` and `added`.
-Its former authorization cannot resume earlier work. A `null` pending count
-means that the full population is unknown.
+and `exclusiveSet`. Any preview can return HTTP 200 with `kind: "conflict"`.
+Each entry in `issues` identifies a `field`, `target`, `workspace`, or `rule`
+scope and a reason. Only `kind: "impact"` includes a `confirmation`.
 
-Send `revision`, a fresh UUID `requestId`, the returned `confirmation` and the
-same action options to the action endpoint. The confirmation expires after
-five minutes. The server verifies the actor, options, configuration and
-underlying evidence again under lock. Preview again after HTTP 409. If a
-response is lost, retry the identical request with its original ID. Only the
-original administrator with current access can replay that receipt. Successful
-rule writes return `{revision, ruleId, impact}`. A group change returns a null
-`ruleId`. Reload the editor after success.
+An impact preview identifies its `subject` by `kind` and `ruleId` or `groupId`.
+The `impact` counts distinct `members` and distinct member and group pairs in
+`assignments`. A reissued assignment counts once in `assignments` and once in
+each of `distribution.removed` and `distribution.added`. Its former authorization
+cannot resume earlier work. `effectiveMembersChanged` counts distinct people
+whose effective groups change. Each direct or related group reports `effective`
+counts for `gained`, `lost`, and `unchanged`. A `null` value for `pending` means
+the full population is unknown.
+
+For deactivation or deletion with `removeAssignments: false`, `retention`
+reports `count`, `earliest`, and `latest`. Each assignment expires at the
+earlier of its own deadline and the verification deadline. With no retained
+members, both times are `null`. Other actions return `retention: null`.
+
+Send `revision`, a fresh UUID `requestId`, the returned `confirmation`, and
+the same action options to the action endpoint. The confirmation expires at
+`expiresAt` after five minutes. The server verifies the actor, options,
+configuration, evidence, and impact again under lock.
+
+### Write receipts and retries
+
+All rule writes return `revision` and `requestId`. The receipt `kind` determines
+the other fields.
+
+| `kind` | Meaning |
+|---|---|
+| `saved` | The server saved an inactive candidate with this `ruleId`. |
+| `applied` | The server applied `intent` to `subject` and reports the resulting `impact`. |
+| `historical` | A replay of an older receipt returns `action`, `ruleId`, and `historicalImpact`. Older receipts lack per-group eligibility changes. |
+
+If a response is lost, retry the identical request with its original ID.
+Only the original administrator with current access can replay that receipt.
+Reusing the ID for another operation returns HTTP 409 with `requestIdReused`.
+For `revisionChanged`, `impactChanged`, `confirmationExpired`, or `invalidState`,
+reload the current state and preview the intended change again. Refresh the
+index after a successful write.
+
+### Membership and library access
 
 Group list entries include `identityManaged`. A managed roster is read-only.
-Use the contributing rule's exclusion list to exclude a user from all of its
-targets. Other rules remain independent. A member's `identityGroupsPaused`
-blocks automatic access across sessions and preserves manual memberships.
-Deleted rules disappear from the rule list. Groups expose `retainedRules`
-while unexpired assignments can still be revoked.
+Use the member's decimal `userId` in `excludedUserIds` to exclude that user
+from all targets of one rule. Other rules remain independent.
+`identityGroupsPaused` blocks automatic access across sessions and preserves
+manual memberships.
 
 A restricted library requires a matching group grant. Selecting an audience
 does not create a grant. Owners and workspace administrators retain control.

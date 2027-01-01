@@ -107,6 +107,10 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual({key for key, value in selected.items() if value},
                          {"worker", "workspaceRust", "workspacePython", "docker"})
 
+    def test_generated_identity_rules_check_the_producer_and_consumer(self):
+        selected = select_products(["packages/workspace/web/src/routes/IdentityGroups.generated.ts"])
+        self.assertEqual({key for key, value in selected.items() if value}, {"workspacePython", "web", "docker"})
+
     def test_api_test_only_changes_use_the_python_gate(self):
         for path in ("packages/workspace/api/app_core/test_workspace_run_lease.py", "packages/workspace/api/app_core/tests.py"):
             selected = select_products([path])

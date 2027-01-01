@@ -23,6 +23,7 @@ VALIDATION_ERROR_CODES = {
     "delete_identity_group_rule": "identity_groups_invalid",
     "change_identity_group_exclusive_set": "identity_groups_invalid",
     "preview_identity_groups": "identity_groups_invalid",
+    "search_identity_rules": "identity_groups_invalid",
     "install_workspace": "installation_invalid",
     "update_workspace_profile": "workspace_profile_invalid",
     "update_identity_provider": "identity_provider_request_invalid",

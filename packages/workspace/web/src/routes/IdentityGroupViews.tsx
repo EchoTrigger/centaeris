@@ -3,7 +3,7 @@ import { Search } from "lucide-react";
 import { t } from "../i18n";
 import { memberLabel } from "../memberLabel";
 import type { Failure } from "./IdentityGroupApi";
-import { type Catalog, type Item, type Member, type Preview, type Rule, groupName } from "./IdentityGroupRules";
+import { type Item, type Member, type Preview, type Rule, type RuleDetails, type RuleOptions, groupName, ruleGroups } from "./IdentityGroupRules";
 
 type Option = { id: string; label: string; disabled?: boolean };
 
@@ -82,44 +82,59 @@ export function ErrorNotice({ error, retry, compare, compareRef }: {
   </div>;
 }
 
-export function Conflicts({ catalog, preview }: { catalog: Catalog; preview?: Preview }) {
-  if (!preview?.conflicts.length) return null;
-  return <div className="igError" role="alert">{preview.conflicts.map(({ groupId, reason }) =>
-    <div key={groupId + reason}>{groupId && <strong>{groupName(catalog, groupId)} · </strong>}{t("identityGroups." + reason)}</div>)}</div>;
+export function Conflicts({ groups, preview }: { groups: Item["candidateTargets"]; preview?: Preview }) {
+  if (preview?.kind !== "conflict") return null;
+  return <div className="igError" role="alert">{preview.issues.map(issue => {
+    const key = JSON.stringify(issue);
+    if (issue.scope === "workspace") return <div key={key}>{t("identityGroups.target_limit", {
+      limit: issue.limit, current: issue.current, requested: issue.requested,
+    })}</div>;
+    return <div key={key}>
+      {issue.scope === "target" && <strong>{groupName(groups, issue.groupId)} · </strong>}
+      {t("identityGroups." + issue.reason)}
+    </div>;
+  })}</div>;
 }
 
-export function conditionText(catalog: Catalog, rule: Rule) {
+function conditionText(rule: Rule, directories: RuleDetails["directoryGroups"]) {
   const c = rule.condition;
   if (c.mode === "advanced") return c.expression;
   if (c.mode === "directory") {
-    const provider = catalog.providers.find(p => p.id === rule.providerId);
-    const name = provider?.directoryGroups.find(g => g.id === c.directoryGroupId)?.name;
-    return t("identityGroups.directory") + " · " + (name ?? c.directoryGroupId);
+    return t("identityGroups.directory") + " · " + groupName(directories, c.directoryGroupId);
   }
   const lines = c.conditions.map(row => [row.attribute, t("identityGroups." + row.operator),
     row.values.map(value => JSON.stringify(value)).join(", ")].join(" ").trim());
   return lines.length > 1 ? [t("identityGroups." + c.match), ...lines].join("\n") : lines[0];
 }
 
+export function Expiry({ retention: { earliest, latest } }: { retention: Item["retained"] }) {
+  return earliest && latest ? <p>{t("identityGroups.expiry", {
+    start: new Date(earliest).toLocaleString(), end: new Date(latest).toLocaleString(),
+  })}</p> : null;
+}
+
 export function Status({ item }: { item: Item }) {
   return <div className="igStatus">
     <span data-state={item.state}>{t("identityGroups." + item.state)}</span>
-    {!item.version ? <small>{t("identityGroups.never")}</small> : item.hasChanges && <small>{t("identityGroups.changes")}</small>}
-    {!item.sourceAvailable && <small>{t("identityGroups.attribute_unavailable")}</small>}
+    {item.publication === "neverPublished" && <small>{t("identityGroups.never")}</small>}
+    {item.publication === "changed" && <small>{t("identityGroups.changes")}</small>}
+    {item.source.status !== "available" && <small>{t("identityGroups." + item.source.status)}</small>}
     {item.retained.count > 0 && <small>{t("identityGroups.kept", { total: item.retained.count })}</small>}
   </div>;
 }
 
-export function RuleComparison({ catalog, rule, previous, members, local }: {
-  catalog: Catalog; rule: Rule; previous?: Rule | null; members?: Member[]; local?: boolean;
+export function RuleComparison({ detail, options, rule, previous, members, local }: {
+  detail?: RuleDetails; options?: RuleOptions; rule: Rule; previous?: Rule | null; members?: Member[]; local?: boolean;
 }) {
+  const groups = options?.targets ?? (detail ? ruleGroups(detail.summary) : []);
   function cells(data: Rule) {
-    const source = catalog.providers.find(p => p.id === data.providerId);
+    const provider = options?.providers.find(p => p.id === data.providerId);
+    const source = provider ?? detail?.summary.source;
     return [
       data.name,
       source ? source.displayName + " · " + source.id : data.providerId,
-      conditionText(catalog, data),
-      data.targets.map(target => [groupName(catalog, target.groupId), target.exclusiveSet].filter(Boolean).join(" · ")).join("\n"),
+      conditionText(data, provider?.directoryGroups ?? detail?.directoryGroups ?? []),
+      data.targets.map(target => [groupName(groups, target.groupId), target.exclusiveSet].filter(Boolean).join(" · ")).join("\n"),
       data.excludedUserIds.map(id => {
         const member = members?.find(m => m.userId === id);
         return member ? memberLabel(member) + " · " + id : id;

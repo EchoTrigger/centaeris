@@ -41,6 +41,8 @@ def select_products(paths):
         if path in shared or path.startswith(".github/workflows/"):
             selected.update(PRODUCTS)
             continue
+        if path.startswith("packages/workspace/web/src/routes/IdentityGroup") and path.endswith(".generated.ts"):
+            selected.add("workspacePython")
         if path.startswith("packages/workspace/api/app_core/") and path.endswith(".py"):
             filename = path.removeprefix("packages/workspace/api/app_core/")
             if "/" not in filename and (filename == "tests.py" or filename.startswith("test_")):

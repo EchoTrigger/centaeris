@@ -25,7 +25,7 @@ from .models import (
 )
 from .shared_source_scope import can_select_shared_sources
 from .sso_config import provider_for
-from .test_identity_group_http import RuleHttp
+from .test_identity_group_http import RULE, RuleHttp
 from .test_sso import BrowserFlow
 
 
@@ -107,28 +107,28 @@ class DirectoryGroupFixture(RuleHttp, BrowserFlow):
 
 class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
     def test_preview_save_rename_delete_and_recreate_with_same_name(self):
-        self.assertEqual(self.rule_request()["providers"], [{
+        self.assertEqual(self.rule_request("get", "/options")["providers"], [{
             "id": "main", "displayName": "main", "attributes": [],
             "directoryGroups": [{"id": str(self.team.pk), "name": "Readers"}],
         }])
         self.verify()
         preview = self.preview_rule("save", rule=self.rule)
-        self.assertEqual(preview["conflicts"], [])
+        self.assertEqual(preview["kind"], "validation")
         self.assertEqual(preview["affectedGroupIds"], [self.group.pk])
         self.assert_groups()
         draft = self.save_candidate(self.rule)
         self.assert_groups()
         rule_id = draft["ruleId"]
         saved = self.rule_action("activate", rule_id)
-        self.assertEqual(self.rule_request()["rules"][0]["rule"], self.rule)
+        self.assertEqual(self.rule_request("get", RULE, rule_id=rule_id)["candidate"], self.rule)
         self.assert_groups(self.group.pk)
         self.assertFalse(self.group.members.exists())
         self.team.display_name = "New name"
         self.team.save()
         self.preview_rule("deactivate", ruleId=rule_id, revision=saved["revision"], status=409)
-        renamed = self.rule_request()
-        self.assertEqual(renamed["rules"][0]["rule"], self.rule)
-        self.assertEqual(renamed["providers"][0]["directoryGroups"][0]["name"], "New name")
+        renamed = self.rule_request("get", RULE, rule_id=rule_id)
+        self.assertEqual(renamed["candidate"], self.rule)
+        self.assertEqual(renamed["directoryGroups"][0]["name"], "New name")
         self.assert_groups(self.group.pk)
         self.team.deleted_at = timezone.now()
         self.team.save()
@@ -138,9 +138,9 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         refresh_directory_groups(self.directory, {self.person.pk})
         self.verify()
         self.assert_groups()
-        stale = self.rule_request()["rules"][0]
-        self.assertEqual(stale["rule"], self.rule)
-        self.assertFalse(stale["sourceAvailable"])
+        stale = self.rule_request("get", RULE, rule_id=rule_id)
+        self.assertEqual(stale["candidate"], self.rule)
+        self.assertEqual(stale["summary"]["source"]["status"], "directoryUnavailable")
         self.rule_action("deactivate", rule_id)
         condition = {"mode": "directory", "directoryGroupId": str(same_name.pk)}
         self.save_candidate({**self.rule, "condition": condition}, rule_id)
@@ -152,8 +152,8 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
         rule = {**self.rule, "targets": [
             {"groupId": group.pk, "exclusiveSet": "category"} for group in (self.group, other)
         ]}
-        self.assertCountEqual(self.preview_rule("save", rule=rule)["conflicts"], [
-            {"groupId": group.pk, "reason": "exclusive_set"} for group in (self.group, other)
+        self.assertCountEqual(self.preview_rule("save", rule=rule)["issues"], [
+            {"scope": "target", "groupId": group.pk, "reason": "exclusive_set"} for group in (self.group, other)
         ])
         self.save_candidate(rule, status=409)
         self.assertEqual(self.rule_request()["rules"], [])
@@ -182,7 +182,7 @@ class DirectoryGroupTests(DirectoryGroupFixture, TestCase):
     def test_registration_only_and_profile_observations_cannot_grant_directory_groups(self):
         self.directory.managed = False
         self.directory.save()
-        self.assertEqual(self.rule_request()["providers"], [])
+        self.assertEqual(self.rule_request("get", "/options")["providers"], [])
         self.save_candidate(self.rule, status=400)
         self.directory.managed = True
         self.directory.save()

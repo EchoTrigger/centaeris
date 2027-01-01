@@ -10,7 +10,7 @@ from .identity_groups import active_group_matches
 from .models import (
     IdentityAuditEvent, IdentityGroup, IdentityGroupRule, Source, SourceGrant, Workspace, WorkspaceGroup,
 )
-from .test_identity_group_http import RuleHttp
+from .test_identity_group_http import RULE, RuleHttp
 from .test_identity_provisioning import ProvisioningFlow
 from .test_managed_identity_providers import ORIGIN
 
@@ -58,27 +58,27 @@ class GroupManagementTests(RuleHttp, ProvisioningFlow, TestCase):
             "targets": [{"groupId": other.pk, "exclusiveSet": "role"}],
         }
         preview = self.preview_rule("save", rule=second)
-        self.assertCountEqual(preview["conflicts"], [
-            {"groupId": group.pk, "reason": "exclusive_set"} for group in (self.group, other)
+        self.assertCountEqual(preview["issues"], [
+            {"scope": "target", "groupId": group.pk, "reason": "exclusive_set"} for group in (self.group, other)
         ])
         self.save_candidate(second, status=409)
         self.assertFalse(IdentityGroup.objects.filter(group=other).exists())
         second["targets"][0]["exclusiveSet"] = ""
-        self.assertEqual(self.preview_rule("save", rule=second)["conflicts"], [])
+        self.assertEqual(self.preview_rule("save", rule=second)["kind"], "validation")
         self.publish_rule(second)
 
     def test_preview_then_save_and_replace_revokes_old_result_without_affecting_an_unchanged_rule(self):
-        config = self.rule_request()
+        config = self.rule_request("get", "/options")
         self.assertEqual(config["providers"], [{
             "id": "campus", "displayName": "Campus", "attributes": ["category"], "directoryGroups": [],
         }])
         preview = self.preview_rule("save", rule=self.rule)
-        self.assertEqual(preview["conflicts"], [])
+        self.assertEqual(preview["kind"], "validation")
         self.assertEqual(preview["affectedGroupIds"], [self.group.pk])
         self.assertFalse(IdentityGroup.objects.exists())
         draft = self.save_candidate(self.rule)
         rule_id = draft["ruleId"]
-        self.assertEqual(self.rule_request()["rules"][0]["rule"], self.rule)
+        self.assertEqual(self.rule_request("get", RULE, rule_id=rule_id)["candidate"], self.rule)
         self.assertFalse(IdentityGroup.objects.exists())
         self.rule_request("post", "/rules", {
             "revision": config["revision"], "requestId": str(uuid4()), "rule": self.rule,
@@ -134,7 +134,10 @@ class GroupManagementTests(RuleHttp, ProvisioningFlow, TestCase):
         self.rule_request("post", "/rules", data, status=409)
         self.rule["condition"]["conditions"][0]["attribute"] = "privateField"
         preview = self.preview_rule("save", rule=self.rule)
-        self.assertEqual({c["reason"] for c in preview["conflicts"]}, {"manual_members", "attribute_unavailable"})
+        self.assertCountEqual(preview["issues"], [
+            {"scope": "target", "groupId": self.group.pk, "reason": "manual_members"},
+            {"scope": "field", "field": "rule.condition", "reason": "attribute_unavailable"},
+        ])
         self.save_candidate(self.rule, status=409)
         self.assertTrue(self.group.members.filter(pk=self.membership.pk).exists())
         self.assertFalse(IdentityGroupRule.objects.exists())
@@ -151,11 +154,12 @@ class GroupManagementTests(RuleHttp, ProvisioningFlow, TestCase):
         rule_id = self.publish_rule(second)
         self.toggle(self.version, False)
         disabled = self.rule_request()
-        self.assertEqual(disabled["providers"], [])
-        self.assertFalse(any(item["sourceAvailable"] for item in disabled["rules"]))
+        self.assertEqual(self.rule_request("get", "/options")["providers"], [])
+        self.assertEqual({item["source"]["status"] for item in disabled["rules"]}, {"providerUnavailable"})
         self.rule_action("deactivate", rule_id)
         self.rule_action("delete", rule_id, removeAssignments=True)
-        self.assertEqual([item["rule"] for item in self.rule_request()["rules"]], [self.rule])
+        remaining, = self.rule_request()["rules"]
+        self.assertEqual(self.rule_request("get", RULE, rule_id=remaining["ruleId"])["candidate"], self.rule)
         self.save_candidate(second, status=409)
 
     def check_trash(self, *, expire):
@@ -208,7 +212,7 @@ class GroupManagementTests(RuleHttp, ProvisioningFlow, TestCase):
         self.operation("get", self.library, status=404, browser=guest)
         data = {"revision": self.operation("get", self.library)["revision"], "groupIds": []}
         self.operation("put", self.library, data, 404, guest)
-        self.assertEqual(self.rule_request()["rules"][0]["rule"], self.rule)
+        self.assertEqual(self.rule_request("get", RULE, rule_id=rule_id)["candidate"], self.rule)
         self.assert_restricted_removal(rule_id, self.group.pk)
         self.operation("put", self.library, data)
         self.rule_action("delete", rule_id, removeAssignments=True)

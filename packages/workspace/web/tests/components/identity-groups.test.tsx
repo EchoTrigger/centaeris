@@ -1,118 +1,18 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
-import { createMemoryRouter, RouterProvider } from "react-router";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
-import { ApiError, apiJson } from "../../src/api";
-import { i18n } from "../../src/i18n";
-import { type Catalog, type Item, type Preview, type Rule, catalogSchema, previewSchema } from "../../src/routes/IdentityGroupRules";
-import WorkspaceGroupsRoute from "../../src/routes/WorkspaceGroupsRoute";
+import { ApiError, apiResponse } from "../../src/api";
+import { operations } from "../../src/routes/IdentityGroupContract";
+import type { Item, Preview, Rule } from "../../src/routes/IdentityGroupRules";
+import {
+  endpoint, revision, next, ruleId, otherId, directoryGroupId, member, rule, item, active, group, index,
+  details, options, groupRules, contribution, memberRules, preview, observation, testPreview, memberResult, distribution, effective,
+  row, impact, exclusive, revocation, activationPreview, deletionPreview, receipt, button, combo, input, dialogButton,
+  ready, edit, view, setup,
+} from "./identity-group.fixture";
 
-vi.mock("../../src/api", async original => ({ ...await original<typeof import("../../src/api")>(), apiJson: vi.fn() }));
+vi.mock("../../src/api", async original => ({ ...await original<typeof import("../../src/api")>(), apiJson: vi.fn(), apiResponse: vi.fn() }));
 afterEach(() => { cleanup(); vi.resetAllMocks(); vi.restoreAllMocks(); });
-
-const endpoint = "/api/workspaces/ws/identity-groups";
-const revision = "1".repeat(64);
-const next = "2".repeat(64);
-const ruleId = "40413199-9c04-467c-92a4-8be50f23a6d9";
-const otherId = "42624736-36c0-4af3-8f3c-40d85da53ab7";
-const directoryGroupId = "79da85e8-7bf8-493a-b2cb-e828627db3a8";
-const member = { membershipId: "m1", userId: "9007199254740993", role: "member", email: "", displayName: "Lee",
-  createdAt: "2026-03-09T18:06:13+00:00", identityGroupsPaused: false };
-const rule: Rule = {
-  name: "Short ID", providerId: "main", targets: [{ groupId: "g1", exclusiveSet: "category" }], excludedUserIds: [],
-  condition: { mode: "basic", match: "all", conditions: [{ attribute: "user", operator: "lengthAtMost", values: [8] }] },
-};
-const item: Item = { ruleId, rule, state: "inactive", sourceAvailable: true, hasChanges: true, version: 0,
-  retained: { count: 0, earliest: null, latest: null } };
-const active: Item = { ...item, version: 1, hasChanges: false, state: "active" };
-const group = { id: "g1", name: "Target", manualCount: 0, managed: true, exclusiveSet: "category", restrictedCount: 2, retainedRules: [] };
-const catalog: Catalog = {
-  revision, providers: [
-    { id: "main", displayName: "Campus", attributes: ["user", "role"], directoryGroups: [] },
-    { id: "directory", displayName: "Directory", attributes: [], directoryGroups: [{ id: directoryGroupId, name: "Research" }] },
-  ],
-  groups: [group, { ...group, id: "g2", name: "Manual", manualCount: 1, managed: false, restrictedCount: 0, exclusiveSet: "" },
-    { ...group, id: "g3", name: "Another", managed: false, restrictedCount: 0, exclusiveSet: "" }], rules: [item],
-};
-const preview: Preview = { affectedGroupIds: ["g1"], conflicts: [], confirmation: null, impact: null, test: null };
-const observation: Preview["test"] = { matched: true, reason: "matched", paused: false, excluded: false,
-  effectiveGroupIds: [], conflictingGroupIds: [], verifiedAt: null };
-type Impact = NonNullable<Preview["impact"]>;
-const distribution = { added: 0, retained: 0, removed: 0, reissued: 0 };
-const effective = { gained: 0, lost: 0, unchanged: 0 };
-const metrics = { pending: 0, conflicts: 0, resolved: 0, independent: 0 };
-const row: Impact["groups"][number] = {
-  groupId: "g1", name: "Target", relation: "direct", restrictedCount: 0, distribution, effective, ...metrics,
-};
-const impact: Impact = { ...metrics, distribution, members: 0, assignments: 0, effectiveMembersChanged: 0, groups: [row] };
-const activation: Impact = { ...impact, pending: null, groups: [{ ...row, pending: null }] };
-const exclusive: Impact = { ...impact, distribution: null, groups: [{ ...row, distribution: null }] };
-const removed = { ...distribution, removed: 3 };
-const revocation: Impact = {
-  ...impact, members: 3, assignments: 3, distribution: removed, effectiveMembersChanged: 2, resolved: 1, independent: 1,
-  groups: [
-    { ...row, name: "教学资料", distribution: removed, effective: { ...effective, lost: 1, unchanged: 1 }, independent: 1 },
-    { ...row, groupId: "g3", name: "研究资料", relation: "related", restrictedCount: 2,
-      distribution: null, effective: { ...effective, gained: 1 }, resolved: 1 },
-  ],
-};
-function example(intent: string) {
-  if (intent === "changeExclusiveSet") return exclusive;
-  if (intent === "activate") return activation;
-  if (intent === "revoke") return revocation;
-  return impact;
-}
-const receipt = { revision: next, ruleId, impact: null };
-const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
-const combo = (name: string) => screen.getByRole<HTMLSelectElement>("combobox", { name });
-const input = (name: string) => screen.getByRole<HTMLInputElement>("textbox", { name });
-const dialogButton = (name: string) => within(screen.getByRole("dialog")).getByRole<HTMLButtonElement>("button", { name });
-const ready = (name: string) => waitFor(() => expect(button(name).disabled).toBe(false), { timeout: 2400 });
-const edit = "?tab=rules&action=edit&ruleId=" + ruleId;
-const view = "?tab=rules&ruleId=" + ruleId;
-
-async function setup(query = "?tab=rules", data: Catalog = catalog, role = "admin", language = "zh-CN", roster = [member]) {
-  await i18n.changeLanguage(language);
-  const read = vi.fn().mockResolvedValue(data);
-  const write = vi.fn().mockImplementation(async (path: string) => ({
-    ...receipt,
-    ruleId: path.endsWith("/exclusive-set") ? null : path.includes(otherId) ? otherId : ruleId,
-    impact: path.endsWith("/rules") || path.endsWith(ruleId) ? null : example(path.endsWith("/exclusive-set") ? "changeExclusiveSet" : path.split("/").at(-1)!),
-  }));
-  const check = vi.fn().mockImplementation(async body => {
-    if (body.intent === "save") return preview;
-    if (body.intent === "test") return { ...preview, test: observation };
-    const result = example(body.intent);
-    return { ...preview, impact: result, affectedGroupIds: result.groups.map(g => g.groupId), confirmation: "confirm-" + body.intent };
-  });
-  const changed = vi.fn();
-  const workspace = { id: "ws", name: "Workspace", role };
-  vi.mocked(apiJson).mockImplementation(async (path, options = {}) => {
-    const body = options.body && JSON.parse(String(options.body));
-    if (path === endpoint + "/preview" && options.method === "POST") return check(body, options.signal);
-    if (options.method) return write(path, options.method, body);
-    if (path === endpoint) return read();
-    if (path === endpoint + "/rules/" + ruleId) return {
-      revision: data.revision, item: data.rules[0], published: data.rules[0].version ? rule : null,
-    };
-    if (path === endpoint + "/groups/g1/members/m1/rules") return { ruleIds: [ruleId] };
-    if (path.endsWith("/groups")) return { groups: data.groups.map(g => ({ id: g.id, name: g.name, kind: "custom", identityManaged: g.managed })) };
-    if (path.endsWith("/members")) return { members: roster };
-    if (path === "/api/workspaces") return { workspaces: [] };
-    throw new Error(path);
-  });
-  const url = "/w/ws/settings/groups";
-  const router = createMemoryRouter([
-    { path: url, id: "workspace", loader: () => ({ workspace }),
-      element: <WorkspaceGroupsRoute embedded onModelsChanged={changed} /> },
-    { path: "/w/ws/app", element: <div>Home</div> },
-    { path: "/workspaces", element: <div>Chooser</div> },
-  ], { initialEntries: [url + query], hydrationData: { loaderData: { workspace: { workspace } } } });
-  const user = userEvent.setup();
-  render(<RouterProvider router={router} />);
-  return { user, read, check, write, changed, router };
-}
 
 test("managed group rosters remain read-only and manual groups keep their controls", async () => {
   const { user } = await setup("");
@@ -125,7 +25,7 @@ test("managed group rosters remain read-only and manual groups keep their contro
 });
 
 test("new drafts use typed values, omit samples from saves, ignore double submission and remain inactive", async () => {
-  const { user, read, check, write } = await setup("", { ...catalog, rules: [] });
+  const { user, read, check, write } = await setup("", { rules: [] });
   await user.click(screen.getByRole("link", { name: "规则" }));
   await user.click(await screen.findByRole("button", { name: "添加规则" }));
   await user.type(await screen.findByRole("textbox", { name: "名称" }), "Short ID");
@@ -143,14 +43,14 @@ test("new drafts use typed values, omit samples from saves, ignore double submis
   await user.type(input("user"), "00000001");
   await user.click(button("试算"));
   expect(await screen.findByText("模拟 · 条件命中")).toBeTruthy();
-  expect(check).toHaveBeenLastCalledWith({ intent: "test", rule, revision, sampleAttributes: { user: "00000001" } }, expect.anything());
+  expect(check).toHaveBeenLastCalledWith({ intent: "test", rule, revision, observation: { kind: "sample", sampleAttributes: { user: "00000001" } } }, expect.anything());
   await user.type(input("user"), "1");
   expect(screen.queryByText("模拟 · 条件命中")).toBeNull();
-  check.mockResolvedValueOnce({ ...preview, test: { ...observation, matched: false, reason: "not_matched" } });
+  check.mockResolvedValueOnce({ ...testPreview, result: { ...observation, matched: false, reason: "not_matched" } });
   await user.click(button("试算"));
   await screen.findByText("模拟 · 条件未命中");
-  expect(check).toHaveBeenLastCalledWith(expect.objectContaining({ sampleAttributes: { user: "000000011" } }), expect.anything());
-  read.mockResolvedValue({ ...catalog, revision: next });
+  expect(check).toHaveBeenLastCalledWith(expect.objectContaining({ observation: { kind: "sample", sampleAttributes: { user: "000000011" } } }), expect.anything());
+  read.mockResolvedValue({ ...index, revision: next });
   await user.dblClick(button("保存"));
   await screen.findByText("已保存，尚未启用");
   expect(document.activeElement).toBe(button("Short ID"));
@@ -183,7 +83,9 @@ test("switching modes preserves unsaved inputs and sends only the active conditi
   expect(input("值").value).toBe("8");
   await user.click(screen.getByLabelText("高级表达式"));
   expect((await screen.findByRole("textbox", { name: "CEL 表达式" })).textContent).toBe('attributes["user"]');
-  check.mockRejectedValueOnce(new ApiError("identity_group_expression_invalid", 400));
+  check.mockRejectedValueOnce(new ApiError("identity_group_expression_invalid", 400, {
+    error: "identity_group_expression_invalid", field: "rule.condition.expression",
+  }));
   const warning = await screen.findByText(/请检查 CEL 表达式/);
   const invalidEditor = screen.getByRole("textbox", { name: "CEL 表达式" });
   expect(invalidEditor.getAttribute("aria-invalid")).toBe("true");
@@ -214,7 +116,10 @@ test("source switches require confirmation and directory selections only submit 
 
 test("missing directory sources remain identifiable even after same-name recreation", async () => {
   const saved: Rule = { ...rule, providerId: "directory", condition: { mode: "directory", directoryGroupId: otherId } };
-  const { user, write, check } = await setup(view, { ...catalog, rules: [{ ...item, rule: saved, sourceAvailable: false }] });
+  const { user, write, check } = await setup(view, { candidate: saved, rules: [{
+    ...item, source: { id: "directory", displayName: "Directory", status: "directoryUnavailable" },
+    availableActions: ["edit", "delete"], blockedActions: [{ action: "activate", reason: "directoryUnavailable" }],
+  }] });
   await screen.findByText(new RegExp(otherId));
   expect(screen.queryByRole("button", { name: "启用" })).toBeNull();
   await user.click(button("删除规则"));
@@ -230,17 +135,17 @@ test("unsupported fields, mixed conditions and malformed responses do not reach 
     { ...rule, excluded_user_ids: [] }, { ...rule, condition: { ...rule.condition, directoryGroupId } },
     { ...rule, targets: [...rule.targets, ...rule.targets] }, { ...rule, excludedUserIds: ["9", "9"] },
     { ...rule, condition: { mode: "basic", match: "all", conditions: [{ attribute: "user", operator: "lengthAtMost", values: ["8"] }] } },
-  ]) expect(catalogSchema.safeParse({ ...catalog, rules: [{ ...item, rule: bad }] }).success).toBe(false);
-  const malformed = { ...catalog, rules: [{ ...item, unsupported: true }] };
-  await setup(edit, malformed);
+  ]) expect(operations.identityRuleDetails.success.safeParse({ ...details, candidate: bad }).success).toBe(false);
+  await setup(edit, { detail: { ...details, summary: { ...item, ...{ unsupported: true } } } });
   await screen.findByRole("alert");
   expect(screen.queryByRole("textbox", { name: "名称" })).toBeNull();
 });
 
 test("a late response never validates a newer draft, and a conflicted save keeps the draft for comparison", async () => {
-  const { user, read, check, write } = await setup(edit);
+  const { user, detail, choices, check, write } = await setup(edit);
   const old = Promise.withResolvers<Preview>();
-  check.mockReturnValueOnce(old.promise).mockResolvedValueOnce({ ...preview, conflicts: [{ groupId: "g1", reason: "duplicate_rule" }] });
+  check.mockReturnValueOnce(old.promise).mockResolvedValueOnce({ kind: "conflict", intent: "save", revision,
+    issues: [{ scope: "target", groupId: "g1", reason: "duplicate_rule" }] });
   await waitFor(() => expect(check).toHaveBeenCalledTimes(1));
   const signal = check.mock.calls[0][1];
   await user.type(input("名称"), " A");
@@ -250,10 +155,11 @@ test("a late response never validates a newer draft, and a conflicted save keeps
   expect(button("保存").disabled).toBe(true);
   await user.type(input("名称"), "B");
   await ready("保存");
-  write.mockRejectedValueOnce(new ApiError("identity_groups_changed", 409));
+  write.mockRejectedValueOnce(new ApiError("identity_groups_changed", 409, { error: "identity_groups_changed", reason: "revisionChanged" }));
   await user.click(button("保存"));
   await screen.findByRole("alert");
-  read.mockResolvedValue({ ...catalog, revision: next, rules: [{ ...item, rule: { ...rule, name: "Changed" } }] });
+  detail.mockResolvedValue({ ...details, revision: next, summary: { ...item, name: "Changed" }, candidate: { ...rule, name: "Changed" } });
+  choices.mockResolvedValue({ ...options, revision: next });
   await waitFor(() => expect(document.activeElement).toBe(button("重新加载并比较")));
   await user.keyboard("{Escape}");
   await screen.findByRole("dialog", { name: "放弃更改？" });
@@ -284,7 +190,7 @@ test("failed CSRF and transport checks keep the draft, retry uses a stable id an
 });
 
 test("active rules only allow viewing, member tests and deactivation, never an edit via the URL", async () => {
-  const { user, check, write } = await setup(edit, { ...catalog, rules: [active] });
+  const { user, check, write } = await setup(edit, { rules: [active] });
   await screen.findByRole("button", { name: "停用" });
   expect(screen.queryByRole("button", { name: "编辑规则" })).toBeNull();
   expect(screen.queryByRole("button", { name: "删除规则" })).toBeNull();
@@ -292,15 +198,17 @@ test("active rules only allow viewing, member tests and deactivation, never an e
   await user.click(screen.getByLabelText("已有成员"));
   await user.click(combo("搜索已有成员"));
   await user.click(await screen.findByRole("option", { name: "Lee" }));
-  check.mockResolvedValueOnce({ ...preview, test: { ...observation, matched: null, reason: "needs_verification",
-    paused: true, excluded: true, effectiveGroupIds: ["g1"], conflictingGroupIds: ["g1", "g3"], verifiedAt: member.createdAt } });
+  check.mockResolvedValueOnce({ ...testPreview, result: { ...memberResult,
+    excluded: true, currentEffectiveGroupIds: ["g1"], currentConflictingGroupIds: ["g2", "g3"], verifiedAt: member.createdAt } });
   await user.click(button("试算"));
   await screen.findByText("需下次验证");
-  expect(check.mock.lastCall?.[0]).toEqual({ intent: "test", revision, ruleId, rule, membershipId: "m1" });
+  expect(check.mock.lastCall?.[0]).toEqual({ intent: "test", revision, ruleId, rule, observation: { kind: "member", membershipId: "m1" } });
   expect(screen.getByText(/已排除/)).toBeTruthy();
-  expect(screen.getByText(/自动分组已暂停/)).toBeTruthy();
   expect(screen.getByText(/当前有效组为 Target/)).toBeTruthy();
-  expect(screen.getByText(/互斥冲突涉及 Target, Another/)).toBeTruthy();
+  expect(screen.getByText(/互斥冲突涉及 Manual, Another/)).toBeTruthy();
+  check.mockResolvedValueOnce({ ...testPreview, result: { ...memberResult, paused: true } });
+  await user.click(button("试算"));
+  await screen.findByText(/自动分组已暂停/);
   await user.click(button("停用"));
   await screen.findByText(/停止新增和更新成员/);
   await user.click(dialogButton("确认"));
@@ -320,15 +228,15 @@ test("deletion starts with retention and an immediate revoke requires a fresh pr
   await user.click(box);
   expect(dialogButton("确认").disabled).toBe(true);
   expect(check.mock.lastCall?.[0]).toEqual({ intent: "delete", revision, ruleId, removeAssignments: true });
-  await act(async () => { delayed.resolve({ ...preview, impact, confirmation: "fresh" }); });
+  await act(async () => { delayed.resolve({ ...deletionPreview, retention: null, confirmation: "fresh" }); });
   await user.click(dialogButton("确认"));
   expect(write).toHaveBeenCalledWith(endpoint + "/rules/" + ruleId + "/delete", "POST",
     { revision, confirmation: "fresh", removeAssignments: true, requestId: expect.any(String) });
 });
 
 test("publication identifies newly excluded members and preserves their stable IDs", async () => {
-  const edited = { ...item, version: 1, rule: { ...rule, excludedUserIds: [member.userId] } };
-  const { user } = await setup("?tab=rules", { ...catalog, rules: [edited] });
+  const edited: Item = { ...item, version: 1, publication: "changed", publishedName: item.name, publishedTargets: item.candidateTargets };
+  const { user } = await setup("?tab=rules", { rules: [edited], candidate: { ...rule, excludedUserIds: [member.userId] } });
   await user.click(await screen.findByRole("button", { name: "操作 · Short ID" }));
   await user.click(await screen.findByRole("menuitem", { name: "启用" }));
   const modal = await screen.findByRole("dialog");
@@ -337,8 +245,8 @@ test("publication identifies newly excluded members and preserves their stable I
 });
 
 test("an exclusion limit is checked before suggesting deactivation, including after navigation", async () => {
-  const full = { ...active, rule: { ...rule, excludedUserIds: Array.from({ length: 100 }, (_, i) => String(i + 1)) } };
-  const first = await setup("", { ...catalog, rules: [full] });
+  const full = { ...memberRules, sources: [{ ...contribution, exclusionStatus: "limitReached" as const }] };
+  const first = await setup("", { rules: [active], memberRules: full });
   await first.user.click(await screen.findByRole("button", { name: "从规则排除" }));
   const choice = await screen.findByRole<HTMLButtonElement>("button", { name: /Short ID · Campus/ });
   expect(choice.disabled).toBe(true);
@@ -346,10 +254,10 @@ test("an exclusion limit is checked before suggesting deactivation, including af
   expect(first.write).not.toHaveBeenCalled();
   cleanup();
 
-  const { user, read, write } = await setup("", { ...catalog, rules: [active] });
+  const { user, source, write } = await setup("", { rules: [active] });
   await user.click(await screen.findByRole("button", { name: "从规则排除" }));
   const available = await screen.findByRole("button", { name: /Short ID · Campus/ });
-  read.mockResolvedValueOnce({ ...catalog, rules: [full] });
+  source.mockResolvedValueOnce(full);
   await user.click(available);
   await screen.findByText(/已排除 100 人/);
   expect(screen.queryByRole("button", { name: "停用" })).toBeNull();
@@ -358,7 +266,7 @@ test("an exclusion limit is checked before suggesting deactivation, including af
 
 test("members who share a name and lack email can be distinguished and selected by account ID", async () => {
   const namesake = { ...member, userId: "12678", membershipId: "m2" };
-  const { user, check } = await setup(edit, catalog, "admin", "zh-CN", [member, namesake]);
+  const { user, check } = await setup(edit, {}, "admin", "zh-CN", [member, namesake]);
   await screen.findByRole("button", { name: "保存" });
   await user.type(combo("搜索要排除的成员"), "12678");
   await user.click(await screen.findByRole("option", { name: "Lee · 12678" }));
@@ -369,25 +277,29 @@ test("members who share a name and lack email can be distinguished and selected 
   await user.click(combo("搜索已有成员"));
   await user.click(await screen.findByRole("option", { name: "Lee · " + member.userId }));
   await user.click(button("试算"));
-  await waitFor(() => expect(check.mock.lastCall?.[0].membershipId).toBe("m1"));
+  await waitFor(() => expect(check.mock.lastCall?.[0].observation.membershipId).toBe("m1"));
 });
 
 test("excluding from a managed roster goes through the contributing rule and explicit activation", async () => {
-  const { user, read, write, check } = await setup("", { ...catalog, rules: [active] });
+  const { user, read, detail, source, write, check } = await setup("", { rules: [active] });
   await user.click(await screen.findByRole("button", { name: "从规则排除" }));
   const choice = await screen.findByRole("button", { name: /Short ID · Campus/ });
   await user.click(choice);
   await user.click(await screen.findByRole("button", { name: "停用" }));
   await screen.findByRole("dialog", { name: "停用" });
-  const inactive: Item = { ...active, state: "inactive", retained: { count: 1, earliest: member.createdAt, latest: member.createdAt } };
-  read.mockResolvedValueOnce({ ...catalog, rules: [inactive] });
+  const inactive: Item = { ...active, state: "inactive", availableActions: item.availableActions,
+    retained: { count: 1, earliest: member.createdAt, latest: member.createdAt } };
+  detail.mockResolvedValue({ ...details, summary: inactive, canChangeProvider: false, published: rule });
+  source.mockResolvedValue({ ...memberRules, sources: [{ ...contribution, state: "inactive", exclusionStatus: "available" }] });
   await user.click(dialogButton("确认"));
   await screen.findByRole("button", { name: "移除 Lee" });
   expect(combo("身份源").disabled).toBe(true);
   const excluded = { ...rule, excludedUserIds: [member.userId] };
   await ready("保存");
   expect(check.mock.lastCall?.[0].rule).toEqual(excluded);
-  read.mockResolvedValueOnce({ ...catalog, rules: [{ ...inactive, rule: excluded, hasChanges: true }] });
+  const pending: Item = { ...inactive, publication: "changed" };
+  read.mockResolvedValue({ ...index, rules: [pending] });
+  detail.mockResolvedValue({ ...details, summary: pending, candidate: excluded, canChangeProvider: false, published: rule });
   await user.click(button("保存"));
   await screen.findByText("已保存，尚未启用");
   expect(write.mock.calls.map(([url]) => url)).toEqual([endpoint + "/rules/" + ruleId + "/deactivate", endpoint + "/rules/" + ruleId]);
@@ -398,8 +310,10 @@ test("excluding from a managed roster goes through the contributing rule and exp
 });
 
 test("exclusive-set changes and early revocation of deleted rules are separate confirmed actions", async () => {
-  const deleted = { ...group, retainedRules: [{ ruleId: otherId, name: "Legacy", count: 1 }] };
-  const { user, write, check } = await setup("", { ...catalog, groups: [deleted] });
+  const { user, write, check } = await setup("", { groupRules: { ...groupRules, links: [{
+    kind: "deletedRetention", ruleId: otherId, name: "Legacy", availableActions: ["revoke"],
+    retained: { count: 1, earliest: member.createdAt, latest: member.createdAt },
+  }] } });
   await screen.findByText("已删除规则保留的分配");
   await user.clear(input("互斥集"));
   await user.type(input("互斥集"), "revised");
@@ -419,7 +333,8 @@ test("exclusive-set changes and early revocation of deleted rules are separate c
   expect(write.mock.lastCall).toEqual([endpoint + "/rules/" + otherId + "/revoke", "POST",
     { revision, confirmation: "confirm-revoke", requestId: expect.any(String) }]);
   expect(dialogButton("确认中…").disabled).toBe(true);
-  await act(async () => { delayed.resolve({ ...receipt, ruleId: otherId, impact: revocation }); });
+  await act(async () => { delayed.resolve({ kind: "applied", intent: "revoke", subject: { kind: "rule", ruleId: otherId },
+    requestId: write.mock.lastCall?.[2].requestId, revision: next, impact: revocation }); });
 });
 
 test("Escape dismisses a picker before prompting to discard, then returns focus to Add rule", async () => {
@@ -439,9 +354,15 @@ test("Escape dismisses a picker before prompting to discard, then returns focus 
 
 test("filters cover expressions, state and source, with keyboard access to only the current actions", async () => {
   const advanced: Rule = { ...rule, name: "Advanced", condition: { mode: "advanced", expression: 'size(attributes["user"]) <= 8' } };
-  const { user } = await setup("?tab=rules", { ...catalog, rules: [item, { ...active, ruleId: otherId, rule: advanced }] }, "owner", "en");
+  const { user, search } = await setup("?tab=rules", { rules: [item, { ...active, ruleId: otherId, name: advanced.name },
+    { ...item, name: "Directory rule", ruleId: directoryGroupId, source: { id: "directory", status: "available", displayName: "Directory" } },
+  ] }, "owner", "en");
+  search.mockResolvedValue({ revision, ruleIds: [otherId] });
   await screen.findByText("Advanced");
   await user.type(screen.getByRole("searchbox"), "size(");
+  await waitFor(() => expect(search).toHaveBeenCalledWith({ revision, query: "size(" }, expect.any(AbortSignal)));
+  expect(search).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(apiResponse).mock.calls.at(-1)?.[0]).toBe(endpoint + "/rules/search");
   expect(screen.queryByText("Short ID")).toBeNull();
   await user.selectOptions(combo("Status"), "inactive");
   expect(screen.getByText("No matches")).toBeTruthy();
@@ -457,13 +378,13 @@ test("filters cover expressions, state and source, with keyboard access to only 
 });
 
 test("unauthorized visitors do not load the catalog and losing access clears a dirty editor", async () => {
-  const { read } = await setup(view, catalog, "member");
+  const { read } = await setup(view, {}, "member");
   await screen.findByText("Home");
   expect(read).not.toHaveBeenCalled();
   cleanup();
   const { check } = await setup(edit);
   await screen.findByDisplayValue("8");
-  check.mockRejectedValue(new ApiError("workspace_not_found", 404));
+  check.mockRejectedValue(new ApiError("workspace_not_found", 404, { error: "workspace_not_found" }));
   fireEvent.change(input("名称"), { target: { value: "Changed" } });
   await screen.findByText("Chooser");
   expect(screen.queryByDisplayValue("Changed")).toBeNull();
@@ -472,27 +393,27 @@ test("unauthorized visitors do not load the catalog and losing access clears a d
 test("empty samples, typed integers and lists are distinct from text, with no synthetic member context", async () => {
   const { user, check } = await setup(edit);
   await ready("试算");
-  check.mockResolvedValueOnce({ ...preview, test: { ...observation, matched: false, reason: "missing" } });
+  check.mockResolvedValueOnce({ ...testPreview, result: { ...observation, matched: false, reason: "missing" } });
   await user.click(button("试算"));
   await screen.findByText("模拟 · 缺少字段");
-  expect(check.mock.lastCall?.[0]).toEqual({ revision, intent: "test", rule, ruleId, sampleAttributes: {} });
+  expect(check.mock.lastCall?.[0]).toEqual({ revision, intent: "test", rule, ruleId, observation: { kind: "sample", sampleAttributes: {} } });
   await user.selectOptions(combo("user · 值类型"), "integer");
   await user.type(input("user"), "7");
-  check.mockResolvedValueOnce({ ...preview, test: { ...observation, matched: false, reason: "invalid_type" } });
+  check.mockResolvedValueOnce({ ...testPreview, result: { ...observation, matched: false, reason: "invalid_type" } });
   await user.click(button("试算"));
   await screen.findByText("模拟 · 字段类型不符");
-  expect(check.mock.lastCall?.[0].sampleAttributes).toEqual({ user: 7 });
+  expect(check.mock.lastCall?.[0].observation.sampleAttributes).toEqual({ user: 7 });
   await user.selectOptions(combo("user · 值类型"), "integerList");
   await user.type(input("user"), "{Enter}11");
-  check.mockResolvedValueOnce({ ...preview, test: { ...observation, matched: false, reason: "invalid_type" } });
+  check.mockResolvedValueOnce({ ...testPreview, result: { ...observation, matched: false, reason: "invalid_type" } });
   await user.click(button("试算"));
-  expect(check.mock.lastCall?.[0].sampleAttributes).toEqual({ user: [7, 11] });
+  expect(check.mock.lastCall?.[0].observation.sampleAttributes).toEqual({ user: [7, 11] });
 });
 
 test("invalid preview shapes, evaluator outages and unrelated write receipts cannot report success", async () => {
   const { user, check, write } = await setup(edit);
   check.mockResolvedValueOnce({ ...preview, confirmation: "unrelated" })
-    .mockRejectedValueOnce(new ApiError("identity_group_evaluator_unavailable", 503));
+    .mockRejectedValueOnce(new ApiError("identity_group_evaluator_unavailable", 503, { error: "identity_group_evaluator_unavailable" }));
   await screen.findByText("无法检查分组规则。");
   expect(button("保存").disabled).toBe(true);
   await user.click(button("重新加载"));
@@ -500,7 +421,7 @@ test("invalid preview shapes, evaluator outages and unrelated write receipts can
   expect(button("保存").disabled).toBe(true);
   await user.click(button("重新加载"));
   await ready("保存");
-  write.mockResolvedValueOnce({ ...receipt, ruleId: otherId });
+  write.mockImplementationOnce(async (_path, _method, body) => ({ ...receipt, ruleId: otherId, requestId: body.requestId }));
   await user.click(button("保存"));
   await screen.findByText(/未能确认更改/);
   expect(input("名称").value).toBe("Short ID");
@@ -515,9 +436,9 @@ test("switching back to retain cannot reuse an earlier confirmation while the ne
   check.mockReturnValueOnce(aborted.promise).mockReturnValueOnce(last.promise);
   await user.click(box);
   await user.click(box);
-  await act(async () => { aborted.resolve({ ...preview, impact, confirmation: "wrong" }); });
+  await act(async () => { aborted.resolve({ ...deletionPreview, retention: null, confirmation: "wrong" }); });
   expect(dialogButton("确认").disabled).toBe(true);
-  await act(async () => { last.resolve({ ...preview, impact, confirmation: "new" }); });
+  await act(async () => { last.resolve({ ...deletionPreview, confirmation: "new" }); });
   await screen.findByText("当前成员资格不变");
   await user.click(dialogButton("确认"));
   expect(write.mock.lastCall?.[2]).toMatchObject({ confirmation: "new", removeAssignments: false });
@@ -527,7 +448,7 @@ test("a re-granted assignment is deduplicated in the total without implying that
   const { user, check } = await setup(view);
   const delta = { added: 1, removed: 1, retained: 0, reissued: 1 };
   check.mockResolvedValueOnce({
-    ...preview, confirmation: "reassign", impact: { ...impact, members: 1, assignments: 1, distribution: delta,
+    ...activationPreview, confirmation: "reassign", impact: { ...impact, members: 1, assignments: 1, distribution: delta,
       groups: [{ ...row, distribution: delta, effective: { ...effective, unchanged: 1 } }] },
   });
   await user.click(await screen.findByRole("button", { name: "启用" }));
@@ -540,10 +461,12 @@ test("a re-granted assignment is deduplicated in the total without implying that
 
 test("revocation distinguishes real membership changes from rule assignments and includes related groups", async () => {
   const draft = { ...rule, name: "短编号核验", targets: [{ groupId: "g2", exclusiveSet: "" }] };
-  const { user, write } = await setup(view, { ...catalog,
-    groups: [group, { ...group, id: "g2", name: "教学服务" }, { ...group, id: "g3", name: "另一名称", restrictedCount: 9 }],
-    rules: [{ ...item, version: 1, rule: draft, retained: { count: 3, earliest: null, latest: null } }],
-  });
+  const { user, write } = await setup(view, { candidate: draft, rules: [{
+    ...item, name: draft.name, version: 1, publication: "changed", availableActions: [...item.availableActions, "revoke"],
+    publishedTargets: [{ id: group.id, name: group.name }], publishedName: rule.name,
+    candidateTargets: [{ id: "g2", name: "教学服务" }],
+    retained: { count: 3, earliest: member.createdAt, latest: member.createdAt },
+  }], options: { ...options, targets: [group, { ...group, id: "g2", name: "教学服务" }, { ...group, id: "g3", name: "另一名称", restrictedCount: 9 }] } });
   await user.click(await screen.findByRole("button", { name: "撤销已有分配" }));
   const modal = await screen.findByRole("dialog", { name: "撤销「短编号核验」的全部分配" });
   const scope = within(modal);
@@ -574,16 +497,16 @@ test("inconsistent, partial and obsolete impact data never enable confirmation",
     { ...impact, groups: [{ ...row, pending: undefined }] },
     { ...impact, groups: [{ ...row, restrictedCount: "0" }] },
     { ...impact, groups: [{ ...row, independent: -1 }] },
-    { ...impact, groups: [{ ...row, groupId: "g2" }] },
+    { ...impact, groups: [{ ...row, groupId: "" }] },
     { ...impact, groups: [{ ...row, distribution: null }] },
     { ...impact, groups: [{ ...row, effective: { ...effective, lost: 1 } }] },
     { ...impact, distribution: { ...distribution, reissued: 1 } },
     { ...impact, added: 0 },
   ]) {
-    expect(previewSchema.safeParse({ ...preview, confirmation: "fake", impact: bad }).success).toBe(false);
+    expect(operations.identityRulePreview.success.safeParse({ ...activationPreview, impact: bad }).success).toBe(false);
   }
   const { user, write, check } = await setup(view);
-  check.mockResolvedValueOnce({ ...preview, impact: exclusive, confirmation: "wrong-intent" });
+  check.mockResolvedValueOnce({ ...activationPreview, impact: exclusive, confirmation: "wrong-intent" });
   await user.click(await screen.findByRole("button", { name: "启用" }));
   await within(screen.getByRole("dialog")).findByText("无法检查分组规则。");
   expect(dialogButton("确认").disabled).toBe(true);
@@ -591,7 +514,7 @@ test("inconsistent, partial and obsolete impact data never enable confirmation",
 });
 
 test("an action replay refreshes only for the original request and never renders historical counts as live", async () => {
-  const { user, write, read } = await setup(view);
+  const { user, write, detail } = await setup(view);
   await user.click(await screen.findByRole("button", { name: "启用" }));
   const old = { added: 8, removed: 0, retained: 0, pending: null };
   const archived = { kind: "historical", action: "activate", revision: next, ruleId,
@@ -605,7 +528,7 @@ test("an action replay refreshes only for the original request and never renders
   await user.click(dialogButton("确认"));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(write.mock.lastCall?.[2].requestId).toBe(requestId);
-  expect(read).toHaveBeenCalledTimes(2);
+  expect(detail).toHaveBeenCalledTimes(2);
   expect(screen.queryByText(/新增 8 份分配/)).toBeNull();
 });
 

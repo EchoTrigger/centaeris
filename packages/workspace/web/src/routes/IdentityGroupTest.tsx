@@ -1,14 +1,12 @@
 import { useRef, useState } from "react";
-import { z } from "zod";
+import { sampleValue } from "./IdentityGroupContract";
 import { useTranslation } from "../i18n";
-import { type Context, usePreview } from "./IdentityGroupApi";
-import { type Catalog, type Draft, type Member, type Preview, type Rule, groupName, numericValue } from "./IdentityGroupRules";
+import { type Context, usePreview, useTestOptions } from "./IdentityGroupApi";
+import { type Draft, type Member, type Preview, type PreviewInput, type Rule, type RuleDetails, type RuleOptions, groupName, ruleGroups, numericValue } from "./IdentityGroupRules";
 import { Conflicts, ErrorNotice, Picker, memberOptions } from "./IdentityGroupViews";
 
 const sampleTypes = ["text", "integer", "textList", "integerList"] as const;
 type Input = { type: typeof sampleTypes[number]; value: string };
-const text = z.string().refine(value => !!value.trim() && !value.includes("\0"));
-const sampleValue = z.union([text, z.int(), z.array(text).nonempty(), z.array(z.int()).nonempty()]);
 function sample(input: Input) {
   const { value, type } = input;
   if (type === "integer") return numericValue(value);
@@ -17,30 +15,32 @@ function sample(input: Input) {
   return value;
 }
 
-function Result({ catalog, rule, result, simulated }: {
-  catalog: Catalog; rule: Rule; result: NonNullable<Preview["test"]>; simulated: boolean;
+function Result({ targets, rule, result }: {
+  targets: RuleDetails["summary"]["candidateTargets"]; rule: Rule; result: Extract<Preview, { kind: "test" }>["result"];
 }) {
   const { t } = useTranslation();
-  const groups = (ids: string[]) => ids.map(id => groupName(catalog, id)).join(", ") || "—";
+  const groups = (ids: string[]) => ids.map(id => groupName(targets, id)).join(", ") || "—";
+  const member = result.kind === "member" ? result : undefined;
   return <div className="igResult">
-    <strong>{simulated && t("identityGroups.simulated") + " · "}{t("identityGroups." + result.reason)}</strong>
-    {result.excluded && <p>{t("identityGroups.excluded")}</p>}
-    {result.paused && <p>{t("identityGroups.paused")}</p>}
-    {result.matched && !result.excluded && !result.paused &&
+    <strong>{!member && t("identityGroups.simulated") + " · "}{t("identityGroups." + result.reason)}</strong>
+    {member?.excluded && <p>{t("identityGroups.excluded")}</p>}
+    {member?.paused && <p>{t("identityGroups.paused")}</p>}
+    {result.matched && !member?.excluded && !member?.paused &&
       <p>{t("identityGroups.candidates", { groups: groups(rule.targets.map(target => target.groupId)) })}</p>}
-    {result.conflictingGroupIds.length > 0 &&
-      <p>{t("identityGroups.collision", { groups: groups(result.conflictingGroupIds) })}</p>}
-    {!simulated && <>
-      <p>{t("identityGroups.effective", { groups: groups(result.effectiveGroupIds) })}</p>
-      {result.verifiedAt && <p>{t("identityGroups.verified", { date: new Date(result.verifiedAt).toLocaleString() })}</p>}
+    {member && <>
+      {member.currentConflictingGroupIds.length > 0 &&
+        <p>{t("identityGroups.collision", { groups: groups(member.currentConflictingGroupIds) })}</p>}
+      <p>{t("identityGroups.effective", { groups: groups(member.currentEffectiveGroupIds) })}</p>
+      {member.verifiedAt && <p>{t("identityGroups.verified", { date: new Date(member.verifiedAt).toLocaleString() })}</p>}
     </>}
   </div>;
 }
 
-export function RuleTest({ context, catalog, rule, draft, generation = 0, ruleId, members, loadMembers, enabled }: {
-  context: Context; catalog: Catalog; rule?: Rule; draft?: Draft; generation?: number; ruleId?: string; members?: Member[];
+export function RuleTest({ context, options, detail, rule, draft, generation = 0, ruleId, members, loadMembers, enabled, refresh }: {
+  context: Context; rule?: Rule; generation?: number; ruleId?: string; members?: Member[];
   loadMembers: () => void; enabled: boolean;
-}) {
+} & ({ options: RuleOptions; draft: Draft; detail?: never; refresh?: never }
+  | { detail: RuleDetails; refresh: () => void; options?: never; draft?: never })) {
   const { t } = useTranslation();
   const mode = draft?.mode ?? rule?.condition.mode;
   const [existing, setExisting] = useState(mode === "directory");
@@ -51,14 +51,19 @@ export function RuleTest({ context, catalog, rule, draft, generation = 0, ruleId
   const ran = lastRun === generation;
   const [invalid, setInvalid] = useState("");
   const panel = useRef<HTMLElement>(null);
-  const provider = catalog.providers.find(p => p.id === (draft?.providerId ?? rule?.providerId));
+  const revision = detail ? detail.revision : options.revision;
+  const needsOptions = !!detail && (existing || mode === "advanced");
+  const extra = useTestOptions(context, revision, needsOptions);
+  const targets = options?.targets ?? extra.data?.targets ?? (detail ? ruleGroups(detail.summary) : []);
+  const provider = (options ?? extra.data)?.providers.find(p => p.id === (draft?.providerId ?? rule?.providerId));
   const basic = draft?.fields ?? (rule?.condition.mode === "basic" ? rule.condition.conditions : []);
   const fields = mode === "basic" ? [...new Set(basic.map(row => row.attribute).filter(Boolean))] : provider?.attributes ?? [];
   const entries = fields.filter(key => Object.hasOwn(inputs, key) && inputs[key].value !== "")
     .map(key => [key, sample(inputs[key])] as const);
-  const request = ran && enabled && rule && (!existing || selected)
-    ? { revision: catalog.revision, intent: "test", rule, ruleId, ...(existing
-      ? { membershipId } : { sampleAttributes: Object.fromEntries(entries) }) } : null;
+  const canRun = enabled && (!needsOptions || extra.data) && (!existing || selected);
+  const request: PreviewInput | null = ran && canRun && rule
+    ? { revision, intent: "test", rule, ruleId, observation: existing
+      ? { kind: "member", membershipId } : { kind: "sample", sampleAttributes: Object.fromEntries(entries) } } : null;
   const preview = usePreview(context, request);
 
   function reset() {
@@ -66,7 +71,8 @@ export function RuleTest({ context, catalog, rule, draft, generation = 0, ruleId
     setInvalid("");
   }
   function test() {
-    const bad = entries.find(([, value]) => !sampleValue.safeParse(value).success);
+    const bad = entries.find(([, value]) => !sampleValue.safeParse(value).success ||
+      [value].flat().some(part => typeof part === "string" && (!part.trim() || part.includes("\0"))));
     if (!existing && bad) {
       setInvalid(bad[0]);
       panel.current?.querySelector<HTMLElement>('[data-attribute="' + bad[0] + '"]')?.focus();
@@ -102,7 +108,7 @@ export function RuleTest({ context, catalog, rule, draft, generation = 0, ruleId
           }
           const props = {
             value: input.value, "data-attribute": key, "aria-label": key,
-            "aria-invalid": invalid === key || preview.error?.field === "sampleAttributes." + key,
+            "aria-invalid": invalid === key || preview.error?.field === "observation.sampleAttributes." + key,
             onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => update({ value: event.target.value }),
           };
           return <div key={key} className="igSample">
@@ -116,13 +122,14 @@ export function RuleTest({ context, catalog, rule, draft, generation = 0, ruleId
         })}
         {invalid && <span className="igError" role="alert">{t("identityGroups.invalidSample")}</span>}
       </>}
-      <div><button type="button" disabled={!enabled || !rule || (existing && !selected) || preview.loading}
+      <div><button type="button" disabled={!canRun || !rule || preview.loading}
         onClick={test}>{t("identityGroups.test")}</button></div>
       <div aria-live="polite">
-        {preview.loading && t("identityGroups.checking")}
-        <ErrorNotice error={preview.error} />
-        <Conflicts catalog={catalog} preview={preview.data} />
-        {preview.data?.test && rule && <Result catalog={catalog} rule={rule} result={preview.data.test} simulated={!existing} />}
+        {(extra.loading || preview.loading) && t("identityGroups.checking")}
+        <ErrorNotice error={extra.error} retry={extra.error?.stale ? refresh : extra.reload} />
+        <ErrorNotice error={preview.error} retry={preview.error?.stale ? refresh : undefined} />
+        <Conflicts groups={targets} preview={preview.data} />
+        {preview.data?.kind === "test" && rule && <Result targets={targets} rule={rule} result={preview.data.result} />}
       </div>
     </div>
   </section>;

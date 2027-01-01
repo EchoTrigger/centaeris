@@ -1,4 +1,5 @@
 """Publish immutable group rules and retain only the evidence their last version earned."""
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from time import monotonic
 from typing import Annotated, Literal
@@ -14,7 +15,7 @@ from .identity import configured_sources, register_provider
 from .identity_cel_basic import BasicRule
 from .identity_cel_contract import CelBatch, CelInvalid, CelUnavailable
 from .identity_contract import AttributePath, IdentitySource, SsoRejected
-from .identity_group_impact import ChangePreview, impact_scope, project_impact, stale_evidence
+from .identity_group_impact import ChangePreview, _database_time, impact_scope, project_impact, stale_evidence
 from .identity_group_plan import AdvancedConditions, evaluate_batch, referenced_fields
 from .identity_groups import expire_matches, refresh_directory_groups, revoke_matches, revoke_rule_matches
 from .models import (
@@ -63,6 +64,12 @@ _DRAFT = TypeAdapter(Annotated[_Basic | _Advanced | _Directory, Field(discrimina
 
 def _invalid():
     return SsoRejected("identity_groups_invalid", 400)
+
+
+class InvalidRuleState(SsoRejected):
+    def __init__(self, reason="invalid_state"):
+        super().__init__("identity_groups_conflict", 409)
+        self.reason = reason
 
 
 def _conflict():
@@ -162,7 +169,7 @@ def _audit(rule, actor, action, request_id):
     )
 
 
-def _signature(mode, conditions, directory_group_id):
+def rule_signature(mode, conditions, directory_group_id):
     if mode == "directory":
         return mode, str(directory_group_id)
     if mode == "advanced":
@@ -201,19 +208,19 @@ def prepare_change(actor, workspace_id, intent, *, rule_id=None, group_id=None, 
     if intent in ("save", "test"):
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 100 or "\x00" in name:
             raise _invalid()
-        if current and intent == "save" and (
-            current.state == "active" or (current.version and current.provider_id != provider_id)
-        ):
-            raise _conflict()
+        if current and intent == "save" and current.state == "active":
+            raise InvalidRuleState()
+        if current and current.version and current.provider_id != provider_id:
+            raise InvalidRuleState("provider_locked")
         name = name.strip()
     else:
         if (not current or intent not in ("activate", "deactivate", "revoke", "delete")
                 or type(remove_assignments) is not bool or (remove_assignments and intent != "delete")):
             raise _invalid()
         if current.state != ("active" if intent == "deactivate" else "inactive"):
-            raise _conflict()
+            raise InvalidRuleState()
         if intent == "revoke" and not current.version:
-            raise _conflict()
+            raise InvalidRuleState()
         provider_id, draft, name = current.provider_id, current.draft, current.name
     change = PreparedChange(actor, workspace_id, intent, current, provider_id=provider_id, name=name,
                             remove_assignments=remove_assignments)
@@ -250,10 +257,12 @@ def _target_conflicts(change, current, proposed):
     conflicts = {(gid, "manual_members") for gid in groups.filter(
         members__isnull=False,
     ).values_list("pk", flat=True)}
+    issues = []
     if change.source is None or (
         isinstance(data, _Basic) and not data.conditions.attributes <= change.source.allowed_attributes
     ):
-        conflicts.update((gid, "attribute_unavailable") for gid in targets)
+        field = "rule.providerId" if change.source is None else "rule.condition"
+        issues.append({"scope": "field", "field": field, "reason": "attribute_unavailable"})
     names = IdentityGroupRuleDefinition.objects.filter(
         workspace_id=change.workspace_id, name=change.name, deleted_at=None,
     )
@@ -262,9 +271,13 @@ def _target_conflicts(change, current, proposed):
         names = names.exclude(pk=rule.pk)
         others = others.exclude(definition=rule)
     if names.exists():
-        conflicts.add((targets[0], "duplicate_name"))
-    if others.count() + len(targets) > 512:
-        conflicts.add((targets[0], "target_limit"))
+        issues.append({"scope": "field", "field": "rule.name", "reason": "duplicate_name"})
+    used = others.count()
+    if used + len(targets) > 512:
+        issues.append({
+            "scope": "workspace", "reason": "target_limit", "limit": 512,
+            "current": used, "requested": len(targets),
+        })
     same_source = others.filter(provider_id=change.provider_id)
     conflicts.update((gid, "duplicate_rule") for gid in same_source.filter(
         target_id__in=targets,
@@ -277,26 +290,26 @@ def _target_conflicts(change, current, proposed):
             other = exclusive.setdefault(key, gid)
             if other != gid:
                 conflicts.update(((gid, "exclusive_set"), (other, "exclusive_set")))
-    signature = _signature(data.mode, data.model_dump(by_alias=True)["conditions"], data.directory_group_id)
+    signature = rule_signature(data.mode, data.model_dump(by_alias=True)["conditions"], data.directory_group_id)
     for other in same_source.filter(target__exclusive_set__in=exclusive).exclude(target_id__in=targets):
-        if _signature(other.mode, other.conditions, other.directory_group_id) == signature:
+        if rule_signature(other.mode, other.conditions, other.directory_group_id) == signature:
             gid = exclusive[current[other.target_id]]
             conflicts.update(((other.target_id, "exclusive_set"), (gid, "exclusive_set")))
-    return conflicts
+    return conflicts, issues
 
 
 def _exclusive_conflicts(workspace_id, group_id, exclusive_set):
     if not exclusive_set:
         return set()
     members = IdentityGroupRule.objects.filter(target_id=group_id)
-    signatures = {(row.provider_id, _signature(row.mode, row.conditions, row.directory_group_id)) for row in members}
+    signatures = {(row.provider_id, rule_signature(row.mode, row.conditions, row.directory_group_id)) for row in members}
     others = IdentityGroupRule.objects.filter(
         target__group__workspace_id=workspace_id,
         target__exclusive_set=exclusive_set,
     ).exclude(target_id=group_id)
     conflicts = set()
     for row in others:
-        if (row.provider_id, _signature(row.mode, row.conditions, row.directory_group_id)) in signatures:
+        if (row.provider_id, rule_signature(row.mode, row.conditions, row.directory_group_id)) in signatures:
             conflicts.update(((row.target_id, "exclusive_set"), (group_id, "exclusive_set")))
     return conflicts
 
@@ -317,27 +330,29 @@ def _plan(change, *, locked_providers=None):
         raise _changed()
     old = {row.target_id: row for row in rule.rules.all()} if rule else {}
     targets, conflicts, keep = scope.targets, set(), set()
+    issues = []
     if change.intent == "changeExclusiveSet":
         if change.group_id not in scope.current:
             raise _invalid()
         conflicts = _exclusive_conflicts(change.workspace_id, change.group_id, change.exclusive_set)
     if data:
-        conflicts = _target_conflicts(change, scope.current, scope.proposed)
+        conflicts, issues = _target_conflicts(change, scope.current, scope.proposed)
     if change.intent == "activate":
-        signature = _signature(data.mode, rule.draft["conditions"], data.directory_group_id)
+        signature = rule_signature(data.mode, rule.draft["conditions"], data.directory_group_id)
         keep = {gid for gid, row in old.items() if gid in data.group_ids
-                and _signature(row.mode, row.conditions, row.directory_group_id) == signature}
+                and rule_signature(row.mode, row.conditions, row.directory_group_id) == signature}
         conflicts.update(_release_conflicts(rule, old.keys() - set(data.group_ids)))
     elif change.intent == "delete":
         conflicts.update(_release_conflicts(rule, targets))
-    if conflicts or change.intent in ("save", "test"):
-        errors = [{"groupId": gid, "reason": reason} for gid, reason in sorted(conflicts)]
-        return ChangePreview(sorted(targets), errors), old, keep
+    if issues or conflicts or change.intent in ("save", "test"):
+        issues.extend({"scope": "target", "groupId": gid, "reason": reason} for gid, reason in sorted(conflicts))
+        return ChangePreview(sorted(targets), issues), old, keep
     own = {row.pk for row in old.values()}
     return project_impact(change, scope, keep, own, lock=locked_providers is not None), old, keep
 
 
-def preview_change(change, *, validate=None):
+@contextmanager
+def rule_snapshot():
     # Start the snapshot after CEL validation. A caller with an existing
     # transaction owns its isolation level (e.g. a locked management action).
     outermost = connection.get_autocommit()
@@ -345,8 +360,13 @@ def preview_change(change, *, validate=None):
         if outermost and connection.vendor == "postgresql":
             with connection.cursor() as cursor:
                 cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        if validate:
-            validate()
+        yield _database_time()
+
+
+def preview_change(change):
+    if not connection.get_autocommit():
+        return _plan(change)[0]
+    with rule_snapshot():
         return _plan(change)[0]
 
 

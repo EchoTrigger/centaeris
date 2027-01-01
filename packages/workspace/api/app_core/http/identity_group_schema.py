@@ -1,10 +1,11 @@
 """Strict public contracts for workspace rule administration."""
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, TypeAdapter, field_validator, model_validator
 
 from app_core.identity_cel_basic import BasicRule
 from app_core.identity_contract import AttributePath
+from app_core.identity_mapping import Code
 
 from .schema import ErrorResponse, StrictSchema
 
@@ -14,34 +15,34 @@ UserId = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")]
 Identifier = Annotated[str, Field(pattern=r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")]
 Revision = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 ExclusiveSet = Annotated[str, Field(max_length=64, pattern=r"^[^\x00-\x1f]*$")]
+Count = Annotated[int, Field(ge=0, le=9_007_199_254_740_991)]
+Timestamp = Annotated[str, Field(json_schema_extra={"format": "date-time"})]
 SampleText = Annotated[str, Field(max_length=4096)]
-SampleList = Annotated[list[SampleText] | list[int], Field(max_length=256)]
+_ATTRIBUTE_PATHS = TypeAdapter(list[AttributePath])
+type SampleValue = (
+    SampleText | Code
+    | Annotated[list[SampleText], Field(max_length=256)]
+    | Annotated[list[Code], Field(max_length=256)]
+)
 
 
 class GroupOption(StrictSchema):
-    id: str
-    name: str
+    id: Key
+    name: str = Field(pattern=r"\S")
 
 
 class ProviderFields(StrictSchema):
-    id: str
-    display_name: str
-    attributes: list[str]
+    id: Key
+    display_name: str = Field(pattern=r"\S")
+    attributes: list[AttributePath]
     directory_groups: list[GroupOption]
 
 
-class RetainedRule(StrictSchema):
-    rule_id: Identifier
-    name: str
-    count: int
-
-
 class RuleTarget(GroupOption):
-    manual_count: int
+    manual_count: Count
     managed: bool
     exclusive_set: ExclusiveSet
-    restricted_count: int
-    retained_rules: list[RetainedRule]
+    restricted_count: Count
 
 
 class BasicCondition(BasicRule):
@@ -50,7 +51,7 @@ class BasicCondition(BasicRule):
 
 class ExpressionCondition(StrictSchema):
     mode: Literal["advanced"]
-    expression: str = Field(min_length=1, max_length=2048, repr=False)
+    expression: str = Field(min_length=1, max_length=2048, pattern=r"\S", repr=False)
 
 
 class DirectoryCondition(StrictSchema):
@@ -64,7 +65,7 @@ class RuleAssignment(StrictSchema):
 
 
 class IdentityRule(StrictSchema):
-    name: str = Field(min_length=1, max_length=100)
+    name: str = Field(min_length=1, max_length=100, pattern=r"\S")
     provider_id: Key
     condition: BasicCondition | ExpressionCondition | DirectoryCondition = Field(discriminator="mode")
     targets: list[RuleAssignment] = Field(min_length=1, max_length=100)
@@ -80,36 +81,9 @@ class IdentityRule(StrictSchema):
 
 
 class Retention(StrictSchema):
-    count: int
-    earliest: str | None
-    latest: str | None
-
-
-class RuleSummary(StrictSchema):
-    rule_id: Identifier
-    state: Literal["active", "inactive"]
-    version: int
-    has_changes: bool
-    source_available: bool
-    retained: Retention
-    rule: IdentityRule
-
-
-class RuleEditor(StrictSchema):
-    revision: Revision
-    providers: list[ProviderFields]
-    groups: list[RuleTarget]
-    rules: list[RuleSummary]
-
-
-class RuleDetails(StrictSchema):
-    revision: Revision
-    item: RuleSummary
-    published: IdentityRule | None
-
-
-class ContributingRules(StrictSchema):
-    rule_ids: list[Identifier]
+    count: Count
+    earliest: Timestamp | None
+    latest: Timestamp | None
 
 
 class PreviewSave(StrictSchema):
@@ -119,23 +93,32 @@ class PreviewSave(StrictSchema):
     rule: IdentityRule
 
 
+class SampleObservation(StrictSchema):
+    kind: Literal["sample"]
+    sample_attributes: dict[str, SampleValue] = Field(
+        max_length=32, repr=False, json_schema_extra={"propertyNames": TypeAdapter(AttributePath).json_schema()},
+    )
+
+    # Use propertyNames and additionalProperties so validators also reject a
+    # key that does not match the attribute path pattern.
+    @field_validator("sample_attributes")
+    @classmethod
+    def valid_paths(cls, sample):
+        _ATTRIBUTE_PATHS.validate_python(list(sample))
+        return sample
+
+
+class MemberObservation(StrictSchema):
+    kind: Literal["member"]
+    membership_id: Key
+
+
 class PreviewTest(StrictSchema):
     revision: Revision
     intent: Literal["test"]
     rule_id: Identifier | None = None
     rule: IdentityRule
-    membership_id: Key | None = None
-    sample_attributes: dict[AttributePath, SampleText | int | SampleList] | None = Field(
-        default=None, max_length=32, repr=False,
-    )
-
-    @model_validator(mode="after")
-    def one_observation(self):
-        if (self.membership_id is None) == (self.sample_attributes is None) or (
-            {"membership_id", "sample_attributes"} <= self.model_fields_set
-        ):
-            raise ValueError("identity_rule_observation_required")
-        return self
+    observation: SampleObservation | MemberObservation = Field(discriminator="kind")
 
 
 class PreviewAction(StrictSchema):
@@ -164,23 +147,57 @@ PreviewRequest = Annotated[
 ]
 
 
-class RuleConflict(StrictSchema):
-    group_id: str
-    reason: Literal["manual_members", "restricted_source", "attribute_unavailable", "exclusive_set",
-                    "duplicate_rule", "target_limit", "duplicate_name"]
+class FieldIssue(StrictSchema):
+    scope: Literal["field"]
+    field: Literal["rule.name", "rule.providerId", "rule.condition"]
+    reason: Literal["duplicate_name", "attribute_unavailable"]
 
 
-class RuleTestResult(StrictSchema):
+class TargetIssue(StrictSchema):
+    scope: Literal["target"]
+    group_id: Key
+    reason: Literal["manual_members", "restricted_source", "exclusive_set", "duplicate_rule"]
+
+
+class WorkspaceIssue(StrictSchema):
+    scope: Literal["workspace"]
+    reason: Literal["target_limit"]
+    limit: Count
+    current: Count
+    requested: Count
+
+
+class RuleIssue(StrictSchema):
+    scope: Literal["rule"]
+    rule_id: Identifier
+    reason: Literal["provider_locked", "invalid_state"]
+
+
+Issue = Annotated[FieldIssue | TargetIssue | WorkspaceIssue | RuleIssue, Field(discriminator="scope")]
+
+
+class SampleResult(StrictSchema):
+    kind: Literal["sample"]
+    matched: bool
+    reason: Literal["matched", "not_matched", "missing", "invalid_type"]
+
+
+class MemberResult(StrictSchema):
+    kind: Literal["member"]
     matched: bool | None
-    reason: Literal["matched", "not_matched", "missing", "invalid_type", "needs_verification", "directory_unavailable"]
+    reason: Literal["matched", "not_matched", "needs_verification", "directory_unavailable"]
     paused: bool
     excluded: bool
-    effective_group_ids: list[str]
-    conflicting_group_ids: list[str]
-    verified_at: str | None
+    current_effective_group_ids: list[Key]
+    current_conflicting_group_ids: list[Key]
+    observed_at: Timestamp
+    verified_at: Timestamp | None
 
-
-Count = Annotated[int, Field(ge=0, le=9_007_199_254_740_991)]
+    @model_validator(mode="after")
+    def disjoint_groups(self):
+        if set(self.current_effective_group_ids).intersection(self.current_conflicting_group_ids):
+            raise ValueError("inconsistent_member_groups")
+        return self
 
 
 class AssignmentChanges(StrictSchema):
@@ -286,12 +303,55 @@ class HistoricalRuleResult(StrictSchema):
     historical_impact: HistoricalImpact | None
 
 
-class RulePreview(StrictSchema):
-    affected_group_ids: list[str]
-    conflicts: list[RuleConflict]
-    test: RuleTestResult | None
-    impact: RuleImpact | None
-    confirmation: str | None
+class RuleSubject(StrictSchema):
+    kind: Literal["rule"]
+    rule_id: Identifier
+
+
+class GroupSubject(StrictSchema):
+    kind: Literal["group"]
+    group_id: Key
+
+
+ImpactSubject = Annotated[RuleSubject | GroupSubject, Field(discriminator="kind")]
+ImpactIntent = Literal["activate", "deactivate", "revoke", "delete", "changeExclusiveSet"]
+
+
+class ValidationPreview(StrictSchema):
+    kind: Literal["validation"]
+    intent: Literal["save"]
+    revision: Revision
+    affected_group_ids: list[Key]
+
+
+class TestPreview(StrictSchema):
+    kind: Literal["test"]
+    intent: Literal["test"]
+    revision: Revision
+    result: SampleResult | MemberResult = Field(discriminator="kind")
+
+
+class ImpactPreview(StrictSchema):
+    kind: Literal["impact"]
+    intent: ImpactIntent
+    subject: ImpactSubject
+    revision: Revision
+    impact: RuleImpact
+    retention: Retention | None
+    confirmation: str = Field(min_length=1, max_length=2048, repr=False)
+    expires_at: Timestamp
+
+
+class ConflictPreview(StrictSchema):
+    kind: Literal["conflict"]
+    intent: Literal["save", "test", "activate", "deactivate", "revoke", "delete", "changeExclusiveSet"]
+    revision: Revision
+    issues: list[Issue] = Field(min_length=1)
+
+
+RulePreview = Annotated[
+    ValidationPreview | TestPreview | ImpactPreview | ConflictPreview, Field(discriminator="kind"),
+]
 
 
 class RuleWrite(StrictSchema):
@@ -315,11 +375,25 @@ class ChangeExclusiveSet(RuleAction):
     exclusive_set: ExclusiveSet
 
 
-class RuleResult(StrictSchema):
+class SavedRule(StrictSchema):
+    kind: Literal["saved"]
+    rule_id: Identifier
     revision: Revision
-    rule_id: Identifier | None
-    impact: RuleImpact | None
+    request_id: Identifier
+
+
+class AppliedRule(StrictSchema):
+    kind: Literal["applied"]
+    intent: ImpactIntent
+    subject: ImpactSubject
+    revision: Revision
+    request_id: Identifier
+    impact: RuleImpact
 
 
 class RuleFieldError(ErrorResponse):
-    field: str
+    field: Literal["rule.condition.expression"]
+
+
+class RuleChangeError(ErrorResponse):
+    reason: Literal["revisionChanged", "confirmationExpired", "impactChanged", "invalidState", "requestIdReused"]

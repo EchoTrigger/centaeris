@@ -13,7 +13,7 @@ export default function Expression({ expression, attributes, update, error }: {
   const { t } = useTranslation();
   const label = t("identityGroups.expression");
   const errorId = useId();
-  const message = error ?? (expression.length > 2048 ? t("identityGroups.invalidExpression") : "");
+  const message = error ?? ([...expression].length > 2048 ? t("identityGroups.invalidExpression") : "");
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView>(null);
   const current = useEffectEvent(() => expression);
