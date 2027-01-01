@@ -37,7 +37,10 @@ def measure():
             Session.objects.select_for_update().get(pk=run.session_id)
             locked = AgentRun.objects.select_for_update().get(pk=run.pk)
             record_usage(attempt, status="success", usage=usage)
-            deliver_response(locked, attempt.id, {"output": [message]}, "route", history_after=0, remote={})
+            deliver_response(
+                locked, attempt.id, {"output": [message]}, "route", history_after=0, remote={},
+                context_tokens=run.modelConfig.contextTokens, breakdown=None,
+            )
 
     curve = []
     checkpoints = (20, 81, 512, 2046)
