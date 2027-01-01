@@ -1,5 +1,6 @@
 """Bind each provider request to one Web lease and one durable reservation."""
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 import json
@@ -12,7 +13,7 @@ from .chat_compaction import ChatCompaction, ChatRequest, PendingRequest, RetryG
 from .chat_inputs import accept_supplements, initial_message, input_messages, queued, recheck_inputs
 from .chat_materials import ChatMaterials
 from .chat_local import add_local_tools, local_actions
-from .chat_mcp import McpToolError, load_mcp_tools
+from .chat_mcp import McpToolError, load_mcp_tools, signed_mcp_packages
 from .chat_tools import _key, execute_tool, validate_tool
 from .credentials import decrypt_credential_secret
 from .material_receipts import CITABLE_TOOLS
@@ -238,18 +239,24 @@ class ChatDispatch:
             self.failure = ("incomplete_output_token_limit" if stopped == {("error", "summary_truncated")}
                             else "provider_outcome_unknown")
             raise ValueError(self.failure)
-        if tools:
-            # Replay the original tool contracts. A live directory change must neither
-            # redirect an old call nor invalidate unrelated steps in this turn.
-            with guard_workspace_run(self.lease) as run:
+        with ExitStack() as guards:
+            run = guards.enter_context(guard_workspace_run(self.lease))
+            first = None
+            if tools:
                 first = run.events.filter(payload__type="model_response").order_by("sequence").values_list(
                     "payload__payload", flat=True,
                 ).first()
-            self.remote = first.get("workspaceTools", {}) if first else load_mcp_tools(self.lease, self.on_discovery)
-        with guard_workspace_run(self.lease) as run:
+                if first is not None:
+                    # An empty directory is part of the original contract too.
+                    self.remote = first.get("workspaceTools", {})
+                elif signed_mcp_packages(run):
+                    # Discovery can block on a remote server. Recheck the lease on return.
+                    guards.close()
+                    self.remote = load_mcp_tools(self.lease, self.on_discovery)
+                    run = guards.enter_context(guard_workspace_run(self.lease))
             route, _ = _route(run)
             self.tools = tools
-            if tools and not first:
+            if tools and first is None:
                 add_local_tools(run, self.remote)
             self.materials = ChatMaterials.for_run(run)
             # Summary input contains only completed history. Tool contracts

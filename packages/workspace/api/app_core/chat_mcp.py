@@ -143,9 +143,13 @@ def _binding(plugin, digest, server, credential):
                 credentialVersion=credential.version if credential else None)
 
 
-def _bindings(run, plugin=None):
+def signed_mcp_packages(run, plugin=None):
     packages = run.authorization.payload["pluginActivation"]["packages"]
-    signed = {p["name"]: p for p in packages if p["mcpServers"] and (plugin is None or p["name"] == plugin)}
+    return {p["name"]: p for p in packages if p["mcpServers"] and (plugin is None or p["name"] == plugin)}
+
+
+def _bindings(run, plugin=None):
+    signed = signed_mcp_packages(run, plugin)
     if not signed:
         return
     # Recheck just the signed packages in use. An unrelated installation can

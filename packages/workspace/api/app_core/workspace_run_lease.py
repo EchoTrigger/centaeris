@@ -80,7 +80,7 @@ def _validate(run):
             app_delegation__isnull=True,
         ).exists():
             raise WorkspaceLeaseLost("workspace_operation_missing")
-        validate_workspace_admission(run)
+        validate_workspace_admission(run, authorization=run.authorization)
     except (ObjectDoesNotExist, ValueError) as exc:
         raise WorkspaceLeaseLost("workspace_admission_invalid") from exc
 
