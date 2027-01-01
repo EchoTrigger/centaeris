@@ -157,7 +157,7 @@ export function Assignments({ draft, options, unavailable, members, loadMembers,
                 update={exclusiveSet => update({ targets: replace(targets, index, { ...target, exclusiveSet }) })} />
               : group.exclusiveSet && <small>{t("identityGroups.exclusive")} · {group.exclusiveSet}</small>}
             {group && !group.managed && !group.manualCount && <small>{t("identityGroups.manualTakeover")}</small>}
-            {Boolean(group?.restrictedCount)} && <small>{t("identityGroups.restricted", { total: group?.restrictedCount })}</small>}
+            {Boolean(group?.restrictedCount) && <small>{t("identityGroups.restricted", { total: group?.restrictedCount })}</small>}
           </div>;
         })}
         {unavailable && <small role="alert">{t("identityGroups." + unavailable)}</small>}
