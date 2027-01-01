@@ -138,12 +138,9 @@ function Detail({ context, detail, back, edit, act, refresh, test, exclude, excl
       </div>
       {message && <div role="status" className="igNotice">{t("identityGroups." + message)}</div>}
       <Expiry retention={retained} />
-      {exclude && summary.publication === "changed"
-        ? <RuleComparison detail={detail} rule={candidate} previous={detail.published} members={members.data} />
-        : <>
-          <RuleComparison variant="candidate" detail={detail} rule={candidate} members={members.data} />
-          <RuleChanges detail={detail} members={members.data} />
-        </>}
+      <RuleComparison variant="candidate" detail={detail} rule={candidate} members={members.data}
+        previous={exclude && summary.publication === "changed" ? detail.published : undefined} />
+      {!exclude && <RuleChanges detail={detail} members={members.data} />}
       {limitReached && <p role="status">{t("identityGroups.exclusionLimit")}</p>}
       {exclude && canExclude && <div className="igRuleExclude">
         <p>{t("identityGroups.excludeScope", { name: exclude.label })}</p>

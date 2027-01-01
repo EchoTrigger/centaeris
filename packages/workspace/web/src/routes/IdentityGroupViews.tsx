@@ -108,6 +108,9 @@ function conditionText(rule: Rule, directories: RuleDetails["directoryGroups"]) 
 }
 
 export function Expiry({ retention: { earliest, latest } }: { retention: Item["retained"] }) {
+  if (earliest && earliest === latest) {
+    return <p>{t("identityGroups.retainedUntil", { time: new Date(earliest).toLocaleString() })}</p>;
+  }
   return earliest && latest ? <p>{t("identityGroups.expiry", {
     start: new Date(earliest).toLocaleString(), end: new Date(latest).toLocaleString(),
   })}</p> : null;
@@ -154,10 +157,17 @@ export function RuleComparison({ detail, options, rule, previous, members, local
   const labels = ["name", "source", "if", "assign", "exclude"];
   const current = cells(rule);
   if (variant === "candidate") return <dl className="igRuleFacts">
-    {current.map((value, index) => index !== 0 && <div key={labels[index]}>
-      <dt>{t("identityGroups." + labels[index])}</dt>
-      <dd>{value}</dd>
-    </div>)}
+    {current.map((value, index) => {
+      const changed = before && before[index] !== value;
+      if (!changed && (labels[index] === "name" || (labels[index] === "exclude" && !rule.excludedUserIds.length))) return null;
+      return <div key={labels[index]}>
+        <dt>{t("identityGroups." + labels[index])}</dt>
+        <dd>{changed ? <>
+          <div><small>{t("identityGroups.published")}</small> {before[index]}</div>
+          <div><small>{t("identityGroups.savedContent")}</small> <strong>{value}</strong></div>
+        </> : value}</dd>
+      </div>;
+    })}
   </dl>;
   return <div className="igTable igRuleComparison">
     <table>

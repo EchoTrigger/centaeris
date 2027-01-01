@@ -44,7 +44,7 @@ test("the latest detail owns its actions, with no option or member read for view
   await user.click(button("停用"));
   const modal = await screen.findByRole("dialog");
   await user.click(await within(modal).findByText("查看影响详情"));
-  expect(within(modal).getByText(/分配到期范围/).textContent).toContain(new Date(deadline).toLocaleString());
+  expect(within(modal).getByText("保留至 " + new Date(deadline).toLocaleString())).toBeTruthy();
   expect(dialogButton("确认").disabled).toBe(false);
   expect(vi.mocked(apiResponse).mock.calls.map(([path]) => path)).toEqual([
     endpoint, endpoint + "/rules/" + ruleId, endpoint + "/preview",
