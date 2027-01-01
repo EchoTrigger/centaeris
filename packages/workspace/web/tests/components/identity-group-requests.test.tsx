@@ -38,7 +38,7 @@ test("the latest detail owns its actions, with no option or member read for view
   const retained = { ...distribution, retained: 1 };
   const deadline = "2030-03-09T18:06:13Z";
   check.mockResolvedValueOnce({ ...activationPreview, revision: next, intent: "deactivate",
-    retention: { count: 1, earliest: deadline, latest: deadline },
+    retention: { count: 1, earliest: deadline, latest: "2030-03-09T18:06:13.000Z" },
     impact: { ...impact, members: 1, assignments: 1, distribution: retained,
       groups: [{ ...row, distribution: retained, effective: { ...effective, unchanged: 1 } }] } });
   await user.click(button("停用"));

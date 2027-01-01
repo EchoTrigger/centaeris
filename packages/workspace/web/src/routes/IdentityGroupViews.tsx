@@ -108,12 +108,12 @@ function conditionText(rule: Rule, directories: RuleDetails["directoryGroups"]) 
 }
 
 export function Expiry({ retention: { earliest, latest } }: { retention: Item["retained"] }) {
-  if (earliest && earliest === latest) {
-    return <p>{t("identityGroups.retainedUntil", { time: new Date(earliest).toLocaleString() })}</p>;
-  }
-  return earliest && latest ? <p>{t("identityGroups.expiry", {
-    start: new Date(earliest).toLocaleString(), end: new Date(latest).toLocaleString(),
-  })}</p> : null;
+  if (!earliest || !latest) return null;
+  const start = new Date(earliest).toLocaleString();
+  const end = new Date(latest).toLocaleString();
+  return <p>{start === end
+    ? t("identityGroups.retainedUntil", { time: start })
+    : t("identityGroups.expiry", { start, end })}</p>;
 }
 
 export function Status({ item, compact = false }: { item: Item; compact?: boolean }) {
