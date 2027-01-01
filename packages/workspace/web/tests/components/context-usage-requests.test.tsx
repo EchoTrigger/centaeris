@@ -67,14 +67,14 @@ test("the meter uses native input while estimates retain their own values and di
   expect(meter.getAttribute("aria-valuenow")).toBe("12");
   expect(meter.getAttribute("aria-valuemax")).toBe("100");
   expect(screen.getByText("12% used")).toBeTruthy();
-  expect(screen.getByText("≈21")).toBeTruthy();
-  expect(screen.getByText("≈14.0%")).toBeTruthy();
+  expect(screen.getByText("21")).toBeTruthy();
+  expect(screen.getByText("14.0%")).toBeTruthy();
   expect(screen.getByText("context.Messages")).toBeTruthy();
   expect(screen.queryByText("context.System prompt")).toBeNull();
   expect(screen.queryByText(/Free space|buffer|refresh|updated|compacting/i)).toBeNull();
   fireEvent.click(screen.getByText("context.MCP tools", { selector: "summary" }));
   expect(screen.getByText("lookup")).toBeTruthy();
-  expect(screen.getAllByText("≈9")).toHaveLength(2);
+  expect(screen.getAllByText("9")).toHaveLength(2);
   view.rerender(<ContextUsage sessionId="session" contextRevision="2" />);
   await screen.findByRole("alert");
   expect(screen.queryByRole("meter")).toBeNull();

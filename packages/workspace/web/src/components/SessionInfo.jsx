@@ -76,14 +76,14 @@ export function ContextUsage({ sessionId, contextRevision }) {
       {segments.length > 0 && <div className="workspaceContextUsageRows">
         {segments.map(([label, tokens, kind]) => <div key={kind}>
           <i className={`is-${kind}`} /><span>{label}</span>
-          <span>≈{formatTokens(tokens)}</span>
-          {limit && <strong>≈{(100 * tokens / limit).toFixed(1)}%</strong>}
+          <span>{formatTokens(tokens)}</span>
+          {limit && <strong>{(100 * tokens / limit).toFixed(1)}%</strong>}
         </div>)}
       </div>}
       {breakdown?.mcpTools.length > 0 && <details className="workspaceContextMcpTools">
         <summary><ChevronRight aria-hidden="true" />{t("context.MCP tools")}<span>{breakdown.mcpTools.length}</span></summary>
         {breakdown.mcpTools.map(tool => <p key={JSON.stringify([tool.providerId, tool.name])}>
-          <span><span>{tool.providerId} · </span>{tool.name}</span><strong>≈{formatTokens(tool.tokens)}</strong>
+          <span><span>{tool.providerId} · </span>{tool.name}</span><strong>{formatTokens(tool.tokens)}</strong>
         </p>)}
       </details>}
     </>}
