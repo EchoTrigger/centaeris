@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { LocalExecution, localGrant } from '../dist/local-execution.js';
+import { localClient, localGrant } from '../dist/local-client.js';
 
 const limits = { cpuMillis: 1000, memoryBytes: 536870912, pidsLimit: 256, workspaceBytes: 33554432 };
 const action = { kind: 'command', cmd: 'echo data > output.txt', outputFile: 'output.txt' };
@@ -10,7 +10,7 @@ const invoke = (execution, options, authorize = allow) =>
   execution.perform(localGrant.parse({ limits, inputs: [], hooks: [], action, ...options }), authorize);
 
 test('local grants cannot choose a host toolchain or bypass authorization', async t => {
-  const execution = new LocalExecution(new AbortController().signal);
+  const execution = await localClient(new AbortController().signal).create();
   t.after(() => execution.close());
   for (const override of [{ image: 'sha256:' + '0'.repeat(64) }, { root: '/opt/tools' }]) {
     assert.throws(() => localGrant.parse({ action, limits, inputs: [], hooks: [], ...override }));
@@ -41,7 +41,7 @@ for line in sys.stdin:
 
 if (process.env.WORKSPACE_LOCAL_ROOT) {
   test('commands, hooks and SDK stdio stay inside the guest and return checked outputs', async t => {
-    const execution = new LocalExecution(AbortSignal.timeout(30_000));
+    const execution = await localClient(AbortSignal.timeout(30_000)).create();
     t.after(() => execution.close());
     const hooks = ['PreToolUse', 'PostToolUse'].map(event => ({
       ...program('import json,sys,os; obj=json.load(sys.stdin); assert os.getuid()==' + process.getuid() + '; assert obj["event"]=="' + event + '"'),

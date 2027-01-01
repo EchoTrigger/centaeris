@@ -1,7 +1,7 @@
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 import { FrameTooLarge, maxFrameBytes, reply, runInput, type Reply, type Request } from './protocol.js';
-import { LocalExecution } from './local-execution.js';
+import type { LocalSession } from './local-client.js';
 import { runAgent } from './runner.js';
 
 const command = z.discriminatedUnion('op', [
@@ -22,8 +22,6 @@ class WorkerChannel {
   reply?: (reply: Reply) => void;
   private tail = Promise.resolve();
 
-  readonly local = new LocalExecution(this.signal);
-
   private sendRequest(id: string, request: Request, signal: AbortSignal) {
     return new Promise<Reply>((resolve, reject) => {
       if (signal.aborted && request.op !== 'settle') {
@@ -39,13 +37,13 @@ class WorkerChannel {
     });
   }
 
-  exchange(id: string, request: Request, signal = this.signal) {
+  exchange(id: string, request: Request, signal = this.signal, session?: LocalSession) {
     const result = this.tail.then(async () => {
       const response = await this.sendRequest(id, request, signal);
       if (!response.local) return response;
-      if (request.op !== 'beginTool') throw Error('Unexpected local grant');
+      if (request.op !== 'beginTool' || !session) throw Error('Unexpected local grant');
       const callId = request.callId;
-      const outcome = await this.local.perform(response.local, async () =>
+      const outcome = await session.perform(response.local, async () =>
         (await this.sendRequest(id, { op: 'authorizeLocal', callId }, signal)).authorized === true);
       return this.sendRequest(id, { op: 'finishLocal', callId, outcome }, signal);
     });
@@ -64,7 +62,7 @@ try {
     if (message.op === 'run' && !current) {
       const run = new WorkerChannel();
       runs.set(id, run);
-      runAgent(message, (request, signal) => run.exchange(id, request, signal), run.signal).finally(() => run.local.close()).then(
+      runAgent(message, (...args) => run.exchange(id, ...args), run.signal).then(
         () => send({ id, op: 'done', ok: true }),
         () => send({ id, op: 'done', ok: false }),
       ).finally(() => runs.delete(id));

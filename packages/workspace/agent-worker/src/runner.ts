@@ -5,9 +5,11 @@ import {
   type CallModelInputFilter, type ModelRequest, type ModelSettings,
   setSensitiveDataLoggingEnabled, setTracingDisabled, tool, user,
 } from '@openai/agents';
+import { Capability, SandboxAgent } from '@openai/agents/sandbox';
 import type OpenAI from 'openai';
 import { z } from 'zod';
 import { openaiClient, modelSettings } from './clients.js';
+import { LocalSession, localClient } from './local-client.js';
 import { messages } from './messages.js';
 import { ContextWindow, contextEstimate } from './context.js';
 import { ResponsesObserver } from './responses.js';
@@ -150,7 +152,7 @@ class Attempt {
   }
 }
 
-function createWorkspaceModel(input: RunInput, exchange: Exchange, signal: AbortSignal) {
+function createWorkspaceModel(input: RunInput, exchange: Exchange, signal: AbortSignal, instructions: string) {
   let turn = 0;
   const schemas = toolSchemas(input);
   // Reuse the SDK client within this run. Every turn still needs its own
@@ -256,8 +258,11 @@ function createWorkspaceModel(input: RunInput, exchange: Exchange, signal: Abort
       return summary.text;
     });
   let retry = input.context?.retry;
-  const callModelInputFilter: CallModelInputFilter | undefined = budget && (args =>
-    turn >= maxTurns ? args.modelData : budget.filter(args, retry, turn));
+  const callModelInputFilter: CallModelInputFilter = args => {
+    // Count and send the same Workspace instructions, without the SDK's generic filesystem prompt.
+    const modelData = { ...args.modelData, instructions };
+    return budget && turn < maxTurns ? budget.filter({ ...args, modelData }, retry, turn) : modelData;
+  };
 
   const workspace: Model = {
     async *getStreamedResponse() { throw Error('Session owns streaming'); },
@@ -301,6 +306,7 @@ const countWords = tool<typeof toolArgs.count_words, Context>({
 
 async function dispatch(
   ctx: Context | undefined, details: Parameters<FunctionTool['invoke']>[2], args: Record<string, unknown>,
+  session?: LocalSession,
 ) {
   const call = details?.toolCall;
   if (!ctx || !call) throw Error('Missing call');
@@ -308,7 +314,7 @@ async function dispatch(
   signal.throwIfAborted();
   const { result, waiting } = await ctx.exchange({
     op: 'beginTool', name: call.name, callId: call.callId, arguments: args,
-  }, signal);
+  }, signal, session);
   signal.throwIfAborted();
   if (waiting || result === undefined) throw Error('Tool result unavailable');
   return result;
@@ -347,12 +353,24 @@ function interactiveTool(name: keyof typeof interactiveArgs) {
   });
 }
 
-function remoteTool({ name, description, inputSchema }: RemoteTool) {
+function remoteTool({ name, description, inputSchema }: RemoteTool, session?: LocalSession) {
   const parameters = { ...inputSchema, additionalProperties: true as const };
   return tool<typeof parameters, Context>({
     name, description, parameters, strict: false, errorFunction: null,
-    execute: (args, ctx, details) => dispatch(ctx?.context, details, remoteArgs.parse(args)),
+    execute: (args, ctx, details) => dispatch(ctx?.context, details, remoteArgs.parse(args), session),
   });
+}
+
+class WorkspaceCapability extends Capability {
+  readonly type = 'workspace';
+
+  constructor(private readonly directory: RemoteTool[]) { super(); }
+
+  tools() {
+    const session = this._session;
+    if (!(session instanceof LocalSession)) throw Error('Expected local sandbox session');
+    return this.directory.map(entry => remoteTool(entry, session));
+  }
 }
 
 const interactiveTools = (Object.keys(interactiveArgs) as (keyof typeof interactiveArgs)[]).map(interactiveTool);
@@ -377,23 +395,31 @@ const citationInstructions =
   'Never invent references or expose internal IDs.';
 
 export async function runAgent(input: RunInput, exchange: Exchange, signal: AbortSignal) {
-  const { model, settings, callModelInputFilter } = createWorkspaceModel(input, exchange, signal);
-  const agent = new Agent<Context>({
-    name: 'Workspace', model,
-    instructions: input.tools ? [input.instructions, citationInstructions].filter(Boolean).join('\n\n') : input.instructions,
-    tools: !input.tools ? [] : input.workspaceTools
-      ? [...workspaceTools, ...interactiveTools, ...input.workspaceTools.map(remoteTool)] : workspaceTools,
-    modelSettings: settings,
-  });
-  const options = { signal, maxTurns, context: { exchange, signal }, callModelInputFilter };
-  let result = await runner.run(agent, input.messages.map(messageItem), options);
-  for (;;) {
-    signal.throwIfAborted();
-    if (!result.finalOutput?.trim()) throw Error('Incomplete response');
-    if (!input.workspaceTools) return;
-    const { messages } = await exchange({ op: 'continue', finalOutput: result.finalOutput });
-    if (!messages) return;
-    result = await runner.run(agent, [...result.history, ...messages.map(messageItem)], options);
+  const directory = input.tools ? input.workspaceTools : undefined;
+  const instructions = input.tools ? [input.instructions, citationInstructions].filter(Boolean).join('\n\n') : input.instructions;
+  const { model, settings, callModelInputFilter } = createWorkspaceModel(input, exchange, signal, instructions);
+  const tools = directory ? [...workspaceTools, ...interactiveTools] : input.tools ? workspaceTools : [];
+  const config = { name: 'Workspace', model, instructions, modelSettings: settings, tools };
+  const agent = directory?.some(entry => entry.name === 'exec_command')
+    ? new SandboxAgent<Context>({ ...config, baseInstructions: '', capabilities: [new WorkspaceCapability(directory)] })
+    : new Agent<Context>({ ...config, tools: directory ? [...tools, ...directory.map(entry => remoteTool(entry))] : tools });
+  const session = agent instanceof SandboxAgent ? await localClient(signal).create() : undefined;
+  const options = {
+    signal, maxTurns, context: { exchange, signal }, callModelInputFilter,
+    sandbox: session ? { session } : undefined,
+  };
+  try {
+    let result = await runner.run(agent, input.messages.map(messageItem), options);
+    for (;;) {
+      signal.throwIfAborted();
+      if (!result.finalOutput?.trim()) throw Error('Incomplete response');
+      if (!input.workspaceTools) return;
+      const { messages } = await exchange({ op: 'continue', finalOutput: result.finalOutput });
+      if (!messages) return;
+      result = await runner.run(agent, [...result.history, ...messages.map(messageItem)], options);
+    }
+  } finally {
+    await session?.close();
   }
 }
 
