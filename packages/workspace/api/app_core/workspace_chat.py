@@ -111,6 +111,10 @@ def _sealed_turn(records, session_id):
             return False
         if kind == "agent_run_started":
             turn = row.agent_run.turn_id
+        elif kind in TERMINAL_STATES and event.get("turnId") == row.agent_run_id:
+            # Recovery can commit a verified answer after its execution was
+            # already released. In that case only the terminal event is added.
+            turn = row.agent_run_id
         elif kind == "agent_run_execution_ended":
             checkpoint = data.get("lastCheckpointId")
             if (data.get("outcome") == "lost" and data.get("retryable") is True

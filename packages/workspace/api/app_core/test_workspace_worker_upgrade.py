@@ -171,7 +171,7 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
             self.assertEqual((row.values().get(), list(objects.values())), before)
 
     def test_legacy_turns_must_follow_their_recorded_boundaries(self):
-        def sealed(*, changes=None):
+        def sealed(*, changes=None, recovered=False):
             session = create_session(workspace=self.workspace, owner=self.user)
             run = AgentRun.objects.create(workspace=self.workspace, session=session, user=self.user,
                                           modelConfig=self.model, prompt="before", status="completed")
@@ -187,6 +187,8 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
                 ("agent_run_execution_ended", run.pk, {"outcome": "completed"}),
                 ("agent_run_completed", run.pk, {"doneReason": "finalized"}),
             )
+            if recovered:
+                facts = (*facts[:-2], facts[-1])
             for i, (kind, turn, data) in enumerate(facts, 1):
                 event_id = f"event:{run.pk}:{i}"
                 SessionEvent.objects.create(
@@ -202,6 +204,8 @@ class WorkerUpgradeTests(OperationFixture, TestCase):
 
         self.assertTrue(sealed())
         self.assertTrue(sealed(changes={4: "turn-123-a-1"}))
+        self.assertTrue(sealed(recovered=True))
+        self.assertFalse(sealed(recovered=True, changes={8: "another-run"}))
         for i, invalid in ((4, "unknown"), (6, "unbound"), (7, "turn-123-a-1"),
                            (8, "turn-124-a-2"), (9, "turn-124-a-2")):
             with self.subTest(sequence=i):
