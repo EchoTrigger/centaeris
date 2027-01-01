@@ -180,7 +180,7 @@ def sealed_chat_history(session_id):
     return sealed and not required
 
 
-def begin_chat_locked(run, *, history_after=0, turn_ends=None) -> list[dict]:
+def begin_chat_locked(run, *, history_after=0, turn_ends=None, recent_files=None) -> list[dict]:
     if run.tailPolicy != "append":
         raise ValueError("chat_input_unsupported")
     history = SessionEvent.objects.filter(session_id=run.session_id)
@@ -192,9 +192,16 @@ def begin_chat_locked(run, *, history_after=0, turn_ends=None) -> list[dict]:
     ).order_by("sequence").values_list("agent_run_id", "sequence", "payload")
     # A Run can have several answers separated by accepted supplements.
     # Only its last message seals a prefix that can be summarized.
-    for _, turn in groupby(events, key=lambda row: row[0]):
+    for run_id, turn in groupby(events, key=lambda row: row[0]):
+        delivered = set()
         for _, sequence, event in turn:
             kind = event["type"]
+            if recent_files is not None and kind == "assistant_message" and event["payload"]["status"] == "done":
+                # Supplements repeat prior references. Keep the first reply that delivered each file.
+                for ref in event["payload"].get("artifactRefs") or ():
+                    if ref not in delivered:
+                        delivered.add(ref)
+                        recent_files.append((run_id, sequence, ref))
             role = "assistant" if kind == "assistant_message" else "user"
             messages.append({"role": role, "content": event["payload"][MESSAGE_FIELDS[kind]]})
         if turn_ends is not None:

@@ -81,7 +81,7 @@ def execute_tool(lease, call_id, name, arguments, remote, recheck, *, outcome=No
                 if tool and receipt["resultState"] == "successWithOutput":
                     try:
                         if local:
-                            local_actions(run, tool, arguments, key)
+                            local_actions(run, tool, arguments, key, before_sequence=intent.sequence)
                         else:
                             recheck_mcp(run, tool)
                     except McpToolError as exc:

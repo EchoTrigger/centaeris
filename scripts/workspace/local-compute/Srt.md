@@ -24,6 +24,19 @@ Each Run gets a new bounded tmpfs. Only the command, plugin and hook
 processes run under sandbox-runtime. This design shares the Linux kernel.
 Keep it on a host with an isolation boundary appropriate for the workload.
 
+## Continue work on a file
+
+The Worker shares one SDK `SandboxSession` across calls and supplements in a
+Run. The first authorized local action starts the guest. Closing the session
+discards its processes and scratch files.
+
+A later Run can open a published file from the same user's conversation.
+Workspace offers up to eight recent files, grouped by reply. A new attachment
+takes priority. For an older version outside the list, attach that file again.
+Workspace checks access and the publication receipt, then verifies the bytes
+of the selected version before sending them to the new guest. Editing a file
+publishes a new version and leaves the earlier download intact.
+
 ## Enable local tools for Compose
 
 Leave the local overlay out for a chat-only deployment. To enable it, create

@@ -246,10 +246,15 @@ def _published_artifact_for_event(agent_run: AgentRun, payload: dict):
         )
     except ArtifactPublication.DoesNotExist as error:
         raise ValueError("Session artifact publication is missing") from error
+    return verified_published_artifact(agent_run, payload, publication)
+
+
+def verified_published_artifact(agent_run: AgentRun, payload: dict, publication: ArtifactPublication):
     artifact = publication.artifact
     artifact_id = payload["artifactRef"].removeprefix("artifact:")
     if (
-        publication.agent_run_id != agent_run.id
+        publication.pk != payload["publicationId"]
+        or publication.agent_run_id != agent_run.id
         or publication.toolCallId != payload["toolCallId"]
         or publication.filename != payload["filename"]
         or publication.sizeBytes != payload["sizeBytes"]

@@ -1,4 +1,5 @@
 """Bind each provider request to one Web lease and one durable reservation."""
+from collections import deque
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
@@ -256,15 +257,18 @@ class ChatDispatch:
                     run = guards.enter_context(guard_workspace_run(self.lease))
             route, _ = _route(run)
             self.tools = tools
-            if tools and first is None:
-                add_local_tools(run, self.remote)
             self.materials = ChatMaterials.for_run(run)
             # Summary input contains only completed history. Tool contracts
             # and per-request transport headers belong to main replay alone.
             self.compaction = ChatCompaction(replace(route, headers={}).digest(self.materials),
                                              self.materials.history_after)
+            # One extra reference detects a reply split at the eight-file boundary.
+            discover = tools and first is None
+            recent = deque(maxlen=9) if discover and not run.authorization.payload["messageAssetRefs"] else None
             messages = begin_chat_locked(run, history_after=self.materials.history_after,
-                                         turn_ends=self.compaction.turn_ends)
+                                         turn_ends=self.compaction.turn_ends, recent_files=recent)
+            if discover:
+                add_local_tools(run, self.remote, recent_files=recent)
             self.compaction.load_previous(run)
             replay = self._recover(run, route) if run.startedAt is not None else []
             if tools and self.materials.sources:
