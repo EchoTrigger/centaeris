@@ -135,8 +135,8 @@ test("new drafts use typed values, omit samples from saves, ignore double submis
   expect(write).toHaveBeenCalledTimes(1);
   expect(write).toHaveBeenCalledWith(endpoint + "/rules", "POST", { revision, rule, requestId: expect.any(String) });
   await user.click(button("启用"));
-  await screen.findByRole("dialog");
-  expect(dialogButton("启用").disabled).toBe(false);
+  await screen.findByRole("dialog", { name: "启用" });
+  expect(dialogButton("确认").disabled).toBe(false);
   expect(screen.getAllByText("未知").length).toBeGreaterThan(0);
   expect(screen.queryByText(/旧任务不会恢复/)).toBeNull();
   expect(write).toHaveBeenCalledTimes(1);
@@ -198,7 +198,7 @@ test("missing directory sources remain identifiable even after same-name recreat
   await user.click(button("删除规则"));
   await screen.findByRole("dialog");
   expect(check.mock.lastCall?.[0]).toEqual({ revision, ruleId, intent: "delete", removeAssignments: false });
-  await user.click(dialogButton("删除规则"));
+  await user.click(dialogButton("确认"));
   expect(write).toHaveBeenCalledWith(endpoint + "/rules/" + ruleId + "/delete", "POST",
     { revision, confirmation: "confirm-delete", removeAssignments: false, requestId: expect.any(String) });
 });
@@ -281,7 +281,7 @@ test("active rules only allow viewing, member tests and deactivation, never an e
   expect(screen.getByText(/互斥冲突涉及 Target, Another/)).toBeTruthy();
   await user.click(button("停用"));
   await screen.findByText(/停止新增和更新成员/);
-  await user.click(dialogButton("停用"));
+  await user.click(dialogButton("确认"));
   expect(write).toHaveBeenCalledWith(endpoint + "/rules/" + ruleId + "/deactivate", "POST",
     { revision, confirmation: "confirm-deactivate", requestId: expect.any(String) });
 });
@@ -289,17 +289,17 @@ test("active rules only allow viewing, member tests and deactivation, never an e
 test("deletion starts with retention and an immediate revoke requires a fresh preview", async () => {
   const { user, check, write } = await setup(view);
   await user.click(await screen.findByRole("button", { name: "删除规则" }));
-  await screen.findByRole("dialog");
+  await screen.findByRole("dialog", { name: "删除规则" });
   const box = screen.getByRole<HTMLInputElement>("checkbox", { name: "同时撤销已有分配" });
   expect(box.checked).toBe(false);
-  expect(dialogButton("删除规则").disabled).toBe(false);
+  expect(dialogButton("确认").disabled).toBe(false);
   const delayed = Promise.withResolvers<Preview>();
   check.mockReturnValueOnce(delayed.promise);
   await user.click(box);
-  expect(dialogButton("删除规则").disabled).toBe(true);
+  expect(dialogButton("确认").disabled).toBe(true);
   expect(check.mock.lastCall?.[0]).toEqual({ intent: "delete", revision, ruleId, removeAssignments: true });
   await act(async () => { delayed.resolve({ ...preview, impact, confirmation: "fresh" }); });
-  await user.click(dialogButton("删除规则"));
+  await user.click(dialogButton("确认"));
   expect(write).toHaveBeenCalledWith(endpoint + "/rules/" + ruleId + "/delete", "POST",
     { revision, confirmation: "fresh", removeAssignments: true, requestId: expect.any(String) });
 });
@@ -311,7 +311,7 @@ test("publication identifies newly excluded members and preserves their stable I
   await user.click(await screen.findByRole("menuitem", { name: "启用" }));
   const modal = await screen.findByRole("dialog");
   await within(modal).findByText("Lee · " + member.userId);
-  expect(dialogButton("启用").disabled).toBe(false);
+  expect(dialogButton("确认").disabled).toBe(false);
 });
 
 test("an exclusion limit is checked before suggesting deactivation, including after navigation", async () => {
@@ -356,10 +356,10 @@ test("excluding from a managed roster goes through the contributing rule and exp
   const choice = await screen.findByRole("button", { name: /Short ID · Campus/ });
   await user.click(choice);
   await user.click(await screen.findByRole("button", { name: "停用" }));
-  await screen.findByRole("dialog");
+  await screen.findByRole("dialog", { name: "停用" });
   const inactive: Item = { ...active, state: "inactive", retained: { count: 1, earliest: member.createdAt, latest: member.createdAt } };
   read.mockResolvedValueOnce({ ...catalog, rules: [inactive] });
-  await user.click(dialogButton("停用"));
+  await user.click(dialogButton("确认"));
   await screen.findByRole("button", { name: "移除 Lee" });
   expect(combo("身份源").disabled).toBe(true);
   const excluded = { ...rule, excludedUserIds: [member.userId] };
@@ -370,8 +370,8 @@ test("excluding from a managed roster goes through the contributing rule and exp
   await screen.findByText("已保存，尚未启用");
   expect(write.mock.calls.map(([url]) => url)).toEqual([endpoint + "/rules/" + ruleId + "/deactivate", endpoint + "/rules/" + ruleId]);
   await user.click(button("启用"));
-  await screen.findByRole("dialog");
-  await user.click(dialogButton("启用"));
+  await screen.findByRole("dialog", { name: "启用" });
+  await user.click(dialogButton("确认"));
   expect(write.mock.lastCall?.[0]).toBe(endpoint + "/rules/" + ruleId + "/activate");
 });
 
@@ -382,16 +382,22 @@ test("exclusive-set changes and early revocation of deleted rules are separate c
   await user.clear(input("互斥集"));
   await user.type(input("互斥集"), "revised");
   await user.click(button("更改互斥集"));
-  await screen.findByRole("dialog");
+  await screen.findByRole("dialog", { name: "更改互斥集" });
   expect(check.mock.lastCall?.[0]).toEqual({ revision, intent: "changeExclusiveSet", groupId: "g1", exclusiveSet: "revised" });
-  await user.click(dialogButton("更改互斥集"));
+  await user.click(dialogButton("确认"));
   expect(write.mock.lastCall).toEqual([endpoint + "/groups/g1/exclusive-set", "PUT",
     { revision, confirmation: "confirm-changeExclusiveSet", exclusiveSet: "revised", requestId: expect.any(String) }]);
   await user.click(await screen.findByRole("button", { name: "撤销已有分配" }));
-  await screen.findByRole("dialog");
+  const dialog = await screen.findByRole("dialog", { name: "撤销已有分配" });
+  expect(within(dialog).queryByRole("button", { name: "撤销已有分配" })).toBeNull();
   expect(check.mock.lastCall?.[0]).toEqual({ revision, intent: "revoke", ruleId: otherId });
-  await user.click(dialogButton("撤销已有分配"));
-  expect(write.mock.lastCall?.[0]).toBe(endpoint + "/rules/" + otherId + "/revoke");
+  const revocation = Promise.withResolvers<unknown>();
+  write.mockReturnValueOnce(revocation.promise);
+  await user.click(dialogButton("确认"));
+  expect(write.mock.lastCall).toEqual([endpoint + "/rules/" + otherId + "/revoke", "POST",
+    { revision, confirmation: "confirm-revoke", requestId: expect.any(String) }]);
+  expect(dialogButton("确认中…").disabled).toBe(true);
+  await act(async () => { revocation.resolve({ ...receipt, ruleId: otherId, impact }); });
 });
 
 test("Escape dismisses a picker before prompting to discard, then returns focus to Add rule", async () => {
@@ -488,10 +494,10 @@ test("switching back to retain cannot reuse an earlier confirmation while the ne
   await user.click(box);
   await user.click(box);
   await act(async () => { aborted.resolve({ ...preview, impact, confirmation: "wrong" }); });
-  expect(dialogButton("删除规则").disabled).toBe(true);
+  expect(dialogButton("确认").disabled).toBe(true);
   await act(async () => { last.resolve({ ...preview, impact, confirmation: "new", affectedGroupIds: ["g1", "g3"] }); });
   await screen.findByText(/还会影响互斥组 Another/);
-  await user.click(dialogButton("删除规则"));
+  await user.click(dialogButton("确认"));
   expect(write.mock.lastCall?.[2]).toMatchObject({ confirmation: "new", removeAssignments: false });
 });
 

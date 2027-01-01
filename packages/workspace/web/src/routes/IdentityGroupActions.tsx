@@ -117,7 +117,7 @@ export function ActionDialog({ context, catalog, action, name, onClose, onDone, 
     <footer>
       <button type="button" disabled={write.busy} onClick={onClose}>{t("agentRunRow.cancel")}</button>
       <button type="button" className={intent === "revoke" || intent === "delete" ? "isPermanentDelete" : "isPrimary"}
-        disabled={!ready || write.busy} onClick={() => void apply()}>{write.busy ? t("confirmDialog.confirming") : title}</button>
+        disabled={!ready || write.busy} onClick={() => void apply()}>{write.busy ? t("confirmDialog.confirming") : t("confirmDialog.confirm")}</button>
     </footer>
   </WorkspaceDialog>;
 }
