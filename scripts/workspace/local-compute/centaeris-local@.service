@@ -4,8 +4,8 @@ Description=Workspace local compute for one Run
 [Service]
 User=centaeris-local
 Group=centaeris-local
-Environment=WORKSPACE_LOCAL_ROOT=/opt/centaeris-local/tools
-ExecStart=/opt/centaeris-local/node /opt/centaeris-local/worker/dist/srt-host.js
+EnvironmentFile=/opt/centaeris-local/current/runtime.env
+ExecStart=/opt/centaeris-local/current/node /opt/centaeris-local/current/worker/dist/srt-host.js
 StandardInput=socket
 StandardOutput=journal
 NoNewPrivileges=yes

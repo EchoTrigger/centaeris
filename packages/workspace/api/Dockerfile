@@ -8,7 +8,29 @@ RUN pnpm --filter @centaeris/agent-worker install --frozen-lockfile \
     && pnpm --filter @centaeris/agent-worker --prod deploy --legacy /worker
 
 FROM ghcr.io/astral-sh/uv:0.11.6@sha256:b1e699368d24c57cda93c338a57a8c5a119009ba809305cc8e86986d4a006754 AS uv
-FROM python:3.12.10-slim-bookworm@sha256:fd95fa221297a88e1cf49c55ec1828edd7c5a428187e67b5d1805692d11588db
+FROM python:3.12.10-slim-bookworm@sha256:fd95fa221297a88e1cf49c55ec1828edd7c5a428187e67b5d1805692d11588db AS python
+
+FROM python AS local-tools
+WORKDIR /build
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=5 update \
+    && apt-get -o Acquire::Retries=5 download bubblewrap socat ripgrep libwrap0 \
+    && mkdir -p /tools/deps/usr/lib \
+    && for deb in *.deb; do dpkg-deb -x "$deb" /tools/deps; done \
+    && if [ -d /tools/deps/lib ]; then cp -a /tools/deps/lib/. /tools/deps/usr/lib/; fi \
+    && test -f /tools/deps/usr/lib/x86_64-linux-gnu/libwrap.so.0
+COPY --from=uv /uv /bin/
+COPY pyproject.toml uv.lock .python-version ./
+COPY packages/workspace/api/pyproject.toml packages/workspace/api/pyproject.toml
+COPY packages/workspace/local-compute/pyproject.toml packages/workspace/local-compute/pyproject.toml
+COPY packages/workspace/documents/pyproject.toml packages/workspace/documents/pyproject.toml
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --package centaeris-sandbox-tools \
+    && mkdir /tools/books \
+    && cd .venv/lib/python3.12/site-packages \
+    && cp -a openpyxl openpyxl-*.dist-info et_xmlfile et_xmlfile-*.dist-info /tools/books/
+
+FROM python
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -20,6 +42,7 @@ COPY pyproject.toml uv.lock .python-version ./
 COPY packages/workspace/api/pyproject.toml packages/workspace/api/pyproject.toml
 COPY packages/workspace/local-compute/pyproject.toml packages/workspace/local-compute/pyproject.toml
 COPY packages/workspace/documents/pyproject.toml packages/workspace/documents/pyproject.toml
+COPY --from=local-tools /tools /opt/centaeris-local
 COPY --from=worker /usr/local/bin/node /usr/local/bin/node
 COPY --from=worker /worker packages/workspace/agent-worker
 COPY packages/model-catalog/centaeris_model_catalog packages/model-catalog/centaeris_model_catalog

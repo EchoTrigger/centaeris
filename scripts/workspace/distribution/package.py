@@ -40,6 +40,7 @@ def export_oci(ref, archive):
 
 
 def root_owned(info):
+    info.mode &= ~0o022
     info.uid = info.gid = 0
     info.uname = info.gname = "root"
     return info
@@ -66,7 +67,6 @@ def package():
         images[role] = f"ghcr.io/{os.environ['GITHUB_REPOSITORY'].lower()}-{role}@sha256:{digest}"
     config = write(BUNDLE, images, revision)
     host = BUNDLE / "host"
-    host.mkdir()
     shutil.copy(ROOT / "packages/workspace/installer/target/release/centaeris", BUNDLE)
     for name in ("rc", "LICENSE-MIT", "LICENSE-APACHE"):
         shutil.copy(DIST / "rustfs-cli" / name, host)
@@ -74,7 +74,8 @@ def package():
     run("node", "scripts/product-licenses.mjs", "check", BUNDLE)
     shutil.copytree(DIST / "installer-licenses", BUNDLE / "installer-licenses")
     shutil.copy(ROOT / "docs/workspace/operations/SelfHosting.md", BUNDLE / "INSTALL.md")
-    shutil.copy(ROOT / "docs/workspace/operations/Candidate.md", BUNDLE / "Candidate.md")
+    guide = (ROOT / "docs/workspace/operations/Candidate.md").read_text()
+    (BUNDLE / "Candidate.md").write_text(guide.replace("SelfHosting.md#", "INSTALL.md#"))
     archive = ASSETS / f"centaeris-{version}-linux-amd64.tar.gz"
     BUNDLE.chmod(0o700)
     with tarfile.open(archive, "w:gz") as tar:

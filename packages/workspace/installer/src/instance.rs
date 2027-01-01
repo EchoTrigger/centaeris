@@ -5,11 +5,31 @@ use base64::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod recovery;
+
 const RECORD: &str = "/etc/centaeris/installation.json";
 const VOLUMES: &str = "/etc/centaeris/volumes.json";
 const STARTED: &str = "/etc/centaeris/started";
 const PENDING: &str = "/etc/centaeris/upgrade.json";
+const DATA_VOLUMES: &[&str] = &[
+    "postgres-data",
+    "artifact-data",
+    "storage-data",
+    "material-broker-data",
+    "workspace-directory",
+    "plugin-data",
+];
 const RELEASE_FILES: &[&str] = &[
+    "compose.yaml",
+    "docker-compose.local.yml",
+    ".env.example",
+    "host/rc",
+    "host/centaeris-local.socket",
+    "host/centaeris-local@.service",
+    "LICENSE",
+    "centaeris",
+];
+const ORIGINAL_FILES: &[&str] = &[
     "compose.yaml",
     "docker-compose.local.yml",
     ".env.example",
@@ -39,6 +59,61 @@ const REQUIRED: [&str; 10] = [
     "RUSTFS_ROOT_SECRET_KEY",
     "CENTAERIS_INSTALLATION_ID",
 ];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Source {
+    Legacy,
+    Original,
+    Current,
+}
+
+impl Source {
+    fn files(self) -> &'static [&'static str] {
+        match self {
+            Self::Legacy => PREVIOUS_FILES,
+            Self::Original => ORIGINAL_FILES,
+            Self::Current => RELEASE_FILES,
+        }
+    }
+
+    fn identify(saved: &Value) -> Result<Self> {
+        let files = saved["package"]["files"]
+            .as_object()
+            .ok_or("missing installation file manifest")?;
+        [Self::Legacy, Self::Original, Self::Current]
+            .into_iter()
+            .find(|kind| {
+                let expected = kind.files();
+                expected.len() == files.len() && expected.iter().all(|key| files.contains_key(*key))
+            })
+            .ok_or_else(|| "unknown or mixed installation file manifest".into())
+    }
+}
+
+fn source_files(saved: &Value) -> Result<&'static [&'static str]> {
+    Ok(Source::identify(saved)?.files())
+}
+
+fn local_enabled(saved: &Value) -> Result<bool> {
+    match (Source::identify(saved)?, saved.get("local")) {
+        (Source::Current, Some(Value::Bool(enabled))) => Ok(*enabled),
+        (Source::Original | Source::Legacy, None) => Ok(false),
+        _ => Err("invalid local tools setting".into()),
+    }
+}
+
+struct Configuration {
+    id: String,
+    transition: Transition,
+    local: bool,
+}
+
+enum Transition {
+    Initialize,
+    EnableLocal,
+    Upgrade(Source),
+    AlreadyUpgraded,
+}
 
 fn generate(template: &str) -> Result<String> {
     let mut keys = BTreeSet::new();
@@ -75,6 +150,14 @@ fn generate(template: &str) -> Result<String> {
 }
 
 fn identity(info: &Value, dir: &Path, components: &[&str]) -> Result<Value> {
+    for name in [
+        "compose.override.yaml",
+        "compose.override.yml",
+        "docker-compose.override.yaml",
+        "docker-compose.override.yml",
+    ] {
+        require(!dir.join(name).try_exists()?, "unexpected Compose override")?;
+    }
     let mut files = BTreeMap::new();
     for file in components {
         let path = dir.join(file);
@@ -109,6 +192,10 @@ fn fresh(env: &Path) -> Result<()> {
         !env.try_exists()? && !Path::new(VOLUMES).try_exists()?,
         "existing configuration without matching state",
     )?;
+    fresh_host()
+}
+
+fn fresh_host() -> Result<()> {
     host::fresh()?;
     require(
         existing_volumes()?.is_empty()
@@ -125,26 +212,32 @@ fn fresh(env: &Path) -> Result<()> {
     )
 }
 
-fn upgrade_configuration(info: &Value, package: &Value, env: &Path) -> Result<String> {
-    host::legacy_stopped()?;
+fn upgrade_configuration(info: &Value, package: &Value, env: &Path) -> Result<Configuration> {
     host::protected(Path::new(STATE), Some(0o700))?;
     for file in [RECORD, VOLUMES, STARTED] {
         host::protected(Path::new(file), Some(0o600))?;
     }
     let bytes = fs::read(RECORD)?;
     let saved: Value = serde_json::from_slice(&bytes)?;
+    let kind = Source::identify(&saved)?;
+    let local = local_enabled(&saved)?;
+    if kind == Source::Legacy {
+        host::legacy_stopped()?;
+    } else if kind == Source::Original {
+        crate::local::check_manual_installation()?;
+    }
     let source = Path::new(
         saved["package"]["directory"]
             .as_str()
             .ok_or("missing original release directory")?,
     );
     host::protected(source, Some(0o700))?;
-    let previous = identity(info, source, PREVIOUS_FILES)?;
+    let previous = identity(info, source, kind.files())?;
     let original = source.join(".env");
     host::protected(&original, Some(0o600))?;
     let contents = fs::read_to_string(original)?;
     let id = fs::read_to_string(STARTED)?;
-    upgrade::validate_source(&saved, &previous, package, &contents, &id)?;
+    let completed = upgrade::validate_source(&saved, &previous, package, &contents, &id)?;
 
     let root = info["DockerRootDir"].as_str().ok_or("missing data root")?;
     require(
@@ -152,46 +245,58 @@ fn upgrade_configuration(info: &Value, package: &Value, env: &Path) -> Result<St
         "restore matching volumes before upgrading",
     )?;
     let pending = Path::new(PENDING);
-    if !pending.try_exists()? {
+    let resume = pending.try_exists()?;
+    if completed {
+        require(!resume, "another upgrade is pending")?;
+        return Ok(Configuration {
+            id,
+            transition: Transition::AlreadyUpgraded,
+            local,
+        });
+    }
+    let template = fs::read_to_string(".env.example")?;
+    if !resume {
         require(
             project_containers()?.is_empty() && !env.try_exists()?,
             "take the old project down without deleting volumes and use a clean release directory",
         )?;
-        let generated = generate(&fs::read_to_string(".env.example")?)?;
-        let next = upgrade::carry_forward(&contents, &generated)?;
-        let plan = serde_json::json!({"package":package, "env":next, "previous":hash(&bytes)});
+        let generated = generate(&template)?;
+        let next = upgrade::carry_forward(&contents, &generated, kind)?;
+        let mut plan = serde_json::json!({
+            "package":package, "env":next, "previous":hash(&bytes), "local": local
+        });
+        if kind != Source::Legacy {
+            plan["backup"] = serde_json::to_value(recovery::snapshot(info, source)?)?;
+        }
         host::publish(pending, &serde_json::to_vec(&plan)?, 0o600)?;
     }
     host::protected(pending, Some(0o600))?;
     let plan: Value = serde_json::from_slice(&fs::read(pending)?)?;
     require(
-        plan["package"] == *package && plan["previous"] == hash(&bytes),
+        plan["package"] == *package && plan["previous"] == hash(&bytes) && plan["local"] == local,
         "another upgrade is pending",
     )?;
+    if resume && kind != Source::Legacy {
+        let backup = plan["backup"].as_str().ok_or("missing upgrade backup")?;
+        recovery::verify(info, Path::new(backup), &bytes)?;
+    }
     let next = plan["env"]
         .as_str()
         .ok_or("missing upgrade configuration")?;
-    require(
-        upgrade::carry_forward(&contents, next)? == next,
-        "upgrade configuration mismatch",
-    )?;
+    upgrade::validate_pending(&contents, next, &template, kind)?;
     host::publish(env, next.as_bytes(), 0o600)?;
-    Ok(id)
+    Ok(Configuration {
+        id,
+        transition: Transition::Upgrade(kind),
+        local,
+    })
 }
 
-fn configuration(info: &Value, upgrade: bool) -> Result<String> {
+fn configuration(info: &Value, upgrade: bool, local: bool) -> Result<Configuration> {
     let dir = std::env::current_dir()?;
     host::protected(&dir, Some(0o700))?;
     let env = dir.join(".env");
     let package = identity(info, &dir, RELEASE_FILES)?;
-    for name in [
-        "compose.override.yaml",
-        "compose.override.yml",
-        "docker-compose.override.yaml",
-        "docker-compose.override.yml",
-    ] {
-        require(!dir.join(name).try_exists()?, "unexpected Compose override")?;
-    }
     if upgrade {
         return upgrade_configuration(info, &package, &env);
     }
@@ -204,7 +309,7 @@ fn configuration(info: &Value, upgrade: bool) -> Result<String> {
         fresh(&env)?;
         host::mkdir(Path::new(STATE), 0o700)?;
         let secrets = generate(&fs::read_to_string(".env.example")?)?;
-        let data = serde_json::json!({"package":package,"env":secrets});
+        let data = serde_json::json!({"package":package,"env":secrets, "local":local});
         host::publish(record, &serde_json::to_vec(&data)?, 0o600)?;
     }
     host::protected(Path::new(STATE), Some(0o700))?;
@@ -214,6 +319,17 @@ fn configuration(info: &Value, upgrade: bool) -> Result<String> {
         saved["package"] == package,
         "daemon, directory or package mismatch",
     )?;
+    let transition = match (local_enabled(&saved)?, local) {
+        (true, false) => return Err("repeat init with --local for this installation".into()),
+        (false, true) => {
+            require(
+                Path::new(STARTED).try_exists()? && project_containers()?.is_empty(),
+                "finish initialization and take the project down before enabling local tools",
+            )?;
+            Transition::EnableLocal
+        }
+        _ => Transition::Initialize,
+    };
     let contents = saved["env"]
         .as_str()
         .ok_or("missing original configuration")?;
@@ -222,7 +338,11 @@ fn configuration(info: &Value, upgrade: bool) -> Result<String> {
         fresh(&env)?;
     }
     host::publish(&env, contents.as_bytes(), 0o600)?;
-    Ok(id.to_owned())
+    Ok(Configuration {
+        id: id.to_owned(),
+        transition,
+        local,
+    })
 }
 
 fn validate_owner(volume: &Value, id: &str) -> Result<()> {
@@ -263,13 +383,7 @@ fn volume_snapshot(id: &str, root: &str, require_all: bool) -> Result<Vec<u8>> {
         volumes.insert(name, serde_json::json!([mount, inode, v["CreatedAt"]]));
     }
     if require_all || Path::new(VOLUMES).try_exists()? {
-        for name in [
-            "postgres-data",
-            "artifact-data",
-            "storage-data",
-            "material-broker-data",
-            "workspace-directory",
-        ] {
+        for name in DATA_VOLUMES.iter().copied().chain(["upload-temp"]) {
             require(
                 volumes.contains_key(&format!("{PROJECT}_{name}")),
                 "missing persistent volume",
@@ -279,7 +393,7 @@ fn volume_snapshot(id: &str, root: &str, require_all: bool) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&volumes)?)
 }
 
-fn pinned(image: &str) -> bool {
+pub(super) fn pinned(image: &str) -> bool {
     image.split_once("@sha256:").is_some_and(|(repo, d)| {
         !repo.is_empty() && d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())
     })
@@ -314,14 +428,23 @@ fn pull() -> Result<()> {
     let config: Value =
         serde_json::from_str(&compose(&["--profile", "*", "config", "--format", "json"])?)?;
     for image in release_images(&config)? {
-        docker(&["pull", image]).map_err(|_| format!("cannot pull {image}"))?;
-        let digests: Vec<String> = serde_json::from_str(&docker(&[
-            "image",
-            "inspect",
-            "--format",
-            "{{json .RepoDigests}}",
-            image,
-        ])?)?;
+        let inspect = || {
+            docker(&[
+                "image",
+                "inspect",
+                "--format",
+                "{{json .RepoDigests}}",
+                image,
+            ])
+        };
+        let installed = match inspect() {
+            Ok(result) => result,
+            Err(_) => {
+                docker(&["pull", image]).map_err(|_| format!("cannot pull {image}"))?;
+                inspect()?
+            }
+        };
+        let digests: Vec<String> = serde_json::from_str(&installed)?;
         let digest = image.split_once('@').ok_or("invalid digest")?.1;
         require(
             digests
@@ -333,8 +456,16 @@ fn pull() -> Result<()> {
     Ok(())
 }
 
-pub fn prepare(info: &Value, upgrade: bool) -> Result<()> {
-    let id = configuration(info, upgrade)?;
+pub fn prepare(info: &Value, upgrade: bool, local: bool) -> Result<bool> {
+    let Configuration {
+        id,
+        transition,
+        local,
+    } = configuration(info, upgrade, local)?;
+    if matches!(transition, Transition::AlreadyUpgraded) {
+        println!("PASS this release is already installed");
+        return Ok(local);
+    }
     let root = info["DockerRootDir"].as_str().ok_or("missing data root")?;
     let record = Path::new(VOLUMES);
     let before = volume_snapshot(&id, root, false)?;
@@ -376,8 +507,14 @@ pub fn prepare(info: &Value, upgrade: bool) -> Result<()> {
         !Path::new(STARTED).try_exists()? || record.try_exists()?,
         "missing volume identity, restore the matching state",
     )?;
-    println!("Pulling pinned images");
+    println!("Checking pinned images and pulling missing digests");
     pull()?;
+    if upgrade {
+        upgrade::check_postgres_version()?;
+    }
+    if local {
+        crate::local::install()?;
+    }
     println!("Checking isolated document conversion");
     let receipt = compose(&[
         "run",
@@ -406,7 +543,7 @@ pub fn prepare(info: &Value, upgrade: bool) -> Result<()> {
     let snapshot = volume_snapshot(&id, root, true)?;
     host::publish(record, &snapshot, 0o600)?;
     host::publish(Path::new(STARTED), id.as_bytes(), 0o600)?;
-    if upgrade {
+    if matches!(transition, Transition::Upgrade(Source::Legacy)) {
         host::legacy_stopped()?;
         upgrade::rotate_database_password()?;
     }
@@ -431,17 +568,98 @@ pub fn prepare(info: &Value, upgrade: bool) -> Result<()> {
         "invalid document processor registration receipt",
     )?;
     println!("PASS document processor specification {digest}");
+    if matches!(transition, Transition::EnableLocal) {
+        let mut saved: Value = serde_json::from_slice(&fs::read(RECORD)?)?;
+        saved["local"] = true.into();
+        recovery::write_record(RECORD, &serde_json::to_vec(&saved)?)?;
+    }
     if upgrade {
         // Keep the old installation record authoritative until all probes succeed.
         fs::rename(PENDING, RECORD)?;
         fs::File::open(STATE)?.sync_all()?;
     }
-    Ok(())
+    Ok(local)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_release_manifests_and_local_modes_are_accepted() {
+        let mut saved = serde_json::json!({"package": {"files": {}}});
+        for kind in [Source::Legacy, Source::Original, Source::Current] {
+            let files: BTreeMap<_, _> = kind
+                .files()
+                .iter()
+                .map(|name| (*name, hash(name)))
+                .collect();
+            saved["package"]["files"] = serde_json::to_value(files).unwrap();
+            assert_eq!(Source::identify(&saved).unwrap(), kind);
+            if kind == Source::Current {
+                assert!(local_enabled(&saved).is_err());
+                saved["local"] = "false".into();
+                assert!(local_enabled(&saved).is_err());
+                for enabled in [true, false] {
+                    saved["local"] = enabled.into();
+                    assert_eq!(local_enabled(&saved).unwrap(), enabled);
+                }
+            } else {
+                assert!(!local_enabled(&saved).unwrap());
+            }
+        }
+        saved["package"]["files"]["host/execution_agent"] = hash("unexpected").into();
+        assert!(source_files(&saved).is_err());
+        saved["package"]["files"]
+            .as_object_mut()
+            .unwrap()
+            .remove("docker-compose.local.yml");
+        assert!(source_files(&saved).is_err());
+        saved["package"]["files"]
+            .as_object_mut()
+            .unwrap()
+            .remove("host/execution_agent");
+        assert!(source_files(&saved).is_err());
+    }
+
+    #[test]
+    fn consecutive_upgrades_preserve_all_credentials_and_reject_changed_pending_settings() {
+        let template = REQUIRED
+            .iter()
+            .map(|name| format!("{name}=\n"))
+            .collect::<String>();
+        let template = format!("{template}WEB_ORIGIN=http://localhost:6767\n");
+        let mut previous = generate(&template).unwrap();
+        let settings = |env: &str| env.lines().map(str::to_owned).collect::<BTreeSet<_>>();
+        let original = settings(&previous);
+        for kind in [Source::Original, Source::Current] {
+            let generated = generate(&template).unwrap();
+            let next = upgrade::carry_forward(&previous, &generated, kind).unwrap();
+            assert_eq!(settings(&next), original);
+            upgrade::validate_pending(&previous, &next, &template, kind).unwrap();
+            for key in [
+                "POSTGRES_PASSWORD",
+                "INTERNAL_API_TOKEN",
+                "ARTIFACT_S3_SECRET_ACCESS_KEY",
+                "WEB_ORIGIN",
+            ] {
+                let line = next
+                    .lines()
+                    .find(|line| line.starts_with(&format!("{key}=")))
+                    .unwrap();
+                for invalid in [
+                    next.replace(line, &format!("{key}=changed")),
+                    next.replace(&format!("{line}\n"), ""),
+                ] {
+                    assert!(
+                        upgrade::validate_pending(&previous, &invalid, &template, kind).is_err()
+                    );
+                }
+            }
+            previous = next;
+        }
+    }
+
     #[test]
     fn secrets_are_unique_and_fernet_is_padded() {
         let template = REQUIRED
@@ -477,7 +695,7 @@ mod tests {
         ))
         .unwrap();
         let candidate = generate(&template).unwrap();
-        let upgraded = upgrade::carry_forward(&source, &candidate).unwrap();
+        let upgraded = upgrade::carry_forward(&source, &candidate, Source::Legacy).unwrap();
         let settings = |value: &str| {
             value
                 .lines()
@@ -500,7 +718,7 @@ mod tests {
             }
         }
         assert_eq!(
-            upgrade::carry_forward(&source, &upgraded).unwrap(),
+            upgrade::carry_forward(&source, &upgraded, Source::Legacy).unwrap(),
             upgraded
         );
     }
@@ -512,7 +730,8 @@ mod tests {
             .map(|name| format!("{name}=\n"))
             .collect::<String>();
         let source = generate(&template).unwrap();
-        let pending = upgrade::carry_forward(&source, &generate(&template).unwrap()).unwrap();
+        let pending =
+            upgrade::carry_forward(&source, &generate(&template).unwrap(), Source::Legacy).unwrap();
         for key in [
             "AGENT_RUN_AUTHORIZATION_SIGNING_KEY",
             "CREDENTIAL_ENCRYPTION_KEY",
@@ -524,11 +743,17 @@ mod tests {
             for invalid in [String::new(), format!("{key}="), format!("{key}=   ")] {
                 let damaged = source.replace(line, &invalid);
                 assert!(upgrade::installation_id(&damaged).is_err());
-                assert!(upgrade::carry_forward(&damaged, &pending).is_err());
+                assert!(upgrade::carry_forward(&damaged, &pending, Source::Legacy).is_err());
             }
-            assert!(upgrade::carry_forward(&source, &pending.replace(line, "")).is_err());
+            assert!(
+                upgrade::carry_forward(&source, &pending.replace(line, ""), Source::Legacy)
+                    .is_err()
+            );
             let changed = pending.replace(line, &format!("{key}=changed"));
-            assert_ne!(upgrade::carry_forward(&source, &changed).unwrap(), changed);
+            assert_ne!(
+                upgrade::carry_forward(&source, &changed, Source::Legacy).unwrap(),
+                changed
+            );
         }
     }
 

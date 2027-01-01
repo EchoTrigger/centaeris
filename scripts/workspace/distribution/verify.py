@@ -52,6 +52,7 @@ def verify(folder, repo, ref, revision, run, version, *, archives=None, accepted
                     raise ValueError(f"Checksum mismatch: {name}")
     with tarfile.open(folder / bundle, "r:gz") as tar:
         required = {"compose.yaml", "docker-compose.local.yml", ".env.example", "centaeris", "host/rc",
+                    "host/centaeris-local.socket", "host/centaeris-local@.service",
                     "host/LICENSE-APACHE", "host/LICENSE-MIT", "LICENSE", "COPYRIGHT", "LICENSING.md",
                     "THIRD_PARTY_NOTICES.md", "WORKSPACE_NOTICES.md", "installer-licenses/index.json",
                     "packages/model-catalog/centaeris_model_catalog/logos/LICENSE"}
