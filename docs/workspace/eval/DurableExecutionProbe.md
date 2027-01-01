@@ -1,5 +1,8 @@
 # Native runsc durable execution probe
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/eval/DurableExecutionProbe.md).
+> For current setup and contracts, use the [Workspace documentation](../../README.md).
+
 This bounded correctness experiment runs a real process tree using native runsc,
 captures it, confirms the source sandbox has stopped and its physical process
 has disappeared, and restores into a different sandbox identity. The oracle is

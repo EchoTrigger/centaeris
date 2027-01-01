@@ -2,15 +2,30 @@
 from django.db import IntegrityError, connection, transaction
 from django.test import TestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext
-from unittest.mock import PropertyMock, patch
+from unittest.mock import patch
 
 from .models import AgentRun, Session, SessionEnvironment, WorkspaceMembership
 from .test_execution_publication_fencing import ExecutionPublicationFixture
 from .test_hosted_operations import OperationFixture
+from .runtime_contract import WORKSPACE_ADMISSION_SCHEMA, validate_workspace_admission
+from .testing import deliver_chat_answer
+from .workspace_chat import append_text, begin_chat_locked, finish_chat
+from .workspace_run_lease import claim_workspace_run, guard_workspace_run
 
 
 class SessionEnvironmentHttpTests(OperationFixture, TransactionTestCase):
     serialized_rollback = True
+
+    def complete_turn(self, run):
+        lease = claim_workspace_run(run.pk)
+        self.assertIsNotNone(lease)
+        with guard_workspace_run(lease) as current:
+            begin_chat_locked(current)
+        append_text(lease, "approved answer")
+        deliver_chat_answer(lease, "approved answer")
+        finish_chat(lease, True)
+        run.refresh_from_db()
+        self.assertEqual(run.status, "completed")
 
     def environment(self, session_id):
         response = self.client.get(f"/api/sessions/{session_id}")
@@ -36,8 +51,7 @@ class SessionEnvironmentHttpTests(OperationFixture, TransactionTestCase):
         self.assertEqual(self.post(url).json(), first.json())
         first_run = AgentRun.objects.get(pk=first.json()["agentRunId"])
         signed = (first_run.authorization.payload, first_run.authorization.digest, first_run.authorization.signature)
-        from .testing import release_simulated_run
-        release_simulated_run(self, first_run)
+        self.complete_turn(first_run)
         second = self.post(url, operationId="submit-2")
         self.assertEqual(second.status_code, 202, second.content)
         self.assertNotEqual(second.json()["agentRunId"], first_run.pk)
@@ -53,11 +67,8 @@ class SessionEnvironmentHttpTests(OperationFixture, TransactionTestCase):
         self.assertEqual(self.environment(session_id), environment_id)
 
     def test_explicit_model_switch_signs_each_turn_once_and_keeps_the_previous_binding(self):
-        from django.conf import settings
         from .credentials import encrypt_credential_secret
-        from .models import ModelConfig, ModelProvider, ProviderCredential
-        from .runtime_contract import verify_agent_run_authorization_signature
-        from .testing import release_simulated_run
+        from .models import ModelConfig, ModelProvider, ProviderCredential, WorkspaceModelAccess
 
         provider = ModelProvider.objects.create(
             workspace=self.workspace, displayName="Models", api="openai-responses", apiBase="https://models.invalid/v1",
@@ -67,6 +78,10 @@ class SessionEnvironmentHttpTests(OperationFixture, TransactionTestCase):
             createdBy=self.user, updatedBy=self.user,
         )
         first, second = [ModelConfig.objects.create(provider=provider, modelName=name) for name in ("a", "b")]
+        for candidate in (first, second):
+            WorkspaceModelAccess.objects.update_or_create(
+                workspace=self.workspace, family_id=candidate.familyId, defaults={"chat_all_members": True},
+            )
         session_id = self.create().json()["sessionId"]
         url = self.create_url + f"/{session_id}/messages"
         signed = []
@@ -77,17 +92,15 @@ class SessionEnvironmentHttpTests(OperationFixture, TransactionTestCase):
             replay = self.post(url, **payload)
             self.assertEqual(replay.status_code, 202, replay.content)
             self.assertEqual(replay.json(), response.json())
-            self.assertEqual(self.schedule.call_count, index)
+            self.assertEqual(AgentRun.objects.filter(session_id=session_id).count(), index)
             run = AgentRun.objects.get(pk=response.json()["agentRunId"], session_id=session_id)
             grant = run.authorization
             self.assertEqual(run.modelConfig_id, model.pk)
             self.assertEqual(grant.payload["modelConfigRef"], model.pk)
-            verify_agent_run_authorization_signature(
-                grant.payload, settings.AGENT_RUN_AUTHORIZATION_SIGNING_KEY, grant.signature,
-            )
+            validate_workspace_admission(run)
             signed.append((run.pk, grant.digest, grant.signature))
             if index == 1:
-                release_simulated_run(self, run)
+                self.complete_turn(run)
         self.assertNotEqual(signed[0][0], signed[1][0])
         self.assertNotEqual(signed[0][1], signed[1][1])
         self.assertNotEqual(signed[0][2], signed[1][2])
@@ -211,7 +224,7 @@ class SessionEnvironmentPersistenceTests(OperationFixture, TestCase):
         with self.assertRaisesRegex(ValueError, "binding_immutable"):
             self.run.save()
         with self.assertRaisesRegex(ValueError, "environment binding mismatch"):
-            create_agent_run_authorization(self.run, image_digest="sha256:" + "a" * 64)
+            create_agent_run_authorization(self.run, image_digest=None)
         self.run.refresh_from_db()
         self.assertEqual(self.run.environment_id, original)
 
@@ -249,21 +262,17 @@ class SessionEnvironmentPersistenceTests(OperationFixture, TestCase):
                 cursor.execute("DELETE FROM app_core_sessionenvironment WHERE id=%s", [original])
                 cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
 
-    def test_platform_credential_binding_adds_no_database_round_trip(self):
-        from .platform_mcp_auth import authorize_context
-        from .material_access import MaterialAccessContext
-        from .material_identity import processing_spec_digest
-        from .test_platform_mcp import processing_specification
-        specification = processing_specification()
-        context = MaterialAccessContext(self.run.pk, self.run.authorization.digest,
-            specification, processing_spec_digest(specification))
-        with patch("app_core.session_environments.agent_run_environment_matches", return_value=True):
-            with CaptureQueriesContext(connection) as baseline:
-                authorize_context(context)
-        with CaptureQueriesContext(connection) as checked:
-            authorized = authorize_context(context)
-        self.assertEqual(authorized.agent_run.environment_id, self.run.environment_id)
-        self.assertEqual(len(checked), len(baseline), "environment checking added an authorization round trip")
+    def test_dispatch_checks_the_persisted_environment_without_a_separate_lookup(self):
+        run = AgentRun.objects.select_for_update(of=("self", "authorization"), no_key=True).select_related(
+            "session", "authorization", "environment"
+        ).get(pk=self.run.pk, authorization__payload__schema=WORKSPACE_ADMISSION_SCHEMA)
+        self.assertEqual(run.authorization.payload["environmentId"], run.environment_id)
+        # A fresh scope read remains necessary even with the signed grant locked.
+        with self.assertNumQueries(1):
+            validate_workspace_admission(run, authorization=run.authorization)
+        run.environment = self.other.environment
+        with self.assertRaisesMessage(ValueError, "workspace_admission_binding_invalid"):
+            validate_workspace_admission(run, authorization=run.authorization)
 
     def test_title_update_keeps_the_existing_scope_check_and_write_query_budget(self):
         session = self.run.session
@@ -309,24 +318,19 @@ class SessionEnvironmentPersistenceTests(OperationFixture, TestCase):
 class SessionEnvironmentWorkspaceTests(ExecutionPublicationFixture, TransactionTestCase):
     serialized_rollback = True
 
-    def test_snapshot_consumers_reject_an_environment_outside_the_signed_session(self):
-        import json
-        from django.conf import settings
+    def test_historical_grant_rejects_an_environment_outside_the_signed_session(self):
+        from .runtime_contract import agent_run_binding_matches
         from .testing import create_session
+
         other = create_session(workspace=self.run.workspace, owner=self.run.user)
-        body, _snapshot = self._body()
-        with patch.object(AgentRun, "environment", new_callable=PropertyMock,
-                          return_value=other.current_environment):
-            responses = [self._post(body)]
-            for operation in ("resolve", "download"):
-                responses.append(self.client.post("/internal/agent-runs/session-workspace/" + operation,
-                    json.dumps({"schema": f"runtime.session_workspace.{operation}.v1", "jobId": self.job_id,
-                        "leaseOwner": self.owner, "agentRunId": self.run.pk,
-                        "authorizationDigest": self.authorization.digest}), content_type="application/json",
-                    HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN))
-        for response in responses:
-            self.assertEqual(response.status_code, 409, response.content)
-            self.assertEqual(response.json(), {"error": "session_workspace_authorization_invalid"})
+        self.run.refresh_from_db()
+        bound = self.run.environment_id
+        self.assertTrue(agent_run_binding_matches(self.authorization.payload, self.run))
+        self.assertFalse(agent_run_binding_matches(self.authorization.payload, self.run, session=other))
+        self.run.environment = other.current_environment
+        self.assertFalse(agent_run_binding_matches(self.authorization.payload, self.run))
+        self.run.refresh_from_db()
+        self.assertEqual(self.run.environment_id, bound)
         self.session.refresh_from_db()
         self.assertEqual(self.session.workspaceGeneration, 0)
         self.assertEqual(list(self.storage_root.rglob("*.snapshot")), [])

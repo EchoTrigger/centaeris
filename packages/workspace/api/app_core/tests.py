@@ -1,20 +1,13 @@
 import hashlib
-import asyncio
 import io
 import json
-import shutil
 import tempfile
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import patch
 
-import httpx
 from asgiref.sync import async_to_sync
 from botocore.exceptions import EndpointConnectionError
-from openai import AuthenticationError, InternalServerError, OpenAI, RateLimitError
-from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
 from django.core.files.storage import FileSystemStorage, default_storage
@@ -32,32 +25,14 @@ from .assets import (
     source_object_is_granted,
     tombstone_stored_object,
 )
-from .artifact_storage import ArtifactLocator, ArtifactObjectMissing
+from .artifact_storage import ArtifactLocator, ArtifactObjectMissing, ArtifactStorageIntegrityError
+from .artifact_publish import ArtifactPublishError, publish_input_artifact
 from .artifact_storage_test_fixtures import install_artifact_client
 from .http.serialization import serialize_artifact as serializeArtifact
 from .http.serialization import serialize_session
-from .model_adapter import (
-    ModelProviderError,
-    encrypt_credential_secret,
-    fake_model_response,
-    resolve_model_secret,
-    stream_model_async,
-)
-from .model_adapter.openai_completions import (
-    build_open_ai_completions_request,
-    parse_open_ai_completions_response,
-    stream_open_ai_completions,
-)
-from .model_adapter.anthropic_messages import (
-    build_anthropic_messages_request,
-    parse_anthropic_message,
-    stream_anthropic_messages,
-)
-from .model_adapter.openai_responses import (
-    build_open_ai_responses_request,
-    parse_open_ai_responses_response,
-    stream_open_ai_responses,
-)
+from .credentials import encrypt_credential_secret
+from .model_adapter.common import ModelProviderError
+from .model_background import _route
 from .models import (
     Artifact,
     ArtifactPublication,
@@ -100,17 +75,22 @@ from .plugin_catalog import (
     validate_plugin_activation,
 )
 from .runtime_contract import (
-    MODEL_RUN_SCHEMA,
     authorization_digest,
     authorization_signature,
     validate_agent_run_authorization_payload,
 )
-from .deferred_input import resolve_deferred_input
+from .deferred_input import DeferredInputBindingError, resolve_deferred_input, resolved_input_storage
+from .supplement_inputs import verified_copy
 from .agent_run_authorization_factory import (
     create_agent_run_authorization as create_agent_run_authorization_with_image,
 )
-from .runtime_client import TranscriptRuntimeError
-from .testing import fenced_start_fixture, leased_lifecycle_job_fixture, leased_model_execution_fixture
+from .chat_dispatch import ChatDispatch
+from .test_quota_dispatch import create_model
+from .test_input_publication import CALL, DATA, InputPublicationFixture
+from .workspace_chat import append_locked
+from .workspace_run_lease import cancel_workspace_run, claim_workspace_run, guard_workspace_run
+from .transcript_validation import TranscriptRuntimeError
+from .chat_inputs import queued, recheck_inputs, supplement
 from .session_event import (
     project_committed_agent_run,
     rebuild_agent_run_citation_projection,
@@ -120,25 +100,6 @@ from . import agent_run_stream
 
 
 TEST_EXECUTION_IMAGE_DIGEST = f"sha256:{'a' * 64}"
-TEST_EXECUTION_PROFILE = {
-    "schema": "runtime.execution_profile.v1",
-        "imageDigest": TEST_EXECUTION_IMAGE_DIGEST,
-}
-_execution_profile_patcher = None
-
-
-def setUpModule():
-    global _execution_profile_patcher
-    _execution_profile_patcher = patch(
-        "app_core.http.workspaces.request_execution_profile",
-        return_value=TEST_EXECUTION_PROFILE,
-    )
-    _execution_profile_patcher.start()
-
-
-def tearDownModule():
-    if _execution_profile_patcher is not None:
-        _execution_profile_patcher.stop()
 
 
 def create_agent_run_authorization(agent_run, message_asset_refs=None):
@@ -158,35 +119,6 @@ def streaming_response_bytes(response) -> bytes:
 
         return async_to_sync(consume)()
     return b"".join(content)
-
-
-def async_iterator_bytes(iterator) -> bytes:
-    async def consume() -> bytes:
-        return b"".join([chunk async for chunk in iterator])
-
-    return async_to_sync(consume)()
-
-
-async def async_values(values):
-    for value in values:
-        yield value
-
-
-def prepared_prompt_for_test(
-    model: ModelConfig,
-    messages: list[dict] | None = None,
-    toolDefinitions: list[dict] | None = None,
-    toolChoice: dict | None = None,
-) -> dict:
-    return {
-        "schema": "prepared_prompt.v1",
-        "messages": messages
-        if messages is not None
-        else [{"messageId": "msg-user", "role": "user", "content": "health check"}],
-        "toolDefinitions": toolDefinitions if toolDefinitions is not None else [],
-        "toolChoice": toolChoice if toolChoice is not None else {"type": "none"},
-        "maxOutputTokens": model.maxOutputTokens,
-    }
 
 
 def session_record(
@@ -284,7 +216,8 @@ def append_session_records(agent_run, items) -> None:
 
 
 def plugin_projection_fixture(test, name, resources, *, workspace=None):
-    """Read real shared or workspace package metadata; mock only Runtime inspection."""
+    """Produce a package with verified declarations and a matching tree digest."""
+    from .plugin_tree import measure_tree
     temporary = tempfile.TemporaryDirectory(prefix="workspace-plugin-projection-")
     test.addCleanup(temporary.cleanup)
     root = Path(temporary.name)
@@ -309,6 +242,7 @@ def plugin_projection_fixture(test, name, resources, *, workspace=None):
             digest.update(len(data).to_bytes(8, "big"))
             digest.update(data)
         package[contribution].append({"path": path, "digest": f"sha256:{digest.hexdigest()}"})
+    package["packageDigest"], _, _ = measure_tree(package_root, (), lambda _: False)
     shared = [] if workspace is not None else [package]
     (root / "catalog.snapshot.json").write_text(json.dumps({
         "schema": "plugin_activation_snapshot_v1",
@@ -325,16 +259,20 @@ def plugin_projection_fixture(test, name, resources, *, workspace=None):
 class ApiVerticalSliceTests(TransactionTestCase):
     serialized_rollback = True
 
-    def setUp(self):
-        super().setUp()
-        # Runtime owns this table; the API test database supplies its read contract.
-        with connection.cursor() as cursor:
-            cursor.execute("CREATE SCHEMA IF NOT EXISTS runtime")
-            cursor.execute("CREATE TABLE IF NOT EXISTS runtime.runtime_turn_supplement_queues("
-                "agent_run_id text PRIMARY KEY,lifecycle_job_id text NOT NULL UNIQUE,session_id text NOT NULL,"
-                "authorization_digest text NOT NULL,revision bigint NOT NULL,next_sequence bigint NOT NULL,"
-                "accepting bigint NOT NULL,entries_json text NOT NULL,dedupe_json text NOT NULL,"
-                "closed_reason text,updated_at_ms bigint NOT NULL)")
+    def start_web_run(self, user, workspace, *, started=True):
+        self.client.force_login(user)
+        model = create_model(workspace)
+        response = self.client.post(
+            f"/api/workspaces/{workspace.pk}/sessions/new/messages",
+            data=json.dumps({"operationId": "first", "text": "hello", "modelConfigRef": model.pk}),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 202, response.content)
+        run_id = response.json()["agentRunId"]
+        if started:
+            dispatch = ChatDispatch(claim_workspace_run(run_id))
+            dispatch.start(tools=False)
+        return AgentRun.objects.get(pk=run_id)
 
     def test_me_returns_json_unauthorized_instead_of_redirecting_to_django_login(self):
         response = self.client.get("/api/me")
@@ -367,41 +305,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
             ["DELETE", "GET", "PATCH", "POST", "PUT", "OPTIONS"],
         )
 
-    def test_new_agent_run_fails_before_database_writes_when_runtime_profile_is_unavailable(self):
-        user = User.objects.create_user(
-            username="profile-unavailable@example.test", password="password"
-        )
-        workspace = Workspace.objects.create(name="Profile unavailable", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            displayName="Profile model",
-            modelName="profile-model",
-        )
-        self.client.force_login(user)
-
-        with patch(
-            "app_core.http.workspaces.request_execution_profile",
-            side_effect=RuntimeError("runtime_execution_profile_request_failed"),
-        ):
-            response = self.client.post(
-                f"/api/workspaces/{workspace.id}/sessions/new/messages",
-                data=json.dumps(
-                    {
-                        "operationId": "test-operation-338",
-                        "text": "hello",
-                        "modelConfigRef": model.id,
-                    }
-                ),
-                content_type="application/json",
-            )
-
-        self.assertEqual(response.status_code, 503)
-        self.assertEqual(
-            response.json(), {"error": "runtime_execution_profile_unavailable"}
-        )
-        self.assertFalse(Session.objects.filter(workspace=workspace).exists())
-        self.assertFalse(AgentRun.objects.filter(workspace=workspace).exists())
-
     def test_user_can_login_start_session_send_message_and_read_sse_final(self):
         user = User.objects.create_user(
             username="admin@example.com",
@@ -410,11 +313,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
         workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            displayName="Fake Model",
-            modelName="fake-model",
-        )
-
+        model = create_model(workspace)
 
         loginResponse = self.client.post(
             "/api/login",
@@ -427,28 +326,19 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(workspaceResponse.status_code, 200)
         self.assertEqual(workspaceResponse.json()["workspaces"][0]["id"], workspace.id)
 
-        modelsResponse = self.client.get("/api/models")
+        modelsResponse = self.client.get("/api/models", {"workspaceId": workspace.pk})
         self.assertEqual(modelsResponse.status_code, 200)
         self.assertEqual(modelsResponse.json()["models"][0]["id"], model.id)
 
-        def schedule_agent_run_lifecycle(agent_run):
-            append_started(agent_run)
-            append_completed(agent_run, "这是最小纵切响应。")
-            return "inserted"
-
-        with patch(
-            "app_core.http.workspaces.schedule_agent_run_lifecycle",
-            side_effect=schedule_agent_run_lifecycle,
-        ) as execute:
-            messageResponse = self.client.post(
-                f"/api/workspaces/{workspace.id}/sessions/new/messages",
-                data=json.dumps({
-                    "operationId": "test-operation-400",
-                    "text": "帮我看牙科 SOP",
-                    "modelConfigRef": model.id,
-                }),
-                content_type="application/json",
-            )
+        messageResponse = self.client.post(
+            f"/api/workspaces/{workspace.id}/sessions/new/messages",
+            data=json.dumps({
+                "operationId": "test-operation-400",
+                "text": "帮我看牙科 SOP",
+                "modelConfigRef": model.id,
+            }),
+            content_type="application/json",
+        )
         self.assertEqual(messageResponse.status_code, 202)
         message = messageResponse.json()
         sessionId = message["sessionId"]
@@ -457,15 +347,24 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertNotEqual(message["turnId"], agentRunId)
         self.assertEqual(message["status"], "accepted")
         self.assertNotIn("authorizationRef", message)
+        worker = ChatDispatch(claim_workspace_run(agentRunId))
+        self.assertNotIn("apiKey", worker.start(tools=False))
+        worker.reserve("a" * 64)
+        worker.receive({
+            "op": "settle", "status": "success", "error": "", "usage": {"total_tokens": 12},
+            "response": {"output": [{"type": "message", "role": "assistant",
+                                     "content": [{"type": "output_text", "text": "这是最小纵切响应。"}]}]},
+        })
+        worker.finish(True)
         self.assertEqual(
             list(
-                SessionEvent.objects.filter(agent_run_id=agentRunId)
+                SessionEvent.objects.filter(agent_run_id=agentRunId, projects_to_agent_run_stream=True)
                 .order_by("sequence")
                 .values_list("payload__type", flat=True)
             ),
             ["agent_run_started", "user_message", "assistant_message", "agent_run_completed"],
         )
-        self.assertEqual(execute.call_count, 1)
+        self.assertEqual(ModelRunLog.objects.filter(agentRunId=agentRunId).count(), 1)
         eventsResponse = self.client.get(
             f"/api/sessions/{sessionId}/agent-runs/{agentRunId}/events"
         )
@@ -481,7 +380,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertIn('"type":"assistant_message"', stream)
         self.assertIn("这是最小纵切响应", stream)
         self.assertEqual(stream, repeatedStream)
-        self.assertEqual(execute.call_count, 1)
+        self.assertEqual(ModelRunLog.objects.filter(agentRunId=agentRunId).count(), 1)
 
     def test_history_cursor_resumes_postgres_commits_without_redis_replay(self):
         user = User.objects.create_user(
@@ -489,21 +388,8 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         workspace = Workspace.objects.create(name="PG cursor", createdBy=user)
         workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="pg-cursor-model", displayName="PG cursor model"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="resume from Postgres",
-            status="running",
-        )
-        create_agent_run_authorization(agent_run)
-        append_started(agent_run)
-        self.client.force_login(user)
+        agent_run = self.start_web_run(user, workspace)
+        session = agent_run.session
 
         active = self.client.get(
             f"/api/sessions/{session.id}/transcript/active-agent-run",
@@ -627,7 +513,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertIn('"type":"assistant_message"', stream)
 
 
-    def test_agent_run_lifecycle_scheduling_gap_keeps_agent_run_input_without_forging_session_event(self):
+    def test_queued_message_keeps_authorized_input_without_forging_session_event(self):
         user = User.objects.create_user(username="schedule-gap@example.com", password="password")
         workspace = Workspace.objects.create(name="Schedule gap", createdBy=user)
         workspace.members.add(user)
@@ -635,43 +521,37 @@ class ApiVerticalSliceTests(TransactionTestCase):
         session = create_session(workspace=workspace, owner=user)
         self.client.force_login(user)
 
-        with patch(
-            "app_core.http.workspaces.schedule_agent_run_lifecycle",
-            side_effect=RuntimeError("runtime_job_schedule_failed"),
-        ):
-            response = self.client.post(
-                f"/api/workspaces/{workspace.id}/sessions/{session.id}/messages",
-                data=json.dumps({"operationId": "test-operation-687", "text": "hello", "modelConfigRef": model.id}),
-                content_type="application/json",
-            )
+        response = self.client.post(
+            f"/api/workspaces/{workspace.id}/sessions/{session.id}/messages",
+            data=json.dumps({"operationId": "test-operation-687", "text": "hello", "modelConfigRef": model.id}),
+            content_type="application/json",
+        )
 
         self.assertEqual(response.status_code, 202)
         agent_run = AgentRun.objects.get(session=session)
         self.assertEqual(agent_run.prompt, "hello")
         self.assertEqual(agent_run.agent_instructions, "")
-        self.assertEqual(agent_run.transitionReason, "agent_run_lifecycle_schedule_pending")
+        self.assertEqual((agent_run.status, agent_run.allocation_state), ("queued", "neverAllocated"))
         self.assertTrue(AgentRunAuthorization.objects.filter(agent_run=agent_run).exists())
         self.assertFalse(SessionEvent.objects.filter(agent_run=agent_run).exists())
 
     @override_settings(AGENT_PROMPT="Use primary sources.")
-    def test_workspace_message_snapshots_the_agent_prompt_for_runtime(self):
+    def test_workspace_message_snapshots_the_agent_prompt_for_worker(self):
         user = User.objects.create_user(username="agent-prompt@example.com", password="password")
         workspace = Workspace.objects.create(name="Agent prompt", createdBy=user)
         workspace.members.add(user)
         model = ModelConfig.objects.create(id="agent-prompt-model", displayName="Fake")
         self.client.force_login(user)
 
-        with patch("app_core.http.workspaces.schedule_agent_run_lifecycle"):
-            response = self.client.post(
-                f"/api/workspaces/{workspace.id}/sessions/new/messages",
-                data=json.dumps({"operationId": "agent-prompt-test", "text": "hello", "modelConfigRef": model.id}),
-                content_type="application/json",
-            )
+        response = self.client.post(
+            f"/api/workspaces/{workspace.id}/sessions/new/messages",
+            data=json.dumps({"operationId": "agent-prompt-test", "text": "hello", "modelConfigRef": model.id}),
+            content_type="application/json",
+        )
 
         self.assertEqual(response.status_code, 202)
         run = AgentRun.objects.get(workspace=workspace)
-        self.assertEqual(fenced_start_fixture(run)["sessionInstructions"], "Use primary sources.")
-
+        self.assertEqual(run.agent_instructions, "Use primary sources.")
 
     def test_active_transcript_run_projects_committed_terminal_before_worker_transition(self):
         user = User.objects.create_user(
@@ -714,777 +594,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
             "agent_run_completed",
         ):
             self.assertIn(f'"type":"{event_type}"', stream)
-
-    def test_pre_admission_cancellation_projects_without_session_history(self):
-        user = User.objects.create_user(username="pre-cancel@example.com", password="password")
-        workspace = Workspace.objects.create(name="Cancellation", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(id="pre-cancel-model", displayName="Fake")
-        session = create_session(workspace=workspace, owner=user)
-        run = AgentRun.objects.create(workspace=workspace, session=session, user=user,
-                                      modelConfig=model, prompt="never admitted", status="running",
-                                      transitionReason="execution_queue_expired")
-        create_agent_run_authorization(run)
-        lease_owner = leased_lifecycle_job_fixture(self, run)
-        body = {"schema": "runtime.agent_run.transition.v1", "agentRunId": run.id,
-                "state": "cancelled", "transitionReason": "agent_run_cancelled"}
-        def transition():
-            return self.client.post("/internal/agent-runs/transition", data=json.dumps(body),
-                                    content_type="application/json", HTTP_X_INTERNAL_TOKEN="test-internal-token")
-        self.assertEqual(transition().status_code, 409)  # Caller claims are not evidence.
-        committed_at = timezone.now()
-        AgentRun.objects.filter(id=run.id).update(preAdmissionCancelledAt=committed_at)
-        def resolve():
-            return self.client.post("/internal/agent-run-lifecycle/resolve",
-                data=json.dumps({"schema": "runtime.agent_run_lifecycle.resolve.v1",
-                    "agentRunId": run.id, "jobId": f"agent_run.lifecycle:{run.id}",
-                    "authorizationDigest": run.authorization.digest,
-                    "leaseOwner": lease_owner, "executionMode": "perRun"}),
-                content_type="application/json", HTTP_X_INTERNAL_TOKEN="test-internal-token")
-        resolved = resolve()
-        self.assertEqual(resolved.status_code, 200, resolved.content)
-        self.assertEqual(resolved.json()["terminalState"], "cancelled")
-        self.assertEqual(resolved.json()["agentRunCleanup"]["environmentAuthorization"]["payload"]["controllerPurpose"], "cleanup")
-        self.assertEqual(resolve().json(), resolved.json())
-        for _ in range(2):
-            self.assertEqual(transition().status_code, 200)
-        run.refresh_from_db()
-        self.assertEqual(run.status, "cancelled")
-        self.assertEqual(run.transitionReason, "execution_queue_expired")
-        self.assertEqual(run.completedAt, committed_at)
-        self.assertFalse(SessionEvent.objects.filter(agent_run=run).exists())
-        with patch("app_core.http.internal.get_runtime_job") as get_job:
-            response = self.client.post("/internal/agent-run-lifecycle/reconcile",
-                data=json.dumps({"schema": "runtime.agent_run_lifecycle.reconcile.v1", "limit": 100}),
-                content_type="application/json", HTTP_X_INTERNAL_TOKEN="test-internal-token")
-        self.assertEqual(response.status_code, 200)
-        get_job.assert_not_called()
-
-    def test_agent_run_lifecycle_reconciler_terminates_failed_job_without_deleting_session(self):
-        user = User.objects.create_user(
-            username="dead-letter@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="Dead letter", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="dead-letter-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="survive infrastructure failure",
-        )
-        create_agent_run_authorization(agent_run)
-
-        with patch(
-            "app_core.http.internal.get_runtime_job",
-            return_value={
-                "jobId": f"agent_run.lifecycle:{agent_run.id}",
-                "status": "failed",
-            },
-        ):
-            response = self.client.post(
-                "/internal/agent-run-lifecycle/reconcile",
-                data=json.dumps(
-                    {"schema": "runtime.agent_run_lifecycle.reconcile.v1", "limit": 100}
-                ),
-                content_type="application/json",
-                HTTP_X_INTERNAL_TOKEN="test-internal-token",
-            )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.json(),
-            {"scheduled": 0, "terminalized": 1, "pending": 0, "activeNext": None, "deadLetterNext": None},
-        )
-        agent_run.refresh_from_db()
-        self.assertEqual(agent_run.status, "failed")
-        self.assertEqual(agent_run.transitionReason, "agent_run_lifecycle_dead_lettered")
-        self.assertIsNotNone(agent_run.completedAt)
-        self.assertTrue(
-            Session.objects.filter(id=session.id, status="active").exists()
-        )
-        self.assertEqual(SessionEvent.objects.filter(agent_run=agent_run).count(), 0)
-
-    def test_agent_run_lifecycle_dead_letter_cannot_reverse_committed_final(self):
-        user = User.objects.create_user(username="committed-final@example.com", password="password")
-        workspace = Workspace.objects.create(name="Committed final", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(id="committed-final-model", displayName="Fake")
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(workspace=workspace, session=session, user=user, modelConfig=model, prompt="keep committed final")
-        create_agent_run_authorization(agent_run)
-        append_started(agent_run)
-        append_session_records(agent_run, [
-            session_record(agent_run, 3, "assistant_message", {"messageId": f"message:{agent_run.turn_id}:assistant", "modelMarkdown": "committed", "artifactRefs": [], "status": "done"}),
-            session_record(agent_run, 4, "agent_run_completed", {"doneReason": "finalized"}),
-        ])
-
-        with patch("app_core.http.internal.get_runtime_job", return_value={"jobId": f"agent_run.lifecycle:{agent_run.id}", "status": "dead_lettered"}):
-            response = self.client.post(
-                "/internal/agent-run-lifecycle/reconcile",
-                data=json.dumps({"schema": "runtime.agent_run_lifecycle.reconcile.v1", "limit": 100}),
-                content_type="application/json",
-                HTTP_X_INTERNAL_TOKEN="test-internal-token",
-            )
-
-        self.assertEqual(response.status_code, 200)
-        agent_run.refresh_from_db()
-        self.assertEqual(agent_run.status, "completed")
-        assistant = SessionEvent.objects.get(agent_run=agent_run, payload__type="assistant_message")
-        self.assertEqual(assistant.payload["payload"]["modelMarkdown"], "committed")
-
-    def test_agent_run_lifecycle_reconciler_repairs_late_session_final_after_dead_letter(self):
-        user = User.objects.create_user(username="late-final@example.com", password="password")
-        workspace = Workspace.objects.create(name="Late final", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(id="late-final-model", displayName="Fake")
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="preserve late final",
-            status="failed",
-            transitionReason="agent_run_lifecycle_dead_lettered",
-        )
-        create_agent_run_authorization(agent_run)
-        append_started(agent_run)
-        append_session_records(agent_run, [
-            session_record(agent_run, 3, "assistant_message", {"messageId": f"message:{agent_run.turn_id}:assistant", "modelMarkdown": "late but committed", "artifactRefs": [], "status": "done"}),
-            session_record(agent_run, 4, "agent_run_completed", {"doneReason": "finalized"}),
-        ])
-
-        response = self.client.post(
-            "/internal/agent-run-lifecycle/reconcile",
-            data=json.dumps({"schema": "runtime.agent_run_lifecycle.reconcile.v1", "limit": 100}),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"scheduled": 0, "terminalized": 1, "pending": 0, "activeNext": None, "deadLetterNext": None})
-        agent_run.refresh_from_db()
-        self.assertEqual(agent_run.status, "completed")
-        self.assertEqual(agent_run.transitionReason, "runtime_session_terminal_committed")
-        assistant = SessionEvent.objects.get(agent_run=agent_run, payload__type="assistant_message")
-        self.assertEqual(assistant.payload["payload"]["modelMarkdown"], "late but committed")
-
-
-
-    def test_agent_run_lifecycle_scan_rejects_invalid_cursors(self):
-        for cursor in ({}, {"createdAt": "yesterday", "id": "run"},
-                       {"createdAt": "2026-09-06T00:00:00", "id": "run"},
-                       {"createdAt": "2026-09-06T00:00:00Z", "id": ""},
-                       {"createdAt": "2026-09-06T00:00:00Z", "id": "run", "extra": 1}):
-            for field in ("activeAfter", "deadLetterAfter"):
-                with self.subTest(cursor=cursor, field=field):
-                    response = self.client.post("/internal/agent-run-lifecycle/reconcile",
-                        data=json.dumps({"schema": "runtime.agent_run_lifecycle.reconcile.v1",
-                                         "limit": 2, field: cursor}),
-                        content_type="application/json", HTTP_X_INTERNAL_TOKEN="test-internal-token")
-                    self.assertEqual(response.status_code, 400)
-
-    def test_agent_run_lifecycle_scan_advances_past_long_running_first_page(self):
-        user = User.objects.create_user(username="scan-pages@example.com")
-        workspace = Workspace.objects.create(name="Scan pages", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(id="scan-pages-model", displayName="Fake")
-        session = create_session(workspace=workspace, owner=user)
-        runs = []
-        for index in range(3):
-            run = AgentRun.objects.create(workspace=workspace, session=session,
-                user=user, modelConfig=model, prompt=f"waiting {index}")
-            create_agent_run_authorization(run)
-            runs.append(run)
-        # Equal timestamps exercise the identity tie-breaker, not just time paging.
-        AgentRun.objects.filter(id__in=[r.id for r in runs]).update(createdAt=runs[0].createdAt)
-        cursor = None
-        with patch("app_core.http.internal.get_runtime_job", return_value=None), patch(
-            "app_core.http.internal.schedule_agent_run_lifecycle"
-        ) as schedule:
-            for _ in range(2):
-                body = {"schema": "runtime.agent_run_lifecycle.reconcile.v1", "limit": 2}
-                if cursor is not None:
-                    body["activeAfter"] = cursor
-                response = self.client.post("/internal/agent-run-lifecycle/reconcile",
-                    data=json.dumps(body), content_type="application/json",
-                    HTTP_X_INTERNAL_TOKEN="test-internal-token")
-                self.assertEqual(response.status_code, 200, response.content)
-                cursor = response.json().get("activeNext")
-            self.assertEqual({call.args[0].id for call in schedule.call_args_list},
-                             {run.id for run in runs})
-            self.assertEqual(schedule.call_count, 3)
-        self.assertIsNone(cursor)
-
-    def test_agent_run_lifecycle_late_final_scan_advances_after_projection_failures(self):
-        user = User.objects.create_user(username="dead-scan-pages@example.com")
-        workspace = Workspace.objects.create(name="Dead scan pages", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(id="dead-scan-pages-model", displayName="Fake")
-        session = create_session(workspace=workspace, owner=user)
-        runs = []
-        for index in range(3):
-            run = AgentRun.objects.create(workspace=workspace, session=session, user=user,
-                modelConfig=model, prompt=f"late {index}", status="failed",
-                transitionReason="agent_run_lifecycle_dead_lettered")
-            create_agent_run_authorization(run)
-            append_started(run)
-            append_session_records(run, [
-                session_record(run, 3, "agent_run_completed", {"doneReason": "finalized"})
-            ])
-            runs.append(run)
-        cursor = None
-        with patch("app_core.http.internal.project_committed_agent_run",
-                   side_effect=RuntimeError("projection temporarily unavailable")) as project:
-            for _ in range(2):
-                response = self.client.post("/internal/agent-run-lifecycle/reconcile",
-                    data=json.dumps({"schema": "runtime.agent_run_lifecycle.reconcile.v1",
-                                     "limit": 2, "deadLetterAfter": cursor}),
-                    content_type="application/json", HTTP_X_INTERNAL_TOKEN="test-internal-token")
-                self.assertEqual(response.status_code, 200, response.content)
-                cursor = response.json()["deadLetterNext"]
-            self.assertEqual({call.args[0].id for call in project.call_args_list},
-                             {run.id for run in runs})
-            self.assertEqual(project.call_count, 3)
-        self.assertIsNone(cursor)
-
-    def test_agent_run_lifecycle_late_final_scan_is_independent_from_full_active_limit(self):
-        user = User.objects.create_user(
-            username="late-final-fairness@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="Late final fairness", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="late-final-fairness-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        for index in range(2):
-            active = AgentRun.objects.create(
-                workspace=workspace,
-                session=session,
-                user=user,
-                modelConfig=model,
-                prompt=f"long running {index}",
-            )
-            create_agent_run_authorization(active)
-        late = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="repair me despite a full active page",
-            status="failed",
-            transitionReason="agent_run_lifecycle_dead_lettered",
-        )
-        create_agent_run_authorization(late)
-        append_started(late)
-        append_session_records(
-            late,
-            [
-                session_record(
-                    late,
-                    3,
-                    "assistant_message",
-                    {
-                        "messageId": f"message:{late.turn_id}:assistant",
-                        "modelMarkdown": "late final wins",
-                        "artifactRefs": [],
-                        "status": "done",
-                    },
-                ),
-                session_record(late, 4, "agent_run_completed", {"doneReason": "finalized"}),
-            ],
-        )
-
-        with (
-            patch("app_core.http.internal.get_runtime_job", return_value=None),
-            patch("app_core.http.internal.schedule_agent_run_lifecycle") as schedule,
-        ):
-            response = self.client.post(
-                "/internal/agent-run-lifecycle/reconcile",
-                data=json.dumps(
-                    {"schema": "runtime.agent_run_lifecycle.reconcile.v1", "limit": 2}
-                ),
-                content_type="application/json",
-                HTTP_X_INTERNAL_TOKEN="test-internal-token",
-            )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.json(), {"scheduled": 2, "terminalized": 1, "pending": 0, "activeNext": None, "deadLetterNext": None}
-        )
-        self.assertEqual(schedule.call_count, 2)
-        late.refresh_from_db()
-        self.assertEqual(late.status, "completed")
-        self.assertEqual(late.transitionReason, "runtime_session_terminal_committed")
-
-    def test_agent_run_lifecycle_resolve_projects_committed_terminal_and_authorizes_cleanup(
-        self,
-    ):
-        user = User.objects.create_user(
-            username="resolved-terminal@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(
-            name="Materialized terminal", createdBy=user
-        )
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="resolved-terminal-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="already committed",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        lease_owner = leased_lifecycle_job_fixture(self, agent_run)
-        append_started(agent_run)
-        append_session_records(
-            agent_run,
-            [
-                session_record(
-                    agent_run,
-                    3,
-                    "assistant_message",
-                    {
-                        "messageId": f"message:{agent_run.turn_id}:assistant",
-                        "modelMarkdown": "committed before worker completion",
-                        "artifactRefs": [],
-                        "status": "done",
-                    },
-                ),
-                session_record(agent_run, 4, "agent_run_completed", {"doneReason": "finalized"}),
-            ],
-        )
-
-        response = self.client.post(
-            "/internal/agent-run-lifecycle/resolve",
-            data=json.dumps(
-                {
-                    "schema": "runtime.agent_run_lifecycle.resolve.v1",
-                    "jobId": f"agent_run.lifecycle:{agent_run.id}",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "leaseOwner": lease_owner,
-                    "executionMode": "perRun",
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-
-        self.assertEqual(response.status_code, 200, response.content)
-        resolved = response.json()
-        cleanup = resolved["agentRunCleanup"]
-        self.assertEqual(
-            {name: value for name, value in resolved.items() if name != "agentRunCleanup"},
-            {
-                "schema": "runtime.agent_run_lifecycle.resolved.v1",
-                "disposition": "terminal",
-                "terminalState": "completed",
-            },
-        )
-        agent_run.refresh_from_db()
-        self.assertEqual(agent_run.status, "completed")
-        self.assertEqual({name: value for name, value in cleanup.items() if name != "environmentAuthorization"}, {
-            "schema": "workspace.agent_run.cleanup.v1", "agentRunId": agent_run.pk,
-            "authorizationDigest": authorization.digest, "authorizationSignature": authorization.signature,
-            "authorization": authorization.payload,
-        })
-        environment = agent_run.environment
-        from .environment_authorization import sign_environment_authorization
-        from .environment_lifecycle import controller_lease_digest
-        expected_authority = {
-            "schema": "workspace.environment_authorization.v1", "environmentId": environment.pk,
-            "sessionId": session.pk, "agentRunId": agent_run.pk,
-            "agentRunAuthorizationDigest": authorization.digest, "executionMode": "perRun",
-            "controllerId": agent_run.pk, "controllerEpoch": environment.controller_epoch,
-            "controllerLeaseDigest": controller_lease_digest(lease_owner), "controllerPurpose": "cleanup",
-        }
-        self.assertEqual(cleanup["environmentAuthorization"], {"payload": expected_authority,
-            "signature": sign_environment_authorization(expected_authority, settings.AGENT_RUN_AUTHORIZATION_SIGNING_KEY)})
-        self.assertEqual(environment.controller_run_id, agent_run.pk)
-        self.assertEqual(environment.controller_lease_owner, lease_owner)
-        self.assertEqual(environment.controller_purpose, "cleanup")
-        self.assertFalse(environment.controller_released)
-
-    def test_session_workspace_internal_cas_uses_lease_fence_and_supports_replay(self):
-        user = User.objects.create_user(
-            username="session-workspace@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="Session workspace", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="session-workspace-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="persist workspace",
-            status="running",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        lease_owner = "worker:session-workspace-test"
-
-        def lease_request(
-            schema,
-            current_agent_run,
-            current_authorization,
-            current_lease_owner=lease_owner,
-        ):
-            return {
-                "schema": schema,
-                "jobId": f"agent_run.lifecycle:{current_agent_run.id}",
-                "leaseOwner": current_lease_owner,
-                "agentRunId": current_agent_run.id,
-                "authorizationDigest": current_authorization.digest,
-            }
-
-        with connection.cursor() as cursor:
-            cursor.execute("CREATE SCHEMA IF NOT EXISTS runtime")
-            cursor.execute(
-                "CREATE TABLE IF NOT EXISTS runtime.runtime_jobs("
-                "job_id text PRIMARY KEY, job_kind text NOT NULL, status text NOT NULL, lease_purpose text NOT NULL DEFAULT 'execute', "
-                "lease_owner text, lease_expires_at_ms bigint, idempotency_key text NOT NULL, "
-                "session_id text, payload_ref text)"
-            )
-            cursor.execute(
-                "CREATE TABLE IF NOT EXISTS runtime.checkpoints("
-                "checkpoint_id text PRIMARY KEY, kind text NOT NULL, "
-                "session_id text NOT NULL, turn_id text NOT NULL, status text NOT NULL, "
-                "done_reason text, updated_at_ms bigint NOT NULL, payload_json text NOT NULL)"
-            )
-
-        def start_lease(current_agent_run, current_authorization, current_lease_owner):
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "INSERT INTO runtime.runtime_jobs("
-                    "job_id,job_kind,status,lease_owner,lease_expires_at_ms,"
-                    "idempotency_key,session_id,payload_ref) "
-                    "VALUES(%s,'agent_run.lifecycle','running',%s,"
-                    "(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint+60000,"
-                    "%s,%s,%s) ON CONFLICT(job_id) DO UPDATE SET "
-                    "status='running',lease_owner=EXCLUDED.lease_owner,"
-                    "lease_expires_at_ms=EXCLUDED.lease_expires_at_ms,"
-                    "idempotency_key=EXCLUDED.idempotency_key,"
-                    "session_id=EXCLUDED.session_id,"
-                    "payload_ref=EXCLUDED.payload_ref",
-                    [
-                        f"agent_run.lifecycle:{current_agent_run.id}",
-                        current_lease_owner,
-                        f"agent_run.lifecycle:{current_agent_run.id}:{current_authorization.digest}",
-                        current_agent_run.session_id,
-                        f"record:agent_run:{current_agent_run.id}",
-                    ],
-                )
-
-        start_lease(agent_run, authorization, lease_owner)
-        resolved = self.client.post(
-            "/internal/agent-runs/session-workspace/resolve",
-            data=json.dumps(
-                lease_request(
-                    "runtime.session_workspace.resolve.v1", agent_run, authorization
-                )
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(resolved.status_code, 200, resolved.content)
-        self.assertEqual(resolved.json()["disposition"], "empty")
-
-        content = b"session workspace snapshot"
-        from .test_workspace_snapshot_archive import compress, manifest_for, tar_bytes
-
-        manifest = manifest_for(content, "notes.txt")
-        snapshot = compress(tar_bytes(manifest, [content]))
-        metadata = lease_request(
-            "runtime.session_workspace.commit.v2", agent_run, authorization
-        ) | {
-            "snapshotEncoding": "tarZstdV1",
-            "snapshotSha256": f"sha256:{hashlib.sha256(snapshot).hexdigest()}",
-            "snapshotSizeBytes": len(snapshot),
-            "expandedSizeBytes": len(content),
-            "fileCount": 1,
-        }
-        encoded = json.dumps(metadata, separators=(",", ":")).encode()
-        body = len(encoded).to_bytes(4, "big") + encoded + snapshot
-        checkpoint_id = "checkpoint:workspace-api-test"
-        staged_metadata = lease_request(
-            "runtime.execution_workspace.stage.v2", agent_run, authorization
-        ) | {
-            "snapshotEncoding": "tarZstdV1",
-            "checkpointId": checkpoint_id,
-            "snapshotSha256": metadata["snapshotSha256"],
-            "snapshotSizeBytes": metadata["snapshotSizeBytes"],
-            "expandedSizeBytes": metadata["expandedSizeBytes"],
-            "fileCount": metadata["fileCount"],
-        }
-        staged_encoded = json.dumps(staged_metadata, separators=(",", ":")).encode()
-        staged = self.client.post(
-            "/internal/agent-runs/execution-workspace/stage",
-            data=len(staged_encoded).to_bytes(4, "big") + staged_encoded + snapshot,
-            content_type="application/octet-stream",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(staged.status_code, 201, staged.content)
-        staged_snapshot = {
-            name: staged.json()[name]
-            for name in [
-                "objectRef",
-                "snapshotSha256",
-                "snapshotSizeBytes",
-                "expandedSizeBytes",
-                "fileCount",
-            ]
-        }
-        checkpoint = {
-            "schema": "runtime.recovery_checkpoint.v1",
-            "checkpointId": checkpoint_id,
-            "sessionId": agent_run.session_id,
-            "agentRunId": agent_run.id,
-            "executionId": "execution_test",
-            "authorizationDigest": authorization.digest,
-            "sessionSequence": 1,
-            "modelRequestId": "request_test",
-            "workspaceSnapshot": staged_snapshot,
-            "createdAtMs": 1,
-        }
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "INSERT INTO runtime.checkpoints("
-                "checkpoint_id,kind,session_id,turn_id,status,done_reason,updated_at_ms,payload_json) "
-                "VALUES(%s,'recovery',%s,%s,'committed',NULL,1,%s)",
-                [
-                    checkpoint_id,
-                    agent_run.session_id,
-                    agent_run.turn_id,
-                    json.dumps(checkpoint, separators=(",", ":")),
-                ],
-            )
-        workspace_roots = {"schema":"runtime.workspace_snapshot.roots.v1",
-            "sessionId":session.pk,"sessionSequence":1,"authorityFingerprint":"sha256:"+"a"*64,
-            "protectedAgentRunIds":[agent_run.pk],"roots":[{"agentRunId":agent_run.pk,
-                "authorizationDigest":authorization.digest,"checkpointId":checkpoint_id,**staged_snapshot}]}
-        self.enterContext(patch("app_core.workspace_snapshot_roots.request_workspace_snapshot_roots",return_value=workspace_roots))
-        self.enterContext(patch("app_core.workspace_snapshot_roots.current_witness",return_value=(1,"sha256:"+"a"*64)))
-        recovered = self.client.post(
-            "/internal/agent-runs/execution-workspace/download",
-            data=json.dumps(
-                lease_request(
-                    "runtime.execution_workspace.download.v1", agent_run, authorization
-                )
-                | {"checkpointId": checkpoint_id}
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(recovered.status_code, 200)
-        self.assertEqual(streaming_response_bytes(recovered), snapshot)
-
-        reused_checkpoint_id = "checkpoint:workspace-api-test-reused"
-        workspace_roots["roots"].append({"agentRunId":agent_run.pk,"authorizationDigest":authorization.digest,
-            "checkpointId":reused_checkpoint_id,**staged_snapshot})
-        reused_checkpoint = checkpoint | {
-            "checkpointId": reused_checkpoint_id,
-            "modelRequestId": "request_test_reused",
-            "createdAtMs": 2,
-        }
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "INSERT INTO runtime.checkpoints("
-                "checkpoint_id,kind,session_id,turn_id,status,done_reason,updated_at_ms,payload_json) "
-                "VALUES(%s,'recovery',%s,%s,'committed',NULL,2,%s)",
-                [
-                    reused_checkpoint_id,
-                    agent_run.session_id,
-                    agent_run.turn_id,
-                    json.dumps(reused_checkpoint, separators=(",", ":")),
-                ],
-            )
-
-        def download_reused_checkpoint():
-            return self.client.post(
-                "/internal/agent-runs/execution-workspace/download",
-                data=json.dumps(
-                    lease_request(
-                        "runtime.execution_workspace.download.v1", agent_run, authorization
-                    )
-                    | {"checkpointId": reused_checkpoint_id}
-                ),
-                content_type="application/json",
-                HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-            )
-
-        reused = download_reused_checkpoint()
-        self.assertEqual(reused.status_code, 200)
-        self.assertEqual(streaming_response_bytes(reused), snapshot)
-
-        original_ref = staged_snapshot["objectRef"]
-        invalid_refs = [
-            original_ref.replace(
-                f"workspaces/{agent_run.workspace_id}/", "workspaces/ws_other/", 1
-            ),
-            original_ref.replace(
-                hashlib.sha256(checkpoint_id.encode("utf-8")).hexdigest(), "g" * 64, 1
-            ),
-            original_ref.rsplit("/", 1)[0] + f"/{'0' * 64}.snapshot",
-        ]
-        for invalid_ref in invalid_refs:
-            invalid_checkpoint = reused_checkpoint | {
-                "workspaceSnapshot": staged_snapshot | {"objectRef": invalid_ref}
-            }
-            with connection.cursor() as cursor:
-                cursor.execute(
-                    "UPDATE runtime.checkpoints SET payload_json=%s WHERE checkpoint_id=%s",
-                    [
-                        json.dumps(invalid_checkpoint, separators=(",", ":")),
-                        reused_checkpoint_id,
-                    ],
-                )
-            rejected = download_reused_checkpoint()
-            self.assertEqual(rejected.status_code, 400, invalid_ref)
-
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "UPDATE runtime.checkpoints SET payload_json=%s WHERE checkpoint_id=%s",
-                [
-                    json.dumps(reused_checkpoint, separators=(",", ":")),
-                    reused_checkpoint_id,
-                ],
-            )
-        malformed_manifest = manifest | {
-            "files": [manifest["files"][0] | {"sha256": f"sha256:{'b' * 64}"}]
-        }
-        malformed_manifest_bytes = json.dumps(
-            malformed_manifest, separators=(",", ":")
-        ).encode()
-        malformed_snapshot = (
-            len(malformed_manifest_bytes).to_bytes(4, "big")
-            + malformed_manifest_bytes
-            + content
-        )
-        malformed_metadata = metadata | {
-            "snapshotSha256": f"sha256:{hashlib.sha256(malformed_snapshot).hexdigest()}",
-            "snapshotSizeBytes": len(malformed_snapshot),
-        }
-        malformed_encoded = json.dumps(malformed_metadata, separators=(",", ":")).encode()
-        malformed = self.client.post(
-            "/internal/agent-runs/session-workspace/commit",
-            data=(
-                len(malformed_encoded).to_bytes(4, "big")
-                + malformed_encoded
-                + malformed_snapshot
-            ),
-            content_type="application/octet-stream",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(malformed.status_code, 400, malformed.content)
-        committed = self.client.post(
-            "/internal/agent-runs/session-workspace/commit",
-            data=body,
-            content_type="application/octet-stream",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(committed.status_code, 201, committed.content)
-        self.assertEqual(committed.json()["disposition"], "committed")
-        self.assertNotIn("storageKey", committed.json())
-
-        advanced = self.client.post(
-            "/internal/agent-runs/session-workspace/resolve",
-            data=json.dumps(
-                lease_request(
-                    "runtime.session_workspace.resolve.v1", agent_run, authorization
-                )
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(advanced.status_code, 200, advanced.content)
-        self.assertEqual(advanced.json()["disposition"], "advanced")
-
-        replay = self.client.post(
-            "/internal/agent-runs/session-workspace/commit",
-            data=body,
-            content_type="application/octet-stream",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(replay.status_code, 200, replay.content)
-        self.assertEqual(replay.json()["disposition"], "idempotent")
-
-        session.refresh_from_db()
-        self.assertEqual(session.workspaceGeneration, 1)
-        self.assertEqual(session.workspaceLastAdvancedAgentRun_id, agent_run.id)
-        self.assertTrue(default_storage.exists(session.workspaceStorageKey))
-
-        next_agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="restore workspace",
-            status="running",
-        )
-        next_authorization = create_agent_run_authorization(next_agent_run)
-        replacement_owner = "worker:session-workspace-replacement"
-        start_lease(next_agent_run, next_authorization, lease_owner)
-        start_lease(next_agent_run, next_authorization, replacement_owner)
-        download = self.client.post(
-            "/internal/agent-runs/session-workspace/download",
-            data=json.dumps(
-                lease_request(
-                    "runtime.session_workspace.download.v1",
-                    next_agent_run,
-                    next_authorization,
-                    replacement_owner,
-                )
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(download.status_code, 200)
-        self.assertEqual(download["X-Content-Sha256"], metadata["snapshotSha256"])
-        self.assertEqual(streaming_response_bytes(download), snapshot)
-
-        reclaimed = self.client.post(
-            "/internal/agent-runs/session-workspace/resolve",
-            data=json.dumps(
-                lease_request(
-                    "runtime.session_workspace.resolve.v1",
-                    next_agent_run,
-                    next_authorization,
-                )
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(reclaimed.status_code, 409)
-        self.assertEqual(reclaimed.json(), {"error": "session_workspace_lease_lost"})
-
-        reclaimed_owner = self.client.post(
-            "/internal/agent-runs/session-workspace/resolve",
-            data=json.dumps(
-                lease_request(
-                    "runtime.session_workspace.resolve.v1",
-                    next_agent_run,
-                    next_authorization,
-                    replacement_owner,
-                )
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(reclaimed_owner.status_code, 200, reclaimed_owner.content)
 
     def test_interrupted_session_projects_cancelled_without_final_assistant(self):
         user = User.objects.create_user(username="cancelled@example.com", password="password")
@@ -1565,97 +674,42 @@ class ApiVerticalSliceTests(TransactionTestCase):
 
 
 
-    def test_agent_run_cancel_requests_durable_runtime_cancellation(self):
+    def test_cancellation_before_worker_claim_is_durable_without_forging_history(self):
         user = User.objects.create_user(
             username="cancel-request@example.com", password="password"
         )
         workspace = Workspace.objects.create(name="Cancel request", createdBy=user)
         workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="cancel-request-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="cancel me",
-            status="running",
-        )
-        create_agent_run_authorization(agent_run)
-        self.client.force_login(user)
-
-        with patch(
-            "app_core.http.workspaces.request_agent_run_cancellation",
-            return_value={
-                "schema": "runtime.agent_run.cancel.result.v1",
-                "agentRunId": agent_run.id,
-                "disposition": "requested",
-                "terminalState": None,
-            },
-        ) as cancel:
-            response = self.client.post(
-                f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/cancel"
-            )
-
-        self.assertEqual(response.status_code, 202)
-        self.assertEqual(
-            response.json(),
-            {
-                "agentRunId": agent_run.id,
-                "status": "running",
-                "disposition": "requested",
-            },
-        )
-        cancel.assert_called_once()
+        agent_run = self.start_web_run(user, workspace, started=False)
+        response = self.client.post(f"/api/sessions/{agent_run.session_id}/agent-runs/{agent_run.id}/cancel")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            "agentRunId": agent_run.id, "status": "cancelled", "disposition": "terminal",
+        })
         agent_run.refresh_from_db()
-        self.assertEqual(agent_run.transitionReason, "agent_run_cancel_requested")
+        self.assertEqual(agent_run.status, "cancelled")
+        self.assertIsNotNone(agent_run.preAdmissionCancelledAt)
+        self.assertFalse(agent_run.events.exists())
+        self.assertIsNone(claim_workspace_run(agent_run.pk))
 
-    def test_active_agent_run_supplement_uses_durable_runtime_admission(self):
+    def test_active_agent_run_supplement_uses_durable_workspace_admission(self):
         user = User.objects.create_user(
             username="supplement-request@example.com", password="password"
         )
         workspace = Workspace.objects.create(name="Supplement request", createdBy=user)
         workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="supplement-request-model", displayName="Fake"
+        agent_run = self.start_web_run(user, workspace)
+        session = agent_run.session
+        response = self.client.post(
+            f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/supplements",
+            data=json.dumps(
+                {
+                    "supplementId": "supplement-1",
+                    "message": "check the cancellation edge",
+                }
+            ),
+            content_type="application/json",
         )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="inspect runtime",
-            status="running",
-        )
-        create_agent_run_authorization(agent_run)
-        self.client.force_login(user)
-
-        with patch(
-            "app_core.http.workspaces.request_agent_run_supplement",
-            return_value={
-                "schema": "runtime.agent_run.supplement.result.v1",
-                "accepted": True,
-                "disposition": "accepted",
-                "agentRunId": agent_run.id,
-                "sessionId": session.id,
-                "supplementId": "supplement-1",
-                "queuedCount": 1,
-                "queueRevision": 1,
-            },
-        ) as supplement:
-            response = self.client.post(
-                f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/supplements",
-                data=json.dumps(
-                    {
-                        "supplementId": "supplement-1",
-                        "message": "check the cancellation edge",
-                    }
-                ),
-                content_type="application/json",
-            )
 
         self.assertEqual(response.status_code, 202)
         self.assertEqual(
@@ -1668,11 +722,11 @@ class ApiVerticalSliceTests(TransactionTestCase):
                 "queuedCount": 1,
             },
         )
-        supplement.assert_called_once_with(
-            agent_run, "supplement-1", "check the cancellation edge", []
-        )
+        self.assertEqual(queued(agent_run), [
+            {"supplementId": "supplement-1", "message": "check the cancellation edge", "attachments": []},
+        ])
 
-        with patch("app_core.http.workspaces.request_agent_run_supplement") as rejected:
+        with patch("app_core.http.workspaces.supplement") as rejected:
             malformed = self.client.post(
                 f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/supplements",
                 data=json.dumps(
@@ -1695,8 +749,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(oversized_id.status_code, 400)
         rejected.assert_not_called()
 
-        agent_run.status = "completed"
-        agent_run.save(update_fields=["status"])
+        cancel_workspace_run(agent_run)
         inactive = self.client.post(
             f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/supplements",
             data=json.dumps(
@@ -1775,50 +828,10 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         workspace = Workspace.objects.create(name="Cancel race", createdBy=user)
         workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="cancel-race-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="cancel me",
-            status="running",
-        )
-        create_agent_run_authorization(agent_run)
-        append_started(agent_run)
-        append_session_records(
-            agent_run,
-            [
-                session_record(
-                    agent_run,
-                    3,
-                    "agent_run_interrupted",
-                    {
-                        "reasonType": "cancelled",
-                        "message": "Run cancelled by user.",
-                        "retryable": False,
-                    },
-                )
-            ],
-        )
-        self.client.force_login(user)
-
-        with patch(
-            "app_core.http.workspaces.request_agent_run_cancellation",
-            return_value={
-                "schema": "runtime.agent_run.cancel.result.v1",
-                "agentRunId": agent_run.id,
-                "disposition": "terminal",
-                "terminalState": "cancelled",
-            },
-        ):
-            response = self.client.post(
-                f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/cancel"
-            )
-
+        agent_run = self.start_web_run(user, workspace)
+        session = agent_run.session
+        cancel_workspace_run(agent_run)
+        response = self.client.post(f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/cancel")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.json(),
@@ -1829,20 +842,13 @@ class ApiVerticalSliceTests(TransactionTestCase):
             },
         )
 
-        # A projected terminal run must still reach runtime for waiter cleanup.
-        with patch(
-            "app_core.http.workspaces.request_agent_run_cancellation",
-            return_value={"disposition": "terminal", "terminalState": "cancelled"},
-        ) as cancel:
-            repeated = self.client.post(
-                f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/cancel"
-            )
-        cancel.assert_called_once()
+        repeated = self.client.post(f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/cancel")
+        self.assertEqual(agent_run.events.filter(payload__type="agent_run_interrupted").count(), 1)
         self.assertEqual(repeated.status_code, 200)
         self.assertEqual(repeated.json(), response.json())
         with patch(
-            "app_core.http.workspaces.request_agent_run_cancellation",
-            side_effect=RuntimeError("runtime unavailable"),
+            "app_core.http.workspaces.cancel_workspace_run",
+            side_effect=RuntimeError("cancellation unavailable"),
         ):
             unavailable = self.client.post(
                 f"/api/sessions/{session.id}/agent-runs/{agent_run.id}/cancel"
@@ -1865,26 +871,21 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.client.force_login(user)
         payload = {"text": "hello", "modelConfigRef": model.id}
 
-        with patch(
-            "app_core.http.workspaces.schedule_agent_run_lifecycle",
-            return_value="inserted",
-        ) as schedule:
-            first = self.client.post(
-                f"/api/workspaces/{workspace.id}/sessions/{session.id}/messages",
-                data=json.dumps({**payload, "operationId": "first-run"}),
-                content_type="application/json",
-            )
-            second = self.client.post(
-                f"/api/workspaces/{workspace.id}/sessions/{session.id}/messages",
-                data=json.dumps({**payload, "operationId": "second-run"}),
-                content_type="application/json",
-            )
+        first = self.client.post(
+            f"/api/workspaces/{workspace.id}/sessions/{session.id}/messages",
+            data=json.dumps({**payload, "operationId": "first-run"}),
+            content_type="application/json",
+        )
+        second = self.client.post(
+            f"/api/workspaces/{workspace.id}/sessions/{session.id}/messages",
+            data=json.dumps({**payload, "operationId": "second-run"}),
+            content_type="application/json",
+        )
 
         self.assertEqual(first.status_code, 202)
         self.assertEqual(second.status_code, 409)
         self.assertEqual(second.json(), {"error": "session_has_active_agent_run"})
         self.assertEqual(AgentRun.objects.filter(session=session).count(), 1)
-        schedule.assert_called_once()
 
     def test_models_only_returns_enabled_models(self):
         user = User.objects.create_user(
@@ -1942,21 +943,8 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
         workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="fake-model", displayName="Fake"
-        )
-        activeSession = create_session(
-            workspace=workspace, owner=user, title="Active"
-        )
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=activeSession,
-            user=user,
-            modelConfig=model,
-            prompt="hello",
-        )
-        self.client.force_login(user)
-
+        agent_run = self.start_web_run(user, workspace)
+        activeSession = agent_run.session
         activeList = self.client.get(f"/api/workspaces/{workspace.id}/sessions")
         unsupportedFilter = self.client.get(
             f"/api/workspaces/{workspace.id}/sessions?banana=1"
@@ -1979,66 +967,34 @@ class ApiVerticalSliceTests(TransactionTestCase):
             {"error": "session_metadata_invalid"},
         )
 
-        with patch(
-            "app_core.http.workspaces.request_agent_run_cancellation",
-            return_value={
-                "schema": "runtime.agent_run.cancel.result.v1",
-                "agentRunId": agent_run.id,
-                "disposition": "requested",
-                "terminalState": None,
-            },
-        ) as cancel:
-            deleted = self.client.delete(f"/api/sessions/{activeSession.id}")
-        self.assertEqual(deleted.status_code, 503)
-        self.assertEqual(deleted.json(), {"error": "session_delete_cancel_pending"})
+        with patch("app_core.http.workspaces.cancel_workspace_run") as cancel:
+            pending = self.client.delete(f"/api/sessions/{activeSession.id}")
+        self.assertEqual(pending.status_code, 503)
+        self.assertEqual(pending.json(), {"error": "session_delete_cancel_pending"})
         cancel.assert_called_once()
-        agent_run.refresh_from_db()
-        self.assertEqual(agent_run.transitionReason, "agent_run_cancel_requested")
         activeSession.refresh_from_db()
+        self.assertIsNone(activeSession.purgeRequestedAt)
+
+        with patch("app_core.http.workspaces.purge_worker_session_locked", side_effect=RuntimeError("pending")):
+            pending = self.client.delete(f"/api/sessions/{activeSession.id}")
+        self.assertEqual(pending.status_code, 503)
+        self.assertEqual(pending.json(), {"error": "session_delete_purge_unavailable"})
+        activeSession.refresh_from_db()
+        agent_run.refresh_from_db()
+        self.assertEqual(agent_run.status, "running")
         self.assertEqual(activeSession.status, "active")
         self.assertIsNone(activeSession.deletedAt)
         self.assertIsNone(activeSession.purgedAt)
-        self.assertIsNotNone(activeSession.purgeRequestedAt)
-        with patch("app_core.http.workspaces.request_execution_profile") as profile:
-            rejected = self.client.post(
-                f"/api/workspaces/{workspace.id}/sessions/{activeSession.pk}/messages",
-                data=json.dumps({"operationId": "message-after-delete-intent", "text": "new work",
-                    "modelConfigRef": model.pk}), content_type="application/json",
-            )
-        self.assertEqual(rejected.status_code, 409, rejected.content)
-        self.assertEqual(rejected.json(), {"error": "session_delete_pending"})
-        profile.assert_not_called()
-        self.assertEqual(activeSession.agent_runs.count(), 1)
-        cannot_restore = self.client.post(f"/api/sessions/{activeSession.pk}/restore")
-        self.assertEqual(cannot_restore.status_code, 410)
-        self.assertEqual(cannot_restore.json(), {"error": "session_expired"})
+        self.assertIsNone(activeSession.purgeRequestedAt)
+        self.assertTrue(agent_run.events.filter(payload__type="user_message").exists())
 
-        agent_run.status = "cancelled"
-        agent_run.save(update_fields=["status", "updatedAt"])
-        with patch(
-            "app_core.http.workspaces.purge_session_runtime",
-            side_effect=RuntimeError("session_purge_liabilities_pending"),
-        ):
-            pending = self.client.delete(f"/api/sessions/{activeSession.id}")
-        self.assertEqual(pending.status_code, 503)
-        activeSession.refresh_from_db()
-        self.assertEqual(activeSession.status, "active")
-        self.assertIsNone(activeSession.purgedAt)
-
-        def runtime_commits_purge(session):
-            at = timezone.now()
-            Session.objects.filter(pk=session.pk).update(
-                status="deleted", deletedAt=at, deletedBy=user, purgedAt=at,
-            )
-
-        with patch(
-            "app_core.http.workspaces.purge_session_runtime",
-            side_effect=runtime_commits_purge,
-        ) as purge:
-            deleted = self.client.delete(f"/api/sessions/{activeSession.id}")
+        deleted = self.client.delete(f"/api/sessions/{activeSession.id}")
         self.assertEqual(deleted.status_code, 200)
         self.assertEqual(deleted.json(), {"deleted": True})
-        purge.assert_called_once()
+        agent_run.refresh_from_db()
+        self.assertEqual(agent_run.status, "cancelled")
+        self.assertFalse(agent_run.prompt)
+        self.assertFalse(agent_run.events.filter(payload__type="user_message").exists())
         activeSession.refresh_from_db()
         self.assertEqual(activeSession.status, "deleted")
         self.assertIsNotNone(activeSession.deletedAt)
@@ -2056,11 +1012,11 @@ class ApiVerticalSliceTests(TransactionTestCase):
             self.client.get(f"/api/sessions/{activeSession.id}/transcript").status_code,
             404,
         )
-        with patch("app_core.http.workspaces.purge_session_runtime") as purge:
+        with patch("app_core.http.workspaces.purge_worker_session_locked") as purge:
             repeated = self.client.delete(f"/api/sessions/{activeSession.id}")
         self.assertEqual(repeated.status_code, 200)
         self.assertEqual(repeated.json(), {"deleted": True})
-        purge.assert_called_once()
+        purge.assert_not_called()
         self.assertEqual(
             [
                 session["id"]
@@ -2073,11 +1029,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
         pending_restore = self.client.post(f"/api/sessions/{activeSession.id}/restore")
         self.assertEqual(pending_restore.status_code, 410)
         self.assertEqual(pending_restore.json(), {"error": "session_expired"})
-        agent_run.status = "cancelled"
-        agent_run.save(update_fields=["status", "updatedAt"])
-        restored = self.client.post(f"/api/sessions/{activeSession.id}/restore")
-        self.assertEqual(restored.status_code, 410)
-        self.assertEqual(restored.json(), {"error": "session_expired"})
         self.assertEqual(
             self.client.delete(f"/api/workspaces/{workspace.id}/sessions").status_code,
             405,
@@ -2104,7 +1055,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         workspace.members.add(owner, other)
         session = create_session(workspace=workspace, owner=owner)
         Session.objects.filter(pk=session.pk).update(purgeRequestedAt=timezone.now())
-        with patch("app_core.http.workspaces.purge_session_runtime") as purge:
+        with patch("app_core.http.workspaces.purge_worker_session_locked") as purge:
             self.client.force_login(other)
             self.assertEqual(self.client.delete(f"/api/sessions/{session.id}").status_code, 404)
             unavailable = self.client.post(
@@ -2118,37 +1069,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
             self.assertEqual(self.client.delete(f"/api/sessions/{session.id}").status_code, 404)
         purge.assert_not_called()
 
-    def test_session_purge_transport_requires_the_exact_runtime_receipt(self):
-        from .session_deletion import purge_session_runtime
-
-        session = Mock(id="session-delete", workspace_id="workspace-delete", owner_id=7)
-        receipt = {
-            "schema": "runtime.session.purged.v1", "sessionId": session.id,
-            "workspaceId": session.workspace_id, "purged": True,
-        }
-        with patch("app_core.session_deletion.request_json", return_value=receipt) as request:
-            purge_session_runtime(session)
-        self.assertEqual(request.call_args.args, (
-            "/internal/sessions/purge", {
-                "schema": "runtime.session.purge.v1", "sessionId": session.id,
-                "workspaceId": session.workspace_id, "ownerId": 7,
-            },
-        ))
-        for malformed in (
-            {**receipt, "workspaceId": "another-workspace"},
-            {**receipt, "sessionId": "another-session"},
-            {**receipt, "purged": 1},
-            {**receipt, "unexpected": True},
-        ):
-            with self.subTest(receipt=malformed), patch(
-                "app_core.session_deletion.request_json", return_value=malformed,
-            ):
-                with self.assertRaisesRegex(RuntimeError, "session_purge_runtime_receipt_invalid"):
-                    purge_session_runtime(session)
-        with patch("app_core.session_deletion.request_json", side_effect=TimeoutError):
-            with self.assertRaisesRegex(RuntimeError, "session_purge_runtime_unavailable"):
-                purge_session_runtime(session)
-
     def test_session_trash_purge_delegates_and_preserves_existing_rejections(self):
         owner = User.objects.create_user(username="trash-purge-owner@example.com")
         workspace = Workspace.objects.create(name="Trash purge", createdBy=owner)
@@ -2156,25 +1076,23 @@ class ApiVerticalSliceTests(TransactionTestCase):
         session = create_session(workspace=workspace, owner=owner)
         self.client.force_login(owner)
         url = f"/api/sessions/{session.pk}/trash"
-        with patch("app_core.http.workspaces.purge_session_runtime") as purge:
+        with patch("app_core.http.workspaces.purge_worker_session_locked") as purge:
             self.assertEqual(self.client.delete(url).status_code, 409)
         purge.assert_not_called()
         session.status, session.deletedAt = "deleted", timezone.now()
         session.save(update_fields=["status", "deletedAt"])
-        with patch("app_core.http.workspaces.purge_session_runtime", side_effect=RuntimeError("pending")):
+        with patch("app_core.http.workspaces.purge_worker_session_locked", side_effect=RuntimeError("pending")):
             self.assertEqual(self.client.delete(url).status_code, 503)
         session.refresh_from_db()
         self.assertIsNone(session.purgedAt)
-        self.assertIsNotNone(session.purgeRequestedAt)
-        self.assertEqual(self.client.post(f"/api/sessions/{session.pk}/restore").status_code, 410)
-        with patch("app_core.http.workspaces.purge_session_runtime") as purge:
-            response = self.client.delete(url)
+        self.assertIsNone(session.purgeRequestedAt)
+        self.assertEqual(session.status, "deleted")
+        response = self.client.delete(url)
         self.assertEqual(response.status_code, 200)
-        purge.assert_called_once()
-        self.assertEqual(purge.call_args.args[0].pk, session.pk)
-        session.purgedAt = timezone.now()
-        session.save(update_fields=["purgedAt"])
-        with patch("app_core.http.workspaces.purge_session_runtime") as purge:
+        session.refresh_from_db()
+        self.assertIsNotNone(session.purgedAt)
+        self.assertEqual(self.client.post(f"/api/sessions/{session.pk}/restore").status_code, 410)
+        with patch("app_core.http.workspaces.purge_worker_session_locked") as purge:
             self.assertEqual(self.client.delete(url).status_code, 410)
         purge.assert_not_called()
 
@@ -2186,15 +1104,16 @@ class ApiVerticalSliceTests(TransactionTestCase):
         session = create_session(workspace=workspace, owner=owner)
         self.client.force_login(owner)
 
-        def delete_after_early_validation():
-            with patch("app_core.http.workspaces.purge_session_runtime", side_effect=RuntimeError("pending")):
-                deletion = self.client.delete(f"/api/sessions/{session.pk}")
-            self.assertEqual(deletion.status_code, 503)
-            return {"schema": "runtime.execution_profile.v1", "imageDigest": "sha256:" + "a" * 64}
+        from .http.workspaces import _message_selection
+        from .session_deletion import record_session_purge_intent
 
-        with patch("app_core.http.workspaces.request_execution_profile", side_effect=delete_after_early_validation), patch(
-            "app_core.http.workspaces.schedule_agent_run_lifecycle",
-        ) as schedule:
+        def delete_after_early_validation(*args):
+            selected = _message_selection(*args)
+            with transaction.atomic():
+                record_session_purge_intent(Session.objects.select_for_update().get(pk=session.pk))
+            return selected
+
+        with patch("app_core.http.workspaces._message_selection", side_effect=delete_after_early_validation):
             response = self.client.post(
                 f"/api/workspaces/{workspace.pk}/sessions/{session.pk}/messages",
                 data=json.dumps({"operationId": "submit-before-delete-intent", "text": "new work",
@@ -2202,13 +1121,9 @@ class ApiVerticalSliceTests(TransactionTestCase):
             )
         self.assertEqual(response.status_code, 409, response.content)
         self.assertEqual(response.json(), {"error": "session_delete_pending"})
-        schedule.assert_not_called()
         self.assertFalse(session.agent_runs.exists())
 
-    @patch("app_core.http.workspaces.schedule_agent_run_lifecycle", return_value="inserted")
-    def test_session_project_groups_first_message_without_becoming_a_source_folder(
-        self, _schedule_agent_run_lifecycle
-    ):
+    def test_session_project_groups_first_message_without_becoming_a_source_folder(self):
         user = User.objects.create_user(
             username="projects@example.com", password="password"
         )
@@ -2390,740 +1305,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
             listed_again.json()["sessions"][0]["hasActiveAgentRun"]
         )
 
-    def test_internal_model_run_requires_token_and_writes_usage(self):
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="fake-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="hello",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        leased_model_execution_fixture(self, agent_run)
-
-        unauthorized = self.client.post(
-            "/internal/model-runs",
-            data=json.dumps(
-                {
-                    "schema": MODEL_RUN_SCHEMA,
-                    "agentRunId": agent_run.id,
-                    "modelConfigRef": model.id,
-                    "maxOutputTokens": model.maxOutputTokens,
-                    "authorizationRef": authorization.id,
-                    "authorizationDigest": authorization.digest,
-                    "preparedPrompt": prepared_prompt_for_test(model),
-                }
-            ),
-            content_type="application/json",
-        )
-        self.assertEqual(unauthorized.status_code, 401)
-
-        missingSchema = self.client.post(
-            "/internal/model-runs",
-            data=json.dumps(
-                {"agentRunId": "agent_run_1", "modelConfigRef": model.id, "prompt": "hello"}
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-        self.assertEqual(missingSchema.status_code, 400)
-
-        response = self.client.post(
-            "/internal/model-runs",
-            data=json.dumps(
-                {
-                    "schema": MODEL_RUN_SCHEMA,
-                    "agentRunId": agent_run.id,
-                    "modelConfigRef": model.id,
-                    "maxOutputTokens": model.maxOutputTokens,
-                    "authorizationRef": authorization.id,
-                    "authorizationDigest": authorization.digest,
-                    "preparedPrompt": prepared_prompt_for_test(model),
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["text"], "这是最小纵切响应。")
-        self.assertIsNone(response.json()["reasoningContent"])
-        log = ModelRunLog.objects.get(agentRunId=agent_run.id)
-        self.assertEqual(log.status, "success")
-        self.assertEqual(log.totalTokens, 0)
-
-    def test_internal_model_run_requires_authorized_thinking_mode(self):
-        user = User.objects.create_user(username="thinking@example.com", password="password")
-        workspace = Workspace.objects.create(name="Thinking", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="thinking-model",
-            displayName="Thinking",
-            thinkingMode="vendor-high",
-            thinkingModes=["vendor-high"],
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            thinkingMode="vendor-high",
-            prompt="hello",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        leased_model_execution_fixture(self, agent_run)
-        body = {
-            "schema": MODEL_RUN_SCHEMA,
-            "agentRunId": agent_run.id,
-            "modelConfigRef": model.id,
-            "maxOutputTokens": model.maxOutputTokens,
-            "authorizationRef": authorization.id,
-            "authorizationDigest": authorization.digest,
-            "preparedPrompt": prepared_prompt_for_test(model),
-        }
-
-        missing = self.client.post(
-            "/internal/model-runs",
-            data=json.dumps(body),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-        self.assertEqual(missing.status_code, 409)
-
-        accepted = self.client.post(
-            "/internal/model-runs",
-            data=json.dumps(body | {"thinkingMode": "vendor-high"}),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-        self.assertEqual(accepted.status_code, 200, accepted.content)
-
-    def test_internal_model_run_rejects_model_mismatch_with_agent_run_authorization(self):
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="fake-model", displayName="Fake"
-        )
-        otherModel = ModelConfig.objects.create(
-            id="other-model", displayName="Other"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="hello",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        leased_model_execution_fixture(self, agent_run)
-
-        response = self.client.post(
-            "/internal/model-runs",
-            data=json.dumps(
-                {
-                    "schema": MODEL_RUN_SCHEMA,
-                    "agentRunId": agent_run.id,
-                    "modelConfigRef": otherModel.id,
-                    "authorizationRef": authorization.id,
-                    "authorizationDigest": authorization.digest,
-                    "preparedPrompt": prepared_prompt_for_test(model),
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-
-        self.assertEqual(response.status_code, 409)
-        self.assertFalse(ModelRunLog.objects.exists())
-
-    def test_internal_model_run_preserves_fake_tool_calls(self):
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="fake-tool-model",
-            displayName="Fake Tool Call",
-            modelName="fake-tool-call",
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="hello",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        leased_model_execution_fixture(self, agent_run)
-
-        response = self.client.post(
-            "/internal/model-runs",
-            data=json.dumps(
-                {
-                    "schema": MODEL_RUN_SCHEMA,
-                    "agentRunId": agent_run.id,
-                    "modelConfigRef": model.id,
-                    "maxOutputTokens": model.maxOutputTokens,
-                    "authorizationRef": authorization.id,
-                    "authorizationDigest": authorization.digest,
-                    "preparedPrompt": prepared_prompt_for_test(
-                        model,
-                        messages=[
-                            {
-                                "messageId": "msg-user",
-                                "role": "user",
-                                "content": "write a file",
-                            }
-                        ],
-                        toolDefinitions=[
-                            {
-                                "name": "write",
-                                "description": "write",
-                                "inputSchema": {"type": "object"},
-                            }
-                        ],
-                        toolChoice={"type": "auto"},
-                    ),
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-
-        self.assertEqual(response.status_code, 200)
-        toolCalls = response.json()["toolCalls"]
-        self.assertEqual(toolCalls[0]["name"], "write")
-        self.assertEqual(toolCalls[0]["id"], "call_write")
-
-    def test_internal_model_run_streams_multiple_deltas_and_terminal_usage(self):
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="fake-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="hello",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        leased_model_execution_fixture(self, agent_run)
-        response = self.client.post(
-            "/internal/model-runs",
-            data=json.dumps(
-                {
-                    "schema": MODEL_RUN_SCHEMA,
-                    "agentRunId": agent_run.id,
-                    "modelConfigRef": model.id,
-                    "maxOutputTokens": model.maxOutputTokens,
-                    "authorizationRef": authorization.id,
-                    "authorizationDigest": authorization.digest,
-                    "preparedPrompt": prepared_prompt_for_test(model),
-                }
-            ),
-            content_type="application/json",
-            HTTP_ACCEPT="text/event-stream",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-        stream = streaming_response_bytes(response).decode("utf-8")
-        self.assertGreaterEqual(stream.count("event: delta"), 2)
-        self.assertEqual(stream.count("event: result"), 1)
-        self.assertIn("这是最小纵切响应。", stream)
-        log = ModelRunLog.objects.get(agentRunId=agent_run.id)
-        self.assertEqual(log.status, "success")
-        self.assertEqual(log.totalTokens, 0)
-
-    def test_internal_model_run_rejects_non_exact_prepared_prompt_before_provider(self):
-        user = User.objects.create_user(
-            username="strict@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="Strict", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="strict-model", displayName="Strict"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="strict",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        leased_model_execution_fixture(self, agent_run)
-
-        def submit(preparedPrompt: dict, **extraFields):
-            return self.client.post(
-                "/internal/model-runs",
-                data=json.dumps(
-                    {
-                        "schema": MODEL_RUN_SCHEMA,
-                        "agentRunId": agent_run.id,
-                        "modelConfigRef": model.id,
-                        "maxOutputTokens": model.maxOutputTokens,
-                        "authorizationRef": authorization.id,
-                        "authorizationDigest": authorization.digest,
-                        "preparedPrompt": preparedPrompt,
-                        **extraFields,
-                    }
-                ),
-                content_type="application/json",
-                HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-            )
-
-        legacy = submit(prepared_prompt_for_test(model), userMessage="legacy")
-        self.assertEqual(legacy.status_code, 400)
-        self.assertEqual(legacy.json()["error"], "model_run_fields_invalid")
-
-        unknownNested = prepared_prompt_for_test(model) | {"banana": True}
-        nested = submit(unknownNested)
-        self.assertEqual(nested.status_code, 400)
-        self.assertEqual(nested.json()["error"], "prepared_prompt_fields_invalid")
-
-        duplicateMessages = prepared_prompt_for_test(
-            model,
-            messages=[
-                {"messageId": "duplicate", "role": "user", "content": "one"},
-                {"messageId": "duplicate", "role": "assistant", "content": "two"},
-            ],
-        )
-        duplicate = submit(duplicateMessages)
-        self.assertEqual(duplicate.status_code, 400)
-        self.assertEqual(
-            duplicate.json()["error"], "prepared_prompt_message_id_duplicate"
-        )
-
-        mismatchedPair = prepared_prompt_for_test(
-            model,
-            messages=[
-                {
-                    "messageId": "assistant",
-                    "role": "assistant",
-                    "content": "",
-                    "toolCalls": [
-                        {"id": "call-1", "name": "read", "argsJson": '{"path":"a.md"}'}
-                    ],
-                },
-                {
-                    "messageId": "tool",
-                    "role": "tool",
-                    "content": "result",
-                    "toolCallId": "call-2",
-                },
-            ],
-        )
-        mismatch = submit(mismatchedPair)
-        self.assertEqual(mismatch.status_code, 400)
-        self.assertEqual(
-            mismatch.json()["error"], "prepared_prompt_tool_pairing_invalid"
-        )
-        self.assertFalse(ModelRunLog.objects.filter(agentRunId=agent_run.id).exists())
-
-    def test_fake_bash_reports_remote_success_and_structured_failure(self):
-        model = ModelConfig(modelName="fake-bash")
-        first = fake_model_response(
-            model, {"preparedPrompt": prepared_prompt_for_test(model)}
-        )
-        self.assertEqual(first["toolCalls"][0]["name"], "bash")
-
-        success = fake_model_response(
-            model,
-            {
-                "preparedPrompt": prepared_prompt_for_test(
-                    model,
-                    messages=[
-                        {
-                            "messageId": "msg-assistant",
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [
-                                {
-                                    "id": "call-bash",
-                                    "name": "bash",
-                                    "argsJson": '{"command":"pwd"}',
-                                }
-                            ],
-                        },
-                        {
-                            "messageId": "msg-tool",
-                            "role": "tool",
-                            "content": '{"stdout":"remote-bash-ok"}',
-                            "toolCallId": "call-bash",
-                        },
-                    ],
-                )
-            },
-        )
-        failure = fake_model_response(
-            model,
-            {
-                "preparedPrompt": prepared_prompt_for_test(
-                    model,
-                    messages=[
-                        {
-                            "messageId": "msg-assistant",
-                            "role": "assistant",
-                            "content": "",
-                            "toolCalls": [
-                                {
-                                    "id": "call-bash",
-                                    "name": "bash",
-                                    "argsJson": '{"command":"pwd"}',
-                                }
-                            ],
-                        },
-                        {
-                            "messageId": "msg-tool",
-                            "role": "tool",
-                            "content": '{"executed":false}',
-                            "toolCallId": "call-bash",
-                        },
-                    ],
-                )
-            },
-        )
-        self.assertEqual(success["text"], "远程 Bash 执行成功。")
-        self.assertEqual(failure["text"], "Bash 结构化失败；未执行本地回退。")
-
-        evidence = fake_model_response(
-            ModelConfig(modelName="fake-evidence"),
-            {
-                "agentRunId": "agent_run_current",
-                "preparedPrompt": prepared_prompt_for_test(
-                    ModelConfig(modelName="fake-evidence"),
-                    messages=[
-                        {
-                            "messageId": "msg-user-previous",
-                            "role": "user",
-                            "content": "previous",
-                        },
-                        {
-                            "messageId": "msg-assistant",
-                            "role": "assistant",
-                            "content": "previous final",
-                        },
-                        {
-                            "messageId": "msg-user-current",
-                            "role": "user",
-                            "content": "current",
-                        },
-                    ],
-                ),
-            },
-        )
-        self.assertEqual(evidence["toolCalls"][0]["name"], "bash")
-
-    def test_direct_provider_request_preserves_tool_messages_and_output_limit(self):
-        provider = ModelProvider.objects.create(
-            displayName="Direct test",
-            api="openai-completions",
-            apiBase="https://models.example.com/v1",
-        )
-        model = ModelConfig.objects.create(
-            displayName="DeepSeek",
-            provider=provider,
-            modelName="deepseek-v4-pro",
-            resolvedApi="openai-completions",
-            resolvedApiBase=provider.apiBase,
-        )
-        deepseekModel = model
-        toolArgs = json.dumps({"path": "report.md", "content": "hello"})
-        preparedPrompt = prepared_prompt_for_test(
-            model,
-            messages=[
-                {
-                    "messageId": "msg-user",
-                    "role": "user",
-                    "content": "write a file",
-                },
-                {
-                    "messageId": "msg-assistant",
-                    "role": "assistant",
-                    "content": "",
-                    "toolCalls": [
-                        {"id": "call_1", "name": "write", "argsJson": toolArgs}
-                    ],
-                },
-                {
-                    "messageId": "msg-tool",
-                    "role": "tool",
-                    "content": '{"ok":true}',
-                    "toolCallId": "call_1",
-                },
-            ],
-            toolDefinitions=[
-                {
-                    "name": "write",
-                    "description": "write",
-                    "inputSchema": {"type": "object"},
-                }
-            ],
-            toolChoice={"type": "auto"},
-        )
-        preparedPrompt["maxOutputTokens"] = 128
-        request = build_open_ai_completions_request(
-            model,
-            {
-                "preparedPrompt": preparedPrompt,
-            },
-        )
-        self.assertEqual(request["max_tokens"], 128)
-
-        self.assertEqual(request["model"], "deepseek-v4-pro")
-        self.assertEqual(request["tools"][0]["function"]["name"], "write")
-        self.assertEqual(
-            request["messages"][1]["tool_calls"][0]["function"]["name"], "write"
-        )
-        self.assertEqual(
-            request["messages"][1]["tool_calls"][0]["function"]["arguments"], toolArgs
-        )
-        self.assertEqual(request["messages"][2]["tool_call_id"], "call_1")
-
-        chunks = [
-            {
-                "choices": [{"finish_reason": "stop", "delta": {"content": "ok"}}],
-                "usage": {
-                    "prompt_tokens": 1,
-                    "completion_tokens": 1,
-                    "total_tokens": 2,
-                },
-            }
-        ]
-        client = Mock()
-        client.chat.completions.create = AsyncMock(return_value=async_values(chunks))
-        client.close = AsyncMock()
-        with patch(
-            "app_core.model_adapter.openai_completions.async_open_ai_completions_client",
-            new=AsyncMock(return_value=client),
-        ):
-            async_iterator_bytes(
-                stream_open_ai_completions(
-                    deepseekModel,
-                    {"preparedPrompt": prepared_prompt_for_test(deepseekModel)},
-                    {},
-                    lambda event_type, payload: b"",
-                )
-            )
-        self.assertTrue(client.chat.completions.create.call_args.kwargs["stream"])
-        self.assertEqual(
-            client.chat.completions.create.call_args.kwargs["stream_options"],
-            {"include_usage": True},
-        )
-
-
-    def test_runtime_client_schedules_stable_agent_run_lifecycle_job(self):
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="fake-model", displayName="Fake"
-        )
-        from .runtime_client import schedule_agent_run_lifecycle
-
-        session = create_session(workspace=workspace, owner=user)
-        self.assertTrue(session.id.startswith("session_"))
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="hello",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-
-        captured = {}
-
-        class FakeResponse:
-            status = 202
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def read(self):
-                return json.dumps(
-                    {
-                        "disposition": "inserted",
-                        "job": {
-                            "jobId": f"agent_run.lifecycle:{agent_run.id}",
-                            "jobKind": "agent_run.lifecycle",
-                            "idempotencyKey": f"agent_run.lifecycle:{agent_run.id}:{authorization.digest}",
-                            "sessionId": session.id,
-                            "payloadRef": f"record:agent_run:{agent_run.id}",
-                            "status": "queued",
-                        },
-                    }
-                ).encode("utf-8")
-
-        def fake_urlopen(request, timeout):
-            captured["body"] = json.loads(request.data.decode("utf-8"))
-            captured["url"] = request.full_url
-            return FakeResponse()
-
-        with patch("urllib.request.urlopen", fake_urlopen):
-            self.assertEqual(schedule_agent_run_lifecycle(agent_run), "inserted")
-
-        self.assertEqual(captured["body"]["schema"], "runtime.job.schedule.v1")
-        self.assertEqual(captured["body"]["jobId"], f"agent_run.lifecycle:{agent_run.id}")
-        self.assertEqual(captured["body"]["sessionId"], session.id)
-        self.assertEqual(captured["body"]["workspaceId"], workspace.id)
-        self.assertEqual(captured["body"]["payloadRef"], f"record:agent_run:{agent_run.id}")
-        self.assertEqual(
-            captured["body"]["idempotencyKey"],
-            f"agent_run.lifecycle:{agent_run.id}:{authorization.digest}",
-        )
-        self.assertTrue(captured["url"].endswith("/internal/jobs/schedule"))
-
-    def test_runtime_client_materializes_signed_agent_run_only_for_lifecycle_worker(self):
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="fake-model", displayName="Fake"
-        )
-        from .testing import fenced_start_fixture
-
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="hello",
-            agent_instructions="Prefer primary sources.",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        agentRunStart = fenced_start_fixture(agent_run)
-        self.assertEqual(agentRunStart["schema"], "workspace.agent_run.start.v1")
-        self.assertEqual(agentRunStart["initialInput"], {"type": "userMessage"})
-        self.assertEqual(agentRunStart["sessionInstructions"], "Prefer primary sources.")
-        self.assertEqual(agentRunStart["authorization"], authorization.payload)
-        self.assertEqual(agentRunStart["authorizationDigest"], authorization.digest)
-        self.assertEqual(agentRunStart["modelContextTokens"], model.contextTokens)
-        self.assertEqual(agentRunStart["modelMaxOutputTokens"], model.maxOutputTokens)
-
-    def test_runtime_transition_records_running_state_and_projects_semantic_terminal(self):
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="fake-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="hello",
-        )
-        append_started(agent_run)
-        response = self.client.post(
-            "/internal/agent-runs/transition",
-            data=json.dumps(
-                {
-                    "schema": "runtime.agent_run.transition.v1",
-                    "agentRunId": agent_run.id,
-                    "state": "running",
-                    "transitionReason": "agent_run_lifecycle_step_started",
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-        self.assertEqual(response.status_code, 200)
-
-        agent_run.refresh_from_db()
-        resumed = self.client.post(
-            "/internal/agent-runs/transition",
-            data=json.dumps(
-                {
-                    "schema": "runtime.agent_run.transition.v1",
-                    "agentRunId": agent_run.id,
-                    "state": "running",
-                    "transitionReason": "runtime_job_wait",
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-        self.assertEqual(resumed.status_code, 200)
-        agent_run.refresh_from_db()
-        self.assertEqual(agent_run.transitionReason, "runtime_job_wait")
-
-        append_session_records(
-            agent_run,
-            [
-                session_record(
-                    agent_run,
-                    3,
-                    "assistant_message",
-                    {
-                        "messageId": f"message:{agent_run.turn_id}:assistant",
-                        "modelMarkdown": "done",
-                        "artifactRefs": [],
-                        "status": "done",
-                    },
-                ),
-                session_record(agent_run, 4, "agent_run_completed", {"doneReason": "finalized"}),
-            ],
-        )
-        response = self.client.post(
-            "/internal/agent-runs/transition",
-            data=json.dumps(
-                {
-                    "schema": "runtime.agent_run.transition.v1",
-                    "agentRunId": agent_run.id,
-                    "state": "completed",
-                    "transitionReason": "runtime_session_terminal_committed",
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-        self.assertEqual(response.status_code, 200)
-
-        agent_run.refresh_from_db()
-        self.assertEqual(agent_run.status, "completed")
-        self.assertEqual(agent_run.transitionReason, "runtime_session_terminal_committed")
-
-
-
-
-
-
-
     def test_deleted_unpurged_session_metadata_remains_readable(self):
         user = User.objects.create_user(
             username="deleted-session-reader@example.com", password="password"
@@ -3168,7 +1349,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             ],
         }
         self.client.force_login(owner)
-        with patch("app_core.http.workspaces.request_transcript_page", return_value=page) as request_page:
+        with patch("app_core.http.workspaces.read_transcript_page", return_value=page) as request_page:
             response = self.client.get(f"/api/sessions/{session.id}/transcript")
         self.assertEqual(response.status_code, 200, response.content)
         self.assertEqual(response.json(), page)
@@ -3184,7 +1365,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             },
         )
 
-        with patch("app_core.http.workspaces.request_transcript_page", return_value=page) as request_page:
+        with patch("app_core.http.workspaces.read_transcript_page", return_value=page) as request_page:
             frozen_tail = self.client.get(
                 f"/api/sessions/{session.id}/transcript",
                 {"projectionGeneration": "generation-1", "sourceHighWater": "2"},
@@ -3193,7 +1374,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertIsNone(request_page.call_args.args[0]["olderCursor"])
         self.assertEqual(request_page.call_args.args[0]["sourceHighWater"], "2")
 
-        with patch("app_core.http.workspaces.request_transcript_page", return_value=page) as request_page:
+        with patch("app_core.http.workspaces.read_transcript_page", return_value=page) as request_page:
             older = self.client.get(
                 f"/api/sessions/{session.id}/transcript",
                 {
@@ -3213,7 +1394,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             "projectedHighWater": "1",
         }
         with patch(
-            "app_core.http.workspaces.request_transcript_page",
+            "app_core.http.workspaces.read_transcript_page",
             side_effect=TranscriptRuntimeError(not_ready_payload),
         ):
             not_ready = self.client.get(
@@ -3228,7 +1409,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(not_ready.headers["Cache-Control"], "no-store")
 
         workspace.members.remove(owner)
-        with patch("app_core.http.workspaces.request_transcript_page") as revoked_runtime:
+        with patch("app_core.http.workspaces.read_transcript_page") as revoked_reader:
             revoked = self.client.get(
                 f"/api/sessions/{session.id}/transcript",
                 {
@@ -3238,13 +1419,13 @@ class ApiVerticalSliceTests(TransactionTestCase):
                 },
             )
         self.assertEqual(revoked.status_code, 404)
-        revoked_runtime.assert_not_called()
+        revoked_reader.assert_not_called()
 
         self.client.force_login(stranger)
-        with patch("app_core.http.workspaces.request_transcript_page") as denied_runtime:
+        with patch("app_core.http.workspaces.read_transcript_page") as denied_reader:
             denied = self.client.get(f"/api/sessions/{session.id}/transcript")
         self.assertEqual(denied.status_code, 404)
-        denied_runtime.assert_not_called()
+        denied_reader.assert_not_called()
 
     def test_transcript_content_rejects_unversioned_spill_and_reauthorizes(self):
         owner = User.objects.create_user(username="content-owner@example.com", password="password")
@@ -3383,7 +1564,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         finally:
             default_storage.delete(storage_key)
 
-    def test_transcript_text_range_delegates_to_core_after_membership_check(self):
+    def test_transcript_text_range_rechecks_membership_before_reading(self):
         owner = User.objects.create_user(username="text-reader@example.com", password="password")
         workspace = Workspace.objects.create(name="Text", createdBy=owner)
         workspace.members.add(owner)
@@ -3391,13 +1572,13 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.client.force_login(owner)
         query = {"projectionGeneration": "generation-1", "refId": "session-event:answer:modelMarkdown",
                  "revision": "1", "byteLength": "70000", "offset": "0"}
-        with patch("app_core.http.workspaces.request_transcript_content", return_value={"content": "正文"}) as read:
+        with patch("app_core.http.workspaces.read_transcript_content", return_value={"content": "正文"}) as read:
             response = self.client.get(f"/api/sessions/{session.id}/transcript/content", query)
             self.assertEqual(response.status_code, 200, response.content)
             self.assertEqual(read.call_args.args[0]["sessionId"], session.id)
             self.assertEqual(read.call_args.args[0]["refId"], query["refId"])
         workspace.members.remove(owner)
-        with patch("app_core.http.workspaces.request_transcript_content") as read:
+        with patch("app_core.http.workspaces.read_transcript_content") as read:
             response = self.client.get(f"/api/sessions/{session.id}/transcript/content", query)
             self.assertEqual(response.status_code, 404)
             read.assert_not_called()
@@ -3424,7 +1605,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             "hasMore": False,
         }
         self.client.force_login(owner)
-        with patch("app_core.http.workspaces.request_transcript_patches", return_value=payload) as request_patches:
+        with patch("app_core.http.workspaces.read_transcript_patches", return_value=payload) as request_patches:
             response = self.client.get(
                 f"/api/sessions/{session.id}/transcript/patches",
                 {
@@ -3447,7 +1628,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
 
     def test_failed_unadmitted_run_has_no_endless_event_stream(self):
-        from asgiref.sync import async_to_sync
         owner = User.objects.create_user(username="unadmitted@example.com", password="password")
         workspace = Workspace.objects.create(name="Unadmitted", createdBy=owner)
         workspace.members.add(owner)
@@ -3530,26 +1710,10 @@ class ApiVerticalSliceTests(TransactionTestCase):
         owner = User.objects.create_user(username="active-transcript@example.com", password="password")
         workspace = Workspace.objects.create(name="Active transcript", createdBy=owner)
         workspace.members.add(owner)
-        model = ModelConfig.objects.create(displayName="Active transcript")
-        session = create_session(workspace=workspace, owner=owner)
-        run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=owner,
-            modelConfig=model,
-            prompt="hello",
-            status="running",
-        )
-        append_started(run)
-        authorization = create_agent_run_authorization(run)
-        supplement = {"supplementId": "refresh-steer", "sequence": 1, "message": "直接给结果",
-            "attachments": [{"inputRef": "image-one", "displayName": "one.png", "contentType": "image/png"}],
-            "createdAtMs": 3, "claimToken": None, "claimLeaseOwner": None}
-        with connection.cursor() as cursor:
-            cursor.execute("INSERT INTO runtime.runtime_turn_supplement_queues VALUES("
-                "%s,%s,%s,%s,1,2,1,%s,'{}',NULL,3)",
-                [run.id, "lifecycle:" + run.id, session.id, authorization.digest, json.dumps([supplement])])
-        self.client.force_login(owner)
+        run = self.start_web_run(owner, workspace)
+        session = run.session
+        supplement(run, "refresh-steer", "直接给结果", [{"inputRef": "image-one"}])
+        before = queued(run)
 
         response = self.client.get(
             f"/api/sessions/{session.id}/transcript/active-agent-run",
@@ -3573,19 +1737,13 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         self.assertEqual(response.headers["Cache-Control"], "no-store")
 
-        # A read must not claim or consume a queued input. A stale authorization
-        # binding must not disclose it, even within the same Session.
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT entries_json FROM runtime.runtime_turn_supplement_queues WHERE agent_run_id=%s", [run.id])
-            self.assertEqual(json.loads(cursor.fetchone()[0]), [supplement])
-            cursor.execute("UPDATE runtime.runtime_turn_supplement_queues SET authorization_digest='stale' WHERE agent_run_id=%s", [run.id])
-        self.assertEqual(self.client.get(f"/api/sessions/{session.id}/transcript/active-agent-run",
-            {"sourceHighWater": "2"}).json()["pendingSupplements"], [])
+        # A read must not claim or consume a queued input.
+        self.assertEqual(queued(run), before)
 
         from .http.response_schema import ActiveTranscriptAgentRunEnvelope
         ActiveTranscriptAgentRunEnvelope.model_validate(response.json())
         self.assertEqual(self.client.get(f"/api/sessions/{session.id}/transcript/active-agent-run",
-            {"sourceHighWater": "3"}).status_code, 400)
+            {"sourceHighWater": "4"}).status_code, 400)
 
         stranger = User.objects.create_user(username="foreign-steer@example.test")
         workspace.members.add(stranger)
@@ -3601,436 +1759,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         self.assertEqual(revoked.status_code, 404)
 
-
-    def test_artifact_publisher_streams_bytes_and_is_publication_idempotent(self):
-        s3 = install_artifact_client(self)
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="fake-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        firstRun = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="one",
-        )
-        authorization = create_agent_run_authorization(firstRun)
-        content = bytes([0, 159, 146, 150])
-
-        def payload(callId="call_1", filename="report.bin", value=content):
-            publicationId = (
-                "pub_"
-                + hashlib.sha256(
-                    json.dumps([firstRun.id, callId], separators=(",", ":")).encode()
-                ).hexdigest()
-            )
-            metadata = {
-                "schema": "artifact.publication.v1",
-                "publicationId": publicationId,
-                "agentRunId": firstRun.id,
-                "authorizationDigest": authorization.digest,
-                "toolCallId": callId,
-                "filename": filename,
-                "sizeBytes": len(value),
-                "sha256": f"sha256:{hashlib.sha256(value).hexdigest()}",
-            }
-            encoded = json.dumps(metadata, separators=(",", ":")).encode()
-            return metadata, len(encoded).to_bytes(4, "big") + encoded + value
-
-        metadata, body = payload()
-        headers = {"HTTP_X_INTERNAL_TOKEN": "test-internal-token"}
-
-        def publication_status(authorization_digest=authorization.digest):
-            return self.client.post(
-                "/internal/artifacts/status",
-                data=json.dumps({
-                    "schema": "artifact.publication.status.v1",
-                    **{key: metadata[key] for key in (
-                        "publicationId", "agentRunId", "toolCallId",
-                    )},
-                    "authorizationDigest": authorization_digest,
-                }),
-                content_type="application/json",
-                **headers,
-            )
-
-        absent = publication_status()
-        self.assertEqual(absent.status_code, 404, absent.content)
-        self.assertEqual(absent.json(), {"error": "artifact_publication_not_found"})
-        # A rejected upload must remain retryable and must never reach the library.
-        corrupt = self.client.post(
-            "/internal/artifacts/publish",
-            data=body[:-1] + bytes([body[-1] ^ 1]),
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(corrupt.status_code, 409, corrupt.content)
-        self.assertEqual(corrupt.json()["error"], "artifact_integrity_mismatch")
-        staging = Artifact.objects.get()
-        self.assertEqual(staging.status, "staging")
-        self.assertNotIn(staging.storageKey, s3.objects)
-        self.assertFalse(UserLibraryObject.objects.exists())
-        staged = publication_status()
-        self.assertEqual(staged.status_code, 202, staged.content)
-        self.assertEqual(staged.json(), {
-            "schema": "artifact.publication.staging.v1",
-            "publicationId": metadata["publicationId"],
-        })
-
-        with patch.object(s3, "get_object", wraps=s3.get_object) as opened:
-            first = self.client.post(
-                "/internal/artifacts/publish",
-                data=body,
-                content_type="application/octet-stream",
-                **headers,
-            )
-        self.assertEqual(opened.call_count, 1)
-        self.assertEqual(first.status_code, 201, first.content)
-        artifactRef = first.json()["artifactRef"]
-        self.assertEqual(first.json()["publicationId"], metadata["publicationId"])
-        self.assertNotIn("storageKey", first.json())
-        self.assertNotIn("storageVersionId", first.json())
-        self.assertNotIn("path", first.json())
-
-        repeated = self.client.post(
-            "/internal/artifacts/publish",
-            data=body,
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(repeated.status_code, 201)
-        self.assertEqual(repeated.json()["artifactRef"], artifactRef)
-        status = publication_status()
-        self.assertEqual(status.status_code, 200, status.content)
-        self.assertEqual(status.json(), first.json())
-        from .artifact_storage import ArtifactStorageIntegrityError
-
-        with patch(
-            "app_core.artifact_publish.verify_artifact_bytes",
-            side_effect=ArtifactStorageIntegrityError("artifact_storage_integrity_mismatch"),
-        ):
-            corrupt_receipt = publication_status()
-        self.assertEqual(corrupt_receipt.status_code, 409, corrupt_receipt.content)
-        self.assertEqual(corrupt_receipt.json(), {"error": "artifact_storage_integrity_mismatch"})
-
-        duplicateMetadata, duplicateBody = payload("call_2")
-        duplicate = self.client.post(
-            "/internal/artifacts/publish",
-            data=duplicateBody,
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(duplicate.status_code, 201)
-        self.assertEqual(duplicate.json()["artifactRef"], artifactRef)
-        self.assertNotEqual(
-            duplicateMetadata["publicationId"], metadata["publicationId"]
-        )
-        self.assertEqual(Artifact.objects.count(), 1)
-        self.assertEqual(ArtifactPublication.objects.count(), 2)
-
-        changedMetadata, changedBody = payload("call_3", value=b"changed")
-        conflict = self.client.post(
-            "/internal/artifacts/publish",
-            data=changedBody,
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(conflict.status_code, 409)
-        self.assertEqual(conflict.json()["error"], "artifact_filename_conflict")
-        self.assertFalse(
-            ArtifactPublication.objects.filter(
-                publicationId=changedMetadata["publicationId"]
-            ).exists()
-        )
-
-        wrongDigest = dict(metadata, authorizationDigest=f"sha256:{'a' * 64}")
-        encoded = json.dumps(wrongDigest, separators=(",", ":")).encode()
-        denied = self.client.post(
-            "/internal/artifacts/publish",
-            data=len(encoded).to_bytes(4, "big") + encoded + content,
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(denied.status_code, 403)
-        denied_status = publication_status(wrongDigest["authorizationDigest"])
-        self.assertEqual(denied_status.status_code, 403, denied_status.content)
-        self.assertEqual(denied_status.json(), {"error": "artifact_scope_mismatch"})
-
-        artifact_id = artifactRef.split(":", 1)[1]
-        libraries = UserLibraryObject.objects.filter(
-            owner=user,
-            objectKind="savedArtifact",
-        )
-        self.assertEqual(libraries.count(), 1)
-        library = libraries.get()
-        self.assertEqual(
-            library.sha256, f"sha256:{hashlib.sha256(content).hexdigest()}"
-        )
-        self.assertEqual(library.status, "ready")
-        self.assertTrue(default_storage.exists(library.storageKey))
-        with default_storage.open(library.storageKey, "rb") as saved:
-            self.assertEqual(saved.read(), content)
-        self.assertTrue(library.storageKey.startswith(f"users/{user.id}/library/"))
-        self.assertTrue(
-            UserLibraryLink.objects.filter(
-                libraryObject=library,
-                sourceKind="artifact",
-                sourceRefId=artifact_id,
-            ).exists()
-        )
-        self.assertFalse(
-            SessionAssetLink.objects.filter(userLibraryObject=library).exists()
-        )
-
-    def test_artifact_publisher_reuses_existing_library_copy_on_replay(self):
-        install_artifact_client(self)
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(id="fake-model", displayName="Fake")
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="replay",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        content = bytes([0, 159, 146, 150])
-        publicationId = "pub_" + hashlib.sha256(
-            json.dumps([agent_run.id, "call_1"], separators=(",", ":")).encode()
-        ).hexdigest()
-        metadata = {
-            "schema": "artifact.publication.v1",
-            "publicationId": publicationId,
-            "agentRunId": agent_run.id,
-            "authorizationDigest": authorization.digest,
-            "toolCallId": "call_1",
-            "filename": "report.bin",
-            "sizeBytes": len(content),
-            "sha256": f"sha256:{hashlib.sha256(content).hexdigest()}",
-        }
-        encoded = json.dumps(metadata, separators=(",", ":")).encode()
-        body = len(encoded).to_bytes(4, "big") + encoded + content
-        headers = {"HTTP_X_INTERNAL_TOKEN": "test-internal-token"}
-        first = self.client.post(
-            "/internal/artifacts/publish",
-            data=body,
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(first.status_code, 201, first.content)
-        library_ids = list(
-            UserLibraryObject.objects.filter(
-                owner=user,
-                objectKind="savedArtifact",
-            ).values_list("id", flat=True)
-        )
-        self.assertEqual(len(library_ids), 1)
-        replay = self.client.post(
-            "/internal/artifacts/publish",
-            data=body,
-            content_type="application/octet-stream",
-            **headers,
-        )
-        self.assertEqual(replay.status_code, 201, replay.content)
-        self.assertEqual(
-            UserLibraryObject.objects.filter(
-                owner=user,
-                objectKind="savedArtifact",
-            ).count(),
-            1,
-        )
-        self.assertEqual(
-            list(
-                UserLibraryObject.objects.filter(
-                    owner=user,
-                    objectKind="savedArtifact",
-                ).values_list("id", flat=True)
-            ),
-            library_ids,
-        )
-        status = self.client.post(
-            "/internal/artifacts/status",
-            data=json.dumps(
-                {
-                    "schema": "artifact.publication.status.v1",
-                    "publicationId": publicationId,
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "toolCallId": "call_1",
-                }
-            ),
-            content_type="application/json",
-            **headers,
-        )
-        self.assertEqual(status.status_code, 200)
-
-    def test_artifact_publisher_leaves_transient_storage_failure_retryable(self):
-        s3 = install_artifact_client(self)
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="fake-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="hello",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        content = b"report"
-        publicationId = (
-            "pub_"
-            + hashlib.sha256(
-                json.dumps([agent_run.id, "call_1"], separators=(",", ":")).encode()
-            ).hexdigest()
-        )
-        metadata = {
-            "schema": "artifact.publication.v1",
-            "publicationId": publicationId,
-            "agentRunId": agent_run.id,
-            "authorizationDigest": authorization.digest,
-            "toolCallId": "call_1",
-            "filename": "report.bin",
-            "sizeBytes": len(content),
-            "sha256": f"sha256:{hashlib.sha256(content).hexdigest()}",
-        }
-        encoded = json.dumps(metadata, separators=(",", ":")).encode()
-        body = len(encoded).to_bytes(4, "big") + encoded + content
-        with patch.object(s3, "put_object", side_effect=EndpointConnectionError(endpoint_url="http://rustfs")):
-            response = self.client.post(
-                "/internal/artifacts/publish",
-                data=body,
-                content_type="application/octet-stream",
-                HTTP_X_INTERNAL_TOKEN="test-internal-token",
-            )
-        self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json(), {"error": "artifact_storage_unavailable_before_dispatch"})
-        artifact = Artifact.objects.get(agent_run=agent_run)
-        self.assertEqual(artifact.status, "staging")
-        self.assertNotIn(artifact.storageKey, s3.objects)
-        self.assertEqual(
-            ArtifactPublication.objects.get(publicationId=publicationId).status,
-            "staging",
-        )
-        self.assertEqual(
-            UserLibraryObject.objects.filter(
-                owner=user, objectKind="savedArtifact"
-            ).count(),
-            0,
-        )
-        retry = self.client.post(
-            "/internal/artifacts/publish",
-            data=body,
-            content_type="application/octet-stream",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-        self.assertEqual(retry.status_code, 201, retry.content)
-        artifact.refresh_from_db()
-        self.assertEqual(artifact.status, "published")
-        self.assertEqual(
-            UserLibraryObject.objects.filter(
-                owner=user, objectKind="savedArtifact"
-            ).count(),
-            1,
-        )
-
-    def test_artifact_publish_leaves_publication_staging_when_library_copy_fails(self):
-        install_artifact_client(self)
-        user = User.objects.create_user(
-            username="admin@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="默认工作区", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(id="fake-model", displayName="Fake")
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="library-fail",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        content = b"library-report"
-        publicationId = (
-            "pub_"
-            + hashlib.sha256(
-                json.dumps([agent_run.id, "call_1"], separators=(",", ":")).encode()
-            ).hexdigest()
-        )
-        metadata = {
-            "schema": "artifact.publication.v1",
-            "publicationId": publicationId,
-            "agentRunId": agent_run.id,
-            "authorizationDigest": authorization.digest,
-            "toolCallId": "call_1",
-            "filename": "report.bin",
-            "sizeBytes": len(content),
-            "sha256": f"sha256:{hashlib.sha256(content).hexdigest()}",
-        }
-        encoded = json.dumps(metadata, separators=(",", ":")).encode()
-        body = len(encoded).to_bytes(4, "big") + encoded + content
-        with patch(
-            "app_core.artifact_publish.default_storage.save",
-            side_effect=OSError("library disk failed"),
-        ):
-            response = self.client.post(
-                "/internal/artifacts/publish",
-                data=body,
-                content_type="application/octet-stream",
-                HTTP_X_INTERNAL_TOKEN="test-internal-token",
-            )
-        self.assertEqual(response.status_code, 500)
-        artifact = Artifact.objects.get(agent_run=agent_run)
-        self.assertEqual(artifact.status, "staging")
-        with ArtifactLocator.from_artifact(artifact).open(len(content)) as staged:
-            self.assertEqual(staged.read(), content)
-        self.assertEqual(
-            ArtifactPublication.objects.get(publicationId=publicationId).status,
-            "staging",
-        )
-        self.assertEqual(
-            UserLibraryObject.objects.filter(
-                owner=user, objectKind="savedArtifact"
-            ).count(),
-            0,
-        )
-        retry = self.client.post(
-            "/internal/artifacts/publish",
-            data=body,
-            content_type="application/octet-stream",
-            HTTP_X_INTERNAL_TOKEN="test-internal-token",
-        )
-        self.assertEqual(retry.status_code, 201, retry.content)
-        artifact.refresh_from_db()
-        self.assertEqual(artifact.status, "published")
-        self.assertEqual(
-            ArtifactPublication.objects.get(publicationId=publicationId).status,
-            "published",
-        )
-        self.assertEqual(
-            UserLibraryObject.objects.filter(
-                owner=user, objectKind="savedArtifact"
-            ).count(),
-            1,
-        )
 
     def test_agent_run_authorization_is_immutable_and_strict(self):
         user = User.objects.create_user(
@@ -4105,19 +1833,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         with self.assertRaisesRegex(ValueError, "agent_run_authorization_schema_mismatch"):
             validate_agent_run_authorization_payload(unknownPayload)
 
-    @patch("app_core.http.workspaces.request_workspace_hook_catalog")
-    @patch("app_core.http.workspaces.request_workspace_mcp_catalog")
-    def test_workspace_plugin_enablement_freezes_only_the_next_agent_run(
-        self, mcp_catalog, hook_catalog
-    ):
-        mcp_catalog.return_value = {
-            "schema": "workspace.mcp.catalog.result.v1",
-            "plugins": [{"pluginName": "banana", "servers": []}],
-        }
-        hook_catalog.return_value = {
-            "schema": "workspace.hook.catalog.result.v1",
-            "plugins": [{"pluginName": "banana", "hooks": []}],
-        }
+    def test_workspace_plugin_enablement_freezes_only_the_next_agent_run(self):
         user = User.objects.create_user(
             username="plugin-member@example.com", password="password"
         )
@@ -4202,11 +1918,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             ["banana"],
         )
 
-    @patch("app_core.http.workspaces.request_workspace_hook_catalog")
-    @patch("app_core.http.workspaces.request_workspace_mcp_catalog")
-    def test_workspace_member_can_list_but_cannot_toggle_plugins(
-        self, mcp_catalog, hook_catalog
-    ):
+    def test_workspace_member_can_list_but_cannot_toggle_plugins(self):
         owner = User.objects.create_user(
             username="plugin-owner@example.com", password="password"
         )
@@ -4228,20 +1940,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
             user=member,
             role="member",
         )
-        mcp_catalog.return_value = {
-            "schema": "workspace.mcp.catalog.result.v1",
-            "plugins": [
-                {"pluginName": package["name"], "servers": []}
-                for package in load_plugin_catalog()["packages"]
-            ],
-        }
-        hook_catalog.return_value = {
-            "schema": "workspace.hook.catalog.result.v1",
-            "plugins": [
-                {"pluginName": package["name"], "hooks": []}
-                for package in load_plugin_catalog()["packages"]
-            ],
-        }
         self.client.force_login(member)
 
         listed = self.client.get(f"/api/workspaces/{workspace.id}/plugins")
@@ -4258,11 +1956,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
             WorkspacePluginEnablement.objects.filter(workspace=workspace).exists()
         )
 
-    @patch("app_core.http.workspaces.request_workspace_hook_catalog")
-    @patch("app_core.http.workspaces.request_workspace_mcp_catalog")
-    def test_workspace_plugin_projects_mcp_and_bearer_state_without_secret(
-        self, mcp_catalog, hook_catalog
-    ):
+    def test_workspace_plugin_projects_mcp_and_bearer_state_without_secret(self):
         user = User.objects.create_superuser(
             username="mcp-admin@example.com",
             email="mcp-admin@example.com",
@@ -4270,8 +1964,15 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         workspace = Workspace.objects.create(name="MCP workspace", createdBy=user)
         workspace.members.add(user)
+        from .chat_mcp import _contract_digest
+        tools = [{
+            "sourceName": "search_article", "name": "banana_search", "description": "Search bananas.",
+            "inputSchema": {"type": "object"}, "concurrencySafe": True, "scopes": ["banana:read"],
+        }]
         plugin_projection_fixture(self, "banana", [("mcpServers", "mcp.json", {
             "schema": "mcp_servers_v1", "servers": [{
+                "lifecycle": "auto", "startupTimeoutMs": 15000, "toolTimeoutMs": 60000,
+                "tools": tools, "modelContractDigest": _contract_digest("banana-source", tools),
                 "id": "banana-source", "transport": {"type": "streamableHttp",
                     "url": "https://banana.invalid/mcp", "bearerCredentialRef": "banana-token"},
             }],
@@ -4285,44 +1986,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
             created_by=user,
             updated_by=user,
         )
-        mcp_catalog.return_value = {
-            "schema": "workspace.mcp.catalog.result.v1",
-            "plugins": [
-                {
-                    "pluginName": "banana",
-                    "servers": [
-                        {
-                            "id": "banana-source",
-                            "modelContractDigest": f"sha256:{'c' * 64}",
-                            "transport": {
-                                "type": "streamableHttp",
-                                "endpoint": "https://banana.invalid/mcp",
-                            },
-                            "auth": {
-                                "type": "bearer",
-                                "credentialRef": "banana-token",
-                            },
-                            "startupTimeoutMs": 15000,
-                            "toolTimeoutMs": 60000,
-                            "tools": [
-                                {
-                                    "sourceName": "search_article",
-                                    "name": "banana_search",
-                                    "description": "Search bananas.",
-                                    "inputSchema": {"type": "object"},
-                                    "concurrencySafe": True,
-                                    "scopes": ["banana:read"],
-                                }
-                            ],
-                        }
-                    ],
-                },
-            ],
-        }
-        hook_catalog.return_value = {
-            "schema": "workspace.hook.catalog.result.v1",
-            "plugins": [{"pluginName": "banana", "hooks": []}],
-        }
         self.client.force_login(user)
 
         response = self.client.get(f"/api/workspaces/{workspace.id}/plugins/banana")
@@ -4340,11 +2003,7 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         self.assertNotIn("test-secret", response.content.decode("utf-8"))
 
-    @patch("app_core.http.workspaces.request_workspace_hook_catalog")
-    @patch("app_core.http.workspaces.request_workspace_mcp_catalog")
-    def test_workspace_plugin_projects_safe_hook_metadata(
-        self, mcp_catalog, hook_catalog
-    ):
+    def test_workspace_plugin_projects_safe_hook_metadata(self):
         user = User.objects.create_user(
             username="hook-owner@example.com", password="password"
         )
@@ -4355,26 +2014,6 @@ class ApiVerticalSliceTests(TransactionTestCase):
                 "matcher": "write", "program": "hooks/private-guard", "args": ["private-hook-argument"],
                 "timeoutMs": 5000}],
         })], workspace=workspace)
-        mcp_catalog.return_value = {
-            "schema": "workspace.mcp.catalog.result.v1",
-            "plugins": [{"pluginName": "wiki", "servers": []}],
-        }
-        hook_catalog.return_value = {
-            "schema": "workspace.hook.catalog.result.v1",
-            "plugins": [
-                {
-                    "pluginName": "wiki",
-                    "hooks": [
-                        {
-                            "id": "guard_write",
-                            "event": "PreToolUse",
-                            "matcher": "write",
-                            "timeoutMs": 5000,
-                        }
-                    ],
-                }
-            ],
-        }
         self.client.force_login(user)
 
         response = self.client.get(f"/api/workspaces/{workspace.id}/plugins/wiki")
@@ -4384,96 +2023,13 @@ class ApiVerticalSliceTests(TransactionTestCase):
         self.assertEqual(plugin["errors"], [])
         self.assertEqual(plugin["displayName"], "Wiki")
         self.assertEqual((plugin["scope"], plugin["writable"]), ("workspace", True))
-        self.assertEqual(plugin["hooks"], hook_catalog.return_value["plugins"][0]["hooks"])
+        self.assertEqual(plugin["hooks"], [
+            {"id": "guard_write", "event": "PreToolUse", "matcher": "write", "timeoutMs": 5000},
+        ])
         self.assertNotIn("program", response.content.decode("utf-8"))
         self.assertNotIn("args", response.content.decode("utf-8"))
 
-    def test_session_context_usage_projects_latest_main_request_and_live_compaction(self):
-        user = User.objects.create_user(
-            username="context-member@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="Context workspace", createdBy=user)
-        workspace.members.add(user)
-        model = ModelConfig.objects.create(
-            id="context-model",
-            displayName="Context Model",
-            contextTokens=200000,
-            maxOutputTokens=8192,
-        )
-        session = create_session(workspace=workspace, owner=user)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=user,
-            modelConfig=model,
-            prompt="compare authorities",
-            status="running",
-        )
-        main_breakdown = {
-            "systemPromptTokens": 2600,
-            "systemToolTokens": 18900,
-            "mcpToolTokens": 5700,
-            "skillsTokens": 2000,
-            "messageTokens": 27300,
-            "mcpTools": [
-                {
-                    "providerId": "mcp:banana:banana-source",
-                    "name": "banana_search",
-                    "tokens": 5700,
-                }
-            ],
-        }
-        append_session_records(
-            agent_run,
-            [
-                session_record(
-                    agent_run,
-                    1,
-                    "model_request_started",
-                    {
-                        "purpose": "main",
-                        "contextTokenEstimate": 56500,
-                        "contextTokenBreakdown": main_breakdown,
-                    },
-                ),
-                session_record(
-                    agent_run,
-                    2,
-                    "model_request_started",
-                    {
-                        "purpose": "compaction",
-                        "contextTokenEstimate": 100,
-                        "contextTokenBreakdown": {
-                            "systemPromptTokens": 100,
-                            "systemToolTokens": 0,
-                            "mcpToolTokens": 0,
-                            "skillsTokens": 0,
-                            "messageTokens": 0,
-                            "mcpTools": [],
-                        },
-                    },
-                ),
-            ],
-        )
-        self.client.force_login(user)
-
-        response = self.client.get(f"/api/sessions/{session.id}/context-usage")
-
-        self.assertEqual(response.status_code, 200, response.content)
-        usage = response.json()["contextUsage"]
-        self.assertEqual(usage["usedTokens"], 89268)
-        self.assertEqual(usage["breakdown"]["messageTokens"], 27300)
-        self.assertEqual(usage["breakdown"]["mcpTools"], main_breakdown["mcpTools"])
-        self.assertTrue(usage["isCompacting"])
-
-        agent_run.status = "completed"
-        agent_run.transitionReason = "agent_run_completed"
-        agent_run.completedAt = timezone.now()
-        agent_run.save()
-        settled = self.client.get(f"/api/sessions/{session.id}/context-usage")
-        self.assertFalse(settled.json()["contextUsage"]["isCompacting"])
-
-    def test_workspace_skills_use_runtime_catalog_and_do_not_expose_plugin_paths(self):
+    def test_workspace_skills_do_not_expose_plugin_paths(self):
         user = User.objects.create_user(
             username="skill-member@example.com", password="password"
         )
@@ -4616,6 +2172,94 @@ class ApiVerticalSliceTests(TransactionTestCase):
         )
         self.assertEqual(response.status_code, 404)
         self.assertEqual(SessionEvent.objects.filter(agent_run=agent_run).count(), 0)
+
+
+class ArtifactPublicationAcceptanceTests(InputPublicationFixture, TransactionTestCase):
+    serialized_rollback = True
+
+    def intent(self, call=CALL):
+        with guard_workspace_run(self.lease) as run:
+            append_locked(run, ("tool_call", {
+                "callId": call, "toolName": "publish_artifact", "providerId": "workspace",
+                "displayTarget": "publish_artifact", "normalizedInput": {"input_ref": self.ref},
+            }))
+
+    def publish(self, call=CALL):
+        return publish_input_artifact(self.lease, call, self.ref, recheck_inputs)
+
+    def test_artifact_publisher_streams_bytes_and_is_publication_idempotent(self):
+        with self.assertRaisesRegex(ArtifactPublishError, "artifact_scope_mismatch"):
+            self.publish()
+        self.intent()
+        with patch.object(self.store, "get_object", wraps=self.store.get_object) as opened:
+            first = self.publish()
+        opened.assert_called_once()
+        self.assertTrue({"storageKey", "storageVersionId", "path"}.isdisjoint(first))
+        self.assertEqual(first["sha256"], "sha256:" + hashlib.sha256(DATA).hexdigest())
+        self.assertEqual(first["sizeBytes"], len(DATA))
+        self.assertEqual(self.publish(), first)
+        with patch("app_core.artifact_publish.verify_artifact_bytes",
+                   side_effect=ArtifactStorageIntegrityError("artifact_storage_integrity_mismatch")):
+            with self.assertRaisesRegex(ArtifactPublishError, "artifact_storage_integrity_mismatch"):
+                self.publish()
+        second_call = "workspace:" + "2" * 64
+        self.intent(second_call)
+        duplicate = self.publish(second_call)
+        self.assertEqual(duplicate["artifactRef"], first["artifactRef"])
+        self.assertNotEqual(duplicate["publicationId"], first["publicationId"])
+        self.assertEqual(Artifact.objects.count(), 1)
+        self.assertEqual(ArtifactPublication.objects.filter(status="published").count(), 2)
+        saved = UserLibraryObject.objects.get(owner=self.user, objectKind="savedArtifact")
+        self.assertEqual(saved.status, "ready")
+        self.assertTrue(saved.storageKey.startswith(f"users/{self.user.pk}/library/"))
+        with default_storage.open(saved.storageKey, "rb") as content:
+            self.assertEqual(content.read(), DATA)
+        self.assertEqual(UserLibraryLink.objects.get(sourceKind="artifact").libraryObject_id, saved.pk)
+
+    def test_artifact_publisher_reuses_existing_library_copy_on_replay(self):
+        self.intent()
+        first = self.publish()
+        item = UserLibraryObject.objects.get(objectKind="savedArtifact")
+        with patch.object(self.store, "put_object") as upload, patch.object(default_storage, "save") as save:
+            self.assertEqual(self.publish(), first)
+        upload.assert_not_called()
+        save.assert_not_called()
+        self.assertEqual(UserLibraryObject.objects.get(objectKind="savedArtifact").pk, item.pk)
+        self.assertEqual(ArtifactPublication.objects.get().publicationId, first["publicationId"])
+
+    def test_artifact_publisher_leaves_transient_storage_failure_retryable(self):
+        self.intent()
+        with patch.object(self.store, "put_object", side_effect=EndpointConnectionError(endpoint_url="http://rustfs")):
+            with self.assertRaisesRegex(ArtifactPublishError, "artifact_storage_unavailable_before_dispatch"):
+                self.publish()
+        artifact = Artifact.objects.get()
+        self.assertEqual(artifact.status, "staging")
+        self.assertNotIn(artifact.storageKey, self.store.objects)
+        self.assertEqual(ArtifactPublication.objects.get().status, "staging")
+        self.assertFalse(UserLibraryObject.objects.filter(objectKind="savedArtifact").exists())
+        receipt = self.publish()
+        artifact.refresh_from_db()
+        self.assertEqual(artifact.status, "published")
+        self.assertEqual(ArtifactPublication.objects.get().publicationId, receipt["publicationId"])
+
+    def test_artifact_publish_leaves_publication_staging_when_library_copy_fails(self):
+        self.intent()
+        with patch("app_core.artifact_publish.default_storage.save", side_effect=OSError("library unavailable")):
+            with self.assertRaisesRegex(OSError, "library unavailable"):
+                self.publish()
+        artifact = Artifact.objects.get()
+        self.assertEqual(artifact.status, "staging")
+        with ArtifactLocator.from_artifact(artifact).open(len(DATA)) as staged:
+            self.assertEqual(staged.read(), DATA)
+        self.assertEqual(ArtifactPublication.objects.get().status, "staging")
+        self.assertFalse(UserLibraryObject.objects.filter(objectKind="savedArtifact").exists())
+        with patch.object(self.store, "put_object") as upload:
+            self.publish()
+        upload.assert_not_called()
+        artifact.refresh_from_db()
+        self.assertEqual(artifact.status, "published")
+        self.assertEqual(ArtifactPublication.objects.get().status, "published")
+        self.assertEqual(UserLibraryObject.objects.filter(objectKind="savedArtifact").count(), 1)
 
 
 class McpBearerCredentialAcceptanceTests(TestCase):
@@ -4917,7 +2561,7 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
             modelName="banana-chat",
             isCurrent=True,
         )
-        self.assertEqual(resolve_model_secret(preset_model), "test-provider-secret")
+        self.assertEqual(_route(preset_model)["apiKey"], "test-provider-secret")
         preset_delete = self.client.delete(f"{self.resource_base}/models/{preset_model.id}")
         self.assertEqual(preset_delete.status_code, 400)
         self.assertEqual(
@@ -5144,240 +2788,12 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
         self.deepseekProvider.refresh_from_db()
         self.assertIsNotNone(self.deepseekProvider.archivedAt)
 
-    def test_frozen_agent_run_can_use_model_disabled_after_context_creation(self):
-        workspace = self.workspace
-        model = ModelConfig.objects.create(
-            id="fake-model", displayName="Fake"
-        )
-        session = create_session(workspace=workspace, owner=self.member)
-        agent_run = AgentRun.objects.create(
-            workspace=workspace,
-            session=session,
-            user=self.member,
-            modelConfig=model,
-            prompt="hello",
-        )
-        authorization = create_agent_run_authorization(agent_run)
-        leased_model_execution_fixture(self, agent_run)
-        model.enabled = False
-        model.save()
-        response = self.client.post(
-            "/internal/model-runs",
-            data=json.dumps(
-                {
-                    "schema": MODEL_RUN_SCHEMA,
-                    "agentRunId": agent_run.id,
-                    "modelConfigRef": model.id,
-                    "maxOutputTokens": model.maxOutputTokens,
-                    "authorizationRef": authorization.id,
-                    "authorizationDigest": authorization.digest,
-                    "preparedPrompt": prepared_prompt_for_test(
-                        model,
-                        messages=[
-                            {
-                                "messageId": "msg-user",
-                                "role": "user",
-                                "content": "hello",
-                            }
-                        ],
-                    ),
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(ModelRunLog.objects.get(agentRunId=agent_run.id).status, "success")
-
-    def create_stream_run(self, model, run_id):
-        return AgentRun.objects.create(
-            id=run_id, workspace=self.workspace, user=self.member, modelConfig=model,
-            session=create_session(workspace=self.workspace, owner=self.member), prompt="hello",
-        )
-
-    def test_open_ai_compatible_stream_preserves_delta_tool_calls_and_usage(self):
-        model = self.create_model()
-        self.create_stream_run(model, "agent_run_stream")
-        chunks = [
-            {
-                "choices": [
-                    {"finish_reason": None, "delta": {"reasoning": "inspect request"}}
-                ]
-            },
-            {"choices": [{"delta": {"content": "hello"}, "finish_reason": None}]},
-            {
-                "choices": [
-                    {
-                        "delta": {
-                            "tool_calls": [
-                                {
-                                    "index": 0,
-                                    "id": "call_1",
-                                    "function": {
-                                        "name": "read",
-                                        "arguments": '{"path":"a',
-                                    },
-                                }
-                            ]
-                        },
-                        "finish_reason": None,
-                    }
-                ]
-            },
-            {
-                "choices": [
-                    {
-                        "delta": {
-                            "tool_calls": [
-                                {"index": 0, "function": {"arguments": '.md"}'}}
-                            ]
-                        },
-                        "finish_reason": None,
-                    }
-                ]
-            },
-            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
-            {
-                "choices": [],
-                "usage": {
-                    "prompt_tokens": 4,
-                    "completion_tokens": 2,
-                    "total_tokens": 6,
-                    "prompt_cache_hit_tokens": 3,
-                    "prompt_cache_miss_tokens": 1,
-                },
-            },
-        ]
-
-        client = Mock()
-        client.chat.completions.create = AsyncMock(return_value=async_values(chunks))
-        client.close = AsyncMock()
-        with patch(
-            "app_core.model_adapter.openai_completions.async_open_ai_completions_client",
-            new=AsyncMock(return_value=client),
-        ):
-            events = async_iterator_bytes(
-                stream_model_async(
-                    "agent_run_stream",
-                    model.id,
-                    {"preparedPrompt": prepared_prompt_for_test(model)},
-                )
-            ).decode()
-        self.assertIn('"delta":"hello"', events)
-        self.assertNotIn('"delta":"inspect request"', events)
-        self.assertIn('"reasoningContent":"inspect request"', events)
-        self.assertIn('"name":"read"', events)
-        self.assertIn('"total_tokens":6', events)
-        self.assertIn('"prompt_cache_hit_tokens":3', events)
-        self.assertEqual(
-            client.chat.completions.create.call_args.kwargs["model"], "deepseek-chat"
-        )
-        self.assertTrue(client.chat.completions.create.call_args.kwargs["stream"])
-        self.assertEqual(
-            client.chat.completions.create.call_args.kwargs["stream_options"],
-            {"include_usage": True},
-        )
-        log = ModelRunLog.objects.get(agentRunId="agent_run_stream")
-        self.assertEqual((log.userId, log.workspaceId), (self.member.pk, self.workspace.pk))
-        self.assertIsNotNone(log.admittedAt)
-        self.assertIsNotNone(log.receiptDigest)
-        self.assertEqual(
-            (log.promptTokens, log.completionTokens, log.totalTokens), (4, 2, 6)
-        )
-        self.assertEqual((log.promptCacheHitTokens, log.promptCacheMissTokens), (3, 1))
-
-    def test_provider_failures_are_bounded_and_partial_stream_never_succeeds(self):
-        model = self.create_model()
-        request = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
-        expected = [
-            (
-                AuthenticationError(
-                    "provider secret response body",
-                    response=httpx.Response(401, request=request),
-                    body=None,
-                ),
-                "provider_authentication_failed",
-            ),
-            (
-                RateLimitError(
-                    "provider secret response body",
-                    response=httpx.Response(429, request=request),
-                    body=None,
-                ),
-                "provider_rate_limited",
-            ),
-            (
-                InternalServerError(
-                    "provider secret response body",
-                    response=httpx.Response(503, request=request),
-                    body=None,
-                ),
-                "provider_unavailable",
-            ),
-        ]
-        for index, (error, reasonType) in enumerate(expected):
-            with self.subTest(reasonType=reasonType):
-                agentRunId = f"agent_run_{index}"
-                self.create_stream_run(model, agentRunId)
-                client = Mock()
-                client.chat.completions.create = AsyncMock(side_effect=error)
-                client.close = AsyncMock()
-                with patch(
-                    "app_core.model_adapter.openai_completions.async_open_ai_completions_client",
-                    new=AsyncMock(return_value=client),
-                ):
-                    with self.assertRaises(ModelProviderError):
-                        async_iterator_bytes(
-                            stream_model_async(
-                                agentRunId,
-                                model.id,
-                                {"preparedPrompt": prepared_prompt_for_test(model)},
-                            )
-                        )
-                log = ModelRunLog.objects.get(agentRunId=agentRunId)
-                self.assertEqual(log.error, reasonType)
-                self.assertNotIn("provider secret response body", log.error)
-
-        self.create_stream_run(model, "agent_run_partial")
-        partial = [
-            {"choices": [{"delta": {"content": "partial"}, "finish_reason": None}]}
-        ]
-        client = Mock()
-        client.chat.completions.create = AsyncMock(return_value=async_values(partial))
-        client.close = AsyncMock()
-        with patch(
-            "app_core.model_adapter.openai_completions.async_open_ai_completions_client",
-            new=AsyncMock(return_value=client),
-        ):
-            with self.assertRaisesRegex(
-                ModelProviderError, "provider_stream_interrupted"
-            ):
-                async_iterator_bytes(
-                    stream_model_async(
-                        "agent_run_partial",
-                        model.id,
-                        {"preparedPrompt": prepared_prompt_for_test(model)},
-                    )
-                )
-        partialLog = ModelRunLog.objects.get(agentRunId="agent_run_partial")
-        self.assertEqual(partialLog.status, "error")
-        self.assertEqual(partialLog.error, "provider_stream_interrupted")
-        self.assertIsNone(partialLog.totalTokens)
-
     def test_admin_model_test_does_not_return_provider_body(self):
         model = self.create_model()
         self.client.force_login(self.admin)
-        request = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
-        error = AuthenticationError(
-            "provider body with credential",
-            response=httpx.Response(401, request=request),
-            body=None,
-        )
-        client = Mock()
-        client.chat.completions.with_streaming_response.create.side_effect = error
-        with patch(
-            "app_core.model_adapter.openai_completions.open_ai_completions_client", return_value=client
-        ):
+        failure = ModelProviderError("provider_authentication_failed", 401)
+        failure.__cause__ = RuntimeError("provider body with credential")
+        with patch("app_core.http.model_management.diagnose", side_effect=failure) as diagnose:
             response = self.client.post(
                 f"{self.resource_base}/models/{model.id}/test",
                 data="{}",
@@ -5391,272 +2807,7 @@ class ModelAdminAcceptanceTests(ModelAdminFixture, TestCase):
         self.assertIsNone(result["outputPreview"])
         self.assertEqual(result["errorKeyword"], "provider_authentication_failed")
         self.assertNotIn("provider body with credential", json.dumps(result))
-        self.assertEqual(client.chat.completions.with_streaming_response.create.call_args.kwargs["max_tokens"], 32)
-
-
-class ModelProtocolAdapterTests(TestCase):
-    def _model(self, api: str) -> ModelConfig:
-        provider = ModelProvider.objects.create(
-            displayName=api,
-            api=api,
-            apiBase="https://models.example.com/v1",
-        )
-        return ModelConfig.objects.create(
-            displayName=api,
-            provider=provider,
-            modelName="model-test",
-            resolvedApi=api,
-            resolvedApiBase=provider.apiBase,
-        )
-
-    def _tool_prompt(self, model: ModelConfig) -> dict:
-        return {
-            "preparedPrompt": prepared_prompt_for_test(
-                model,
-                messages=[
-                    {"messageId": "user", "role": "user", "content": "read it"},
-                    {
-                        "messageId": "assistant",
-                        "role": "assistant",
-                        "content": "",
-                        "toolCalls": [
-                            {"id": "call_1", "name": "read", "argsJson": '{"path":"a"}'}
-                        ],
-                    },
-                    {
-                        "messageId": "tool",
-                        "role": "tool",
-                        "toolCallId": "call_1",
-                        "content": "ok",
-                    },
-                ],
-                toolDefinitions=[
-                    {"name": "read", "description": "read", "inputSchema": {"type": "object"}}
-                ],
-                toolChoice={"type": "auto"},
-            )
-        }
-
-    def test_thinking_mode_uses_each_provider_protocol_shape_and_omits_when_unset(self):
-        cases = [
-            ("openai-completions", build_open_ai_completions_request, "reasoning_effort", "vendor-high"),
-            ("openai-responses", build_open_ai_responses_request, "reasoning", {"effort": "vendor-high", "summary": "auto"}),
-            ("anthropic-messages", build_anthropic_messages_request, "output_config", {"effort": "vendor-high"}),
-        ]
-        for api, builder, field, expected in cases:
-            model = self._model(api)
-            model.thinkingModes = ["vendor-high"]
-            model.save(update_fields=["thinkingModes"])
-            request_body = self._tool_prompt(model)
-            self.assertNotIn(field, builder(model, request_body))
-            request_body["thinkingMode"] = "vendor-high"
-            self.assertEqual(builder(model, request_body)[field], expected)
-
-    def test_open_ai_completions_normalizes_reasoning_aliases_and_rejects_conflict(self):
-        for field in ("reasoning", "reasoning_content"):
-            result = parse_open_ai_completions_response(
-                {
-                    "choices": [
-                        {"message": {"content": "done", field: "inspect request"}}
-                    ],
-                    "usage": {
-                        "prompt_tokens": 1,
-                        "completion_tokens": 1,
-                        "total_tokens": 2,
-                    },
-                }
-            )
-            self.assertEqual(result["text"], "done")
-            self.assertEqual(result["reasoningContent"], "inspect request")
-
-        with self.assertRaisesRegex(
-            ModelProviderError, "provider_response_invalid"
-        ):
-            parse_open_ai_completions_response(
-                {
-                    "choices": [
-                        {
-                            "message": {
-                                "content": "done",
-                                "reasoning": "vllm",
-                                "reasoning_content": "legacy",
-                            }
-                        }
-                    ]
-                }
-            )
-
-    def test_open_ai_completions_stream_rejects_reasoning_field_switch(self):
-        model = self._model("openai-completions")
-        chunks = [
-            {"choices": [{"delta": {"reasoning": "inspect"}}]},
-            {"choices": [{"delta": {"reasoning_content": "legacy"}}]},
-        ]
-        client = Mock()
-        client.chat.completions.create = AsyncMock(return_value=async_values(chunks))
-        client.close = AsyncMock()
-
-        with patch(
-            "app_core.model_adapter.openai_completions.async_open_ai_completions_client",
-            new=AsyncMock(return_value=client),
-        ), self.assertRaisesRegex(ModelProviderError, "provider_response_invalid"):
-            async_iterator_bytes(
-                stream_open_ai_completions(
-                    model,
-                    {"preparedPrompt": prepared_prompt_for_test(model)},
-                    {},
-                    lambda event_type, payload: json.dumps({"type": event_type, **payload}).encode(),
-                )
-            )
-
-    def test_open_ai_responses_projects_and_normalizes_tool_calls(self):
-        model = self._model("openai-responses")
-        request = build_open_ai_responses_request(model, self._tool_prompt(model))
-        self.assertEqual(request["tools"][0]["name"], "read")
-        self.assertEqual(request["input"][2]["type"], "function_call")
-        self.assertEqual(request["input"][3]["type"], "function_call_output")
-        result = parse_open_ai_responses_response(
-            {
-                "output": [
-                    {"type": "message", "content": [{"type": "output_text", "text": "done"}]},
-                    {"type": "function_call", "call_id": "call_2", "name": "read", "arguments": "{}"},
-                ],
-                "usage": {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5},
-            }
-        )
-        self.assertEqual(result["text"], "done")
-        self.assertEqual(result["toolCalls"][0]["id"], "call_2")
-        self.assertEqual(result["usage"]["total_tokens"], 5)
-
-    def test_anthropic_messages_projects_and_normalizes_tool_calls(self):
-        model = self._model("anthropic-messages")
-        request = build_anthropic_messages_request(model, self._tool_prompt(model))
-        self.assertEqual(request["tools"][0]["input_schema"], {"type": "object"})
-        self.assertEqual(request["messages"][1]["content"][0]["type"], "tool_use")
-        self.assertEqual(request["messages"][2]["content"][0]["type"], "tool_result")
-        result = parse_anthropic_message(
-            {
-                "stop_reason": "tool_use",
-                "content": [
-                    {"type": "text", "text": "done"},
-                    {"type": "tool_use", "id": "call_2", "name": "read", "input": {}},
-                ],
-                "usage": {
-                    "input_tokens": 2,
-                    "output_tokens": 3,
-                    "cache_read_input_tokens": 4,
-                },
-            }
-        )
-        self.assertEqual(result["text"], "done")
-        self.assertEqual(result["toolCalls"][0]["argsJson"], "{}")
-        self.assertEqual(result["usage"]["prompt_tokens"], 6)
-
-    def test_responses_and_anthropic_streams_produce_normalized_terminal_results(self):
-        async def response_events():
-            yield {"type": "response.output_text.delta", "delta": "done"}
-            yield {
-                "type": "response.completed",
-                "response": {
-                    "output": [
-                        {"type": "message", "content": [{"type": "output_text", "text": "done"}]}
-                    ],
-                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
-                },
-            }
-
-        async def anthropic_events():
-            yield {"type": "message_start", "message": {"usage": {"input_tokens": 1}}}
-            yield {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}
-            yield {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}}
-            yield {"type": "content_block_stop", "index": 0}
-            yield {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}
-            yield {"type": "message_stop"}
-
-        response_model = self._model("openai-responses")
-        response_client = Mock()
-        response_client.responses.create = AsyncMock(return_value=response_events())
-        response_client.close = AsyncMock()
-        response_result = {}
-        with patch(
-            "app_core.model_adapter.openai_responses.async_open_ai_responses_client",
-            new=AsyncMock(return_value=response_client),
-        ):
-            async_iterator_bytes(
-                stream_open_ai_responses(
-                    response_model,
-                    {"preparedPrompt": prepared_prompt_for_test(response_model)},
-                    response_result,
-                    lambda _type, payload: payload["delta"].encode(),
-                )
-            )
-        self.assertEqual(response_result["result"]["text"], "done")
-        self.assertEqual(response_client.close.await_count, 1)
-
-        anthropic_model = self._model("anthropic-messages")
-        anthropic_client = Mock()
-        anthropic_client.messages.create = AsyncMock(return_value=anthropic_events())
-        anthropic_client.close = AsyncMock()
-        anthropic_result = {}
-        with patch(
-            "app_core.model_adapter.anthropic_messages.async_anthropic_messages_client",
-            new=AsyncMock(return_value=anthropic_client),
-        ):
-            async_iterator_bytes(
-                stream_anthropic_messages(
-                    anthropic_model,
-                    {"preparedPrompt": prepared_prompt_for_test(anthropic_model)},
-                    anthropic_result,
-                    lambda _type, payload: payload["delta"].encode(),
-                )
-            )
-        self.assertEqual(anthropic_result["result"]["usage"]["total_tokens"], 2)
-        self.assertEqual(anthropic_client.close.await_count, 1)
-
-
-class RuntimeJobProjectionTests(TestCase):
-    def test_job_status_is_owner_scoped_and_browser_safe(self):
-        owner = User.objects.create_user(
-            username="owner@example.com", password="password"
-        )
-        other = User.objects.create_user(
-            username="other@example.com", password="password"
-        )
-        workspace = Workspace.objects.create(name="Default", createdBy=owner)
-        workspace.members.add(owner)
-        session = create_session(workspace=workspace, owner=owner)
-        runtimeJob = {
-            "jobId": "job_projection",
-            "jobKind": "worker.noop",
-            "status": "running",
-            "sessionId": session.id,
-            "outputRefs": ["artifact:art_safe", "storage:private/path"],
-            "lastError": None,
-            "payloadRef": "storage:secret",
-            "leaseOwner": "worker:secret",
-            "idempotencyKey": "secret-key",
-        }
-        self.client.force_login(owner)
-        with patch("app_core.http.jobs.get_runtime_job", return_value=runtimeJob):
-            response = self.client.get("/api/jobs/job_projection")
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["job"]["progressTopic"], "正在处理")
-        serialized = json.dumps(response.json())
-        self.assertNotIn("storage:", serialized)
-        self.assertNotIn("worker.noop", serialized)
-        self.assertNotIn("leaseOwner", serialized)
-        self.assertNotIn("idempotencyKey", serialized)
-        runtimeJob["status"] = "failed"
-        runtimeJob["lastError"] = "provider body\nsecret"
-        with patch("app_core.http.jobs.get_runtime_job", return_value=runtimeJob):
-            failed = self.client.get("/api/jobs/job_projection")
-        self.assertEqual(failed.json()["job"]["error"], "job_failed")
-        self.assertNotIn("provider body", json.dumps(failed.json()))
-        self.client.force_login(other)
-        with patch("app_core.http.jobs.get_runtime_job", return_value=runtimeJob):
-            self.assertEqual(
-                self.client.get("/api/jobs/job_projection").status_code, 404
-            )
+        diagnose.assert_called_once_with(model)
 
 
 class WorkspaceAssetFixture:
@@ -7030,10 +4181,7 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
         )
         self.assertEqual(len(create_agent_run_authorization(agent_run).payload["assetRefs"]), 1)
 
-    @patch("app_core.http.workspaces.schedule_agent_run_lifecycle", return_value="inserted")
-    def test_new_session_first_message_atomically_creates_uploaded_asset_and_run(
-        self, schedule_agent_run_lifecycle
-    ):
+    def test_new_session_first_message_atomically_creates_uploaded_asset_and_run(self):
         self.client.force_login(self.member)
 
         response = self.client.post(
@@ -7075,7 +4223,7 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
                 sourceKind="upload",
             ).exists()
         )
-        schedule_agent_run_lifecycle.assert_called_once_with(agent_run)
+        self.assertEqual(agent_run.status, "queued")
 
         append_started(
             agent_run,
@@ -7126,8 +4274,7 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
         self.assertEqual(Session.objects.count(), session_count)
         self.assertEqual(AgentRun.objects.count(), agent_run_count)
 
-    @patch("app_core.http.workspaces.schedule_agent_run_lifecycle", return_value="inserted")
-    def test_message_freezes_supported_thinking_mode_and_rejects_unknown_value(self, _schedule):
+    def test_message_freezes_supported_thinking_mode_and_rejects_unknown_value(self):
         self.model.thinkingModes = ["low", "vendor-high"]
         self.model.thinkingMode = "vendor-high"
         self.model.save(update_fields=["thinkingModes", "thinkingMode"])
@@ -7212,10 +4359,7 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
         self.assertEqual(UserLibraryLink.objects.count(), before["libraryLinks"])
         self.assertEqual(SessionAssetLink.objects.count(), before["assetLinks"])
 
-    @patch("app_core.http.workspaces.schedule_agent_run_lifecycle", return_value="inserted")
-    def test_agent_run_start_defers_tampered_attachment_validation_until_read(
-        self, schedule_agent_run_lifecycle
-    ):
+    def test_agent_run_start_defers_tampered_attachment_validation_until_read(self):
         self.prepare_allowed_source_input(b"expected")
         with default_storage.open(self.allowedObject.storageKey, "wb") as output:
             output.write(b"tampered")
@@ -7229,12 +4373,9 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
 
         self.assertEqual(response.status_code, 202)
         self.assertTrue(AgentRun.objects.exists())
-        schedule_agent_run_lifecycle.assert_called_once()
+        self.assertEqual(AgentRun.objects.get().status, "queued")
 
-    @patch("app_core.http.workspaces.schedule_agent_run_lifecycle", return_value="inserted")
-    def test_message_attachment_identity_is_frozen_before_delayed_first_resolve(
-        self, _scheduleRunLifecycle
-    ):
+    def test_message_attachment_identity_is_frozen_before_delayed_first_resolve(self):
         original = b"original"
         replacement = b"replacement"
         link = self.prepare_allowed_source_input(original)
@@ -7273,21 +4414,8 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
             ]
         )
 
-        resolved = self.client.post(
-            "/internal/agent-runs/resolve-input",
-            data=json.dumps(
-                {
-                    "schema": "runtime.deferred_input.resolve.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": agent_run.authorization.digest,
-                    "inputRef": link.id,
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(resolved.status_code, 409)
-        self.assertEqual(resolved.json(), {"error": "stale_generation"})
+        with self.assertRaisesRegex(DeferredInputResolutionError, "stale_generation"):
+            resolve_deferred_input(agent_run, link.id, agent_run.authorization.digest)
 
     def test_session_upload_rejects_oversize_before_storage(self):
         self.client.force_login(self.member)
@@ -7328,7 +4456,7 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
         self.assertEqual(response.json(), {"error": "attachment_too_large"})
         self.assertFalse(SessionAssetLink.objects.filter(session=self.session).exists())
 
-    def test_authorized_input_read_uses_bound_async_storage_stream(self):
+    def test_authorized_input_read_checks_bound_storage_bytes(self):
         content = b"authorized source bytes"
         link = self.prepare_allowed_source_input(content)
         agent_run = AgentRun.objects.create(
@@ -7339,92 +4467,21 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
             prompt="stream input",
         )
         authorization = create_agent_run_authorization(agent_run)
-        resolved = self.client.post(
-            "/internal/agent-runs/resolve-input",
-            data=json.dumps(
-                {
-                    "schema": "runtime.deferred_input.resolve.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "inputRef": link.id,
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        ).json()["resolvedInput"]
-
-        response = self.client.post(
-            "/internal/agent-runs/read-input",
-            data=json.dumps(
-                {
-                    "schema": "runtime.deferred_input.read.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "inputRef": link.id,
-                    "sourceVersion": resolved["sourceVersion"],
-                    "sha256": resolved["sha256"],
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.is_async)
-        self.assertEqual(response["Content-Length"], str(len(content)))
-        self.assertEqual(response["X-Content-Sha256"], resolved["sha256"])
-        self.assertEqual(response["X-Source-Version"], resolved["sourceVersion"])
-        self.assertEqual(streaming_response_bytes(response), content)
-
-        descriptor = {
-            name: resolved[name]
-            for name in [
-                "inputRef",
-                "virtualPath",
-                "sizeBytes",
-                "sha256",
-                "sourceVersion",
-            ]
-        }
-        validation = self.client.post(
-            "/internal/agent-runs/validate-inputs",
-            data=json.dumps(
-                {
-                    "schema": "runtime.projected_input.validate.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "inputs": [descriptor],
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(validation.status_code, 200)
-        self.assertEqual(
-            validation.json(),
-            {
-                "schema": "runtime.projected_input.validate.v1",
-                "inputs": [{"inputRef": link.id, "state": "active"}],
-            },
-        )
-        descriptor["sizeBytes"] = 64 * 1024 * 1024 + 1
-        invalid = self.client.post(
-            "/internal/agent-runs/validate-inputs",
-            data=json.dumps(
-                {
-                    "schema": "runtime.projected_input.validate.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "inputs": [descriptor],
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(invalid.status_code, 400)
-        self.assertEqual(
-            invalid.json(), {"error": "projected_input_validation_invalid"}
-        )
+        resolved, source = resolved_input_storage(agent_run, link.pk, authorization.digest)
+        self.assertEqual(resolved["inputRef"], link.pk)
+        self.assertEqual(resolved["sha256"], self.allowedObject.sha256)
+        self.assertEqual(resolved["sizeBytes"], len(content))
+        self.assertEqual(resolved["sourceVersion"], str(self.allowedObject.contentGeneration))
+        with verified_copy(source, resolved["sizeBytes"], resolved["sha256"]) as checked:
+            self.assertEqual(checked.read(), content)
+        with self.assertRaisesRegex(DeferredInputBindingError, "digest mismatch"):
+            resolved_input_storage(agent_run, link.pk, "sha256:" + "0" * 64)
+        with self.assertRaisesRegex(DeferredInputResolutionError, "stale_generation"):
+            verified_copy(source, len(content) - 1, resolved["sha256"])
+        with default_storage.open(self.allowedObject.storageKey, "wb") as output:
+            output.write(b"!" * len(content))
+        with self.assertRaisesRegex(DeferredInputResolutionError, "stale_generation"):
+            verified_copy(source, resolved["sizeBytes"], resolved["sha256"])
 
     def test_agent_run_allocates_flat_stable_virtual_paths_with_collision_suffixes(self):
         links = []
@@ -7570,38 +4627,8 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
         with self.assertRaisesRegex(DeferredInputResolutionError, "asset_removed"):
             resolve_deferred_input(agent_run, link.id, authorization.digest)
 
-        validation = self.client.post(
-            "/internal/agent-runs/validate-inputs",
-            data=json.dumps(
-                {
-                    "schema": "runtime.projected_input.validate.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "inputs": [
-                        {
-                            name: resolved_input[name]
-                            for name in [
-                                "inputRef",
-                                "virtualPath",
-                                "sizeBytes",
-                                "sha256",
-                                "sourceVersion",
-                            ]
-                        }
-                    ],
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(validation.status_code, 200)
-        self.assertEqual(
-            validation.json(),
-            {
-                "schema": "runtime.projected_input.validate.v1",
-                "inputs": [{"inputRef": link.id, "state": "asset_removed"}],
-            },
-        )
+        with self.assertRaisesRegex(DeferredInputResolutionError, "asset_removed"):
+            resolved_input_storage(agent_run, link.pk, authorization.digest)
 
     def test_source_delete_preserves_frozen_history_and_reports_source_deleted(self):
         link = self.prepare_allowed_source_input(b"source history")
@@ -7645,39 +4672,8 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
         with self.assertRaisesRegex(DeferredInputResolutionError, "source_deleted"):
             resolve_deferred_input(agent_run, link.id, authorization.digest)
 
-        validation = self.client.post(
-            "/internal/agent-runs/validate-inputs",
-            data=json.dumps(
-                {
-                    "schema": "runtime.projected_input.validate.v1",
-                    "agentRunId": agent_run.id,
-                    "authorizationDigest": authorization.digest,
-                    "inputs": [
-                        {
-                            name: resolved_input[name]
-                            for name in [
-                                "inputRef",
-                                "virtualPath",
-                                "sizeBytes",
-                                "sha256",
-                                "sourceVersion",
-                            ]
-                        }
-                    ],
-                }
-            ),
-            content_type="application/json",
-            HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
-        )
-        self.assertEqual(validation.status_code, 200)
-        self.assertEqual(
-            validation.json(),
-            {
-                "schema": "runtime.projected_input.validate.v1",
-                "inputs": [{"inputRef": link.id, "state": "source_deleted"}],
-            },
-        )
-
+        with self.assertRaisesRegex(DeferredInputResolutionError, "source_deleted"):
+            resolved_input_storage(agent_run, link.pk, authorization.digest)
         self.client.force_login(self.member)
         download = self.client.get(
             f"/api/source-objects/{self.allowedObject.id}/download"
@@ -7991,46 +4987,39 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
             with self.assertRaisesRegex(ValueError, "unsupported Source.status"):
                 self.source.save()
 
-    def test_platform_mcp_scoped_credentials_and_current_source_revocation(self):
-        from asgiref.sync import async_to_sync
-        from .test_platform_mcp import call_material_tool, processing_specification
+    def test_signed_material_access_and_current_source_revocation(self):
+        from .material_test_support import execute_tool, processing_specification
 
         link = self.prepare_allowed_source_input()
         run = AgentRun.objects.create(workspace=self.workspace, session=self.session, user=self.member, modelConfig=self.model, prompt="read")
         authorization = create_agent_run_authorization(run)
         specification = processing_specification()
-        body = {"schema": "workspace.mcp.credential.issue.v1", "agentRunId": run.id, "authorizationDigest": authorization.digest, "processingSpecification": specification, "specDigest": processing_spec_digest(specification)}
-        for headers in ({}, {"HTTP_X_INTERNAL_TOKEN": settings.INTERNAL_API_TOKEN, "HTTP_ORIGIN": "http://localhost"}):
-            rejected = self.client.post("/internal/mcp/credential", data=json.dumps(body), content_type="application/json", **headers)
-            self.assertEqual(rejected.status_code, 401)
-        headers = {"HTTP_X_INTERNAL_TOKEN": settings.INTERNAL_API_TOKEN}
-        invalid = self.client.post("/internal/mcp/credential", data=json.dumps({**body, "inputRefs": [link.id]}), content_type="application/json", **headers)
-        self.assertEqual(invalid.status_code, 400)
-        response = self.client.post("/internal/mcp/credential", data=json.dumps(body), content_type="application/json", **headers)
-        self.assertEqual(response.status_code, 200, response.content)
-        self.assertEqual(response["Cache-Control"], "no-store")
-        token = response.json()["accessToken"]
-        listed = async_to_sync(call_material_tool)(token, "list_materials", {})
-        self.assertEqual(listed.status_code, 200, listed.text)
-        self.assertEqual([item["inputRef"] for item in listed.json()["result"]["structuredContent"]["items"]], [link.id])
-        pending = async_to_sync(call_material_tool)(token, "read_material", {"input_ref": link.id})
-        self.assertEqual(pending.json()["result"]["structuredContent"]["disposition"], "pending")
-        denied = async_to_sync(call_material_tool)(token, "read_material", {"input_ref": "foreign"})
-        self.assertTrue(denied.json()["result"]["isError"])
-        self.assertEqual(denied.json()["result"]["content"][0]["text"], "knowledge_input_not_authorized")
+        from .material_access import MaterialAccessContext
+        from .material_access import authorize_context
+
+        with self.assertRaises(KnowledgeError):
+            authorize_context(MaterialAccessContext(run.pk, "sha256:" + "0" * 64,
+                                                   specification, processing_spec_digest(specification)))
+        context = MaterialAccessContext(run.pk, authorization.digest, specification, processing_spec_digest(specification))
+        listed = execute_tool(context, "list_materials", {})
+        self.assertEqual([item["inputRef"] for item in listed["items"]], [link.id])
+        pending = execute_tool(context, "read_material", {"input_ref": link.id})
+        self.assertEqual(pending["disposition"], "pending")
+        with self.assertRaisesRegex(KnowledgeError, "knowledge_input_not_authorized"):
+            execute_tool(context, "read_material", {"input_ref": "foreign"})
         SourceGrant.objects.filter(source=self.source).delete()
-        revoked = async_to_sync(call_material_tool)(token, "list_materials", {})
-        self.assertTrue(revoked.json()["result"]["isError"])
+        with self.assertRaises(KnowledgeError):
+            execute_tool(context, "list_materials", {})
         self.member_membership.delete()
-        revoked = async_to_sync(call_material_tool)(token, "list_materials", {})
-        self.assertEqual(revoked.status_code, 401)
+        with self.assertRaisesRegex(KnowledgeError, "knowledge_authorization_mismatch"):
+            execute_tool(context, "list_materials", {})
 
     def test_platform_task_survives_waiter_cancel_and_revocation_but_not_source_loss(self):
         from .material_access import MaterialAccessContext, bind_inputs
         from .material_operations import create_operations, operation_result
         from .material_task_source import admit_task, resolve_task_source
-        from .platform_mcp_auth import authorize_context
-        from .test_platform_mcp import processing_specification
+        from .material_access import authorize_context
+        from .material_test_support import processing_specification
 
         link = self.prepare_allowed_source_input()
         spec = processing_specification()
@@ -8065,8 +5054,8 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
     def test_platform_task_resolves_published_artifact_but_rejects_tombstone(self):
         from .material_access import MaterialAccessContext
         from .material_task_source import admit_task, resolve_task_source
-        from .platform_mcp_auth import authorize_context
-        from .test_platform_mcp import processing_specification
+        from .material_access import authorize_context
+        from .material_test_support import processing_specification
 
         producer = AgentRun.objects.create(workspace=self.workspace, session=self.session, user=self.member, modelConfig=self.model, prompt="produce")
         create_agent_run_authorization(producer)
@@ -8125,69 +5114,62 @@ class WorkspaceAssetAcceptanceTests(WorkspaceAssetFixture, TestCase):
             self.assertEqual(stored.read(), b"independent local object")
 
     def test_material_operations_are_durable_scoped_and_cancel_only_one_waiter(self):
-        from asgiref.sync import async_to_sync
         from .material_access import MaterialAccessContext
         from .material_leases import claim
         from .models import MaterialOperation, MaterialProcessingTask
-        from .platform_mcp_auth import issue_credential
-        from .test_platform_mcp import call_material_tool, processing_specification
+        from .material_test_support import execute_tool, processing_specification
 
         link = self.prepare_allowed_source_input()
-        tokens = []
+        contexts = []
         for _ in range(2):
             run = AgentRun.objects.create(workspace=self.workspace, session=self.session, user=self.member, modelConfig=self.model, prompt="read")
             authorization = create_agent_run_authorization(run)
             specification = processing_specification()
-            tokens.append(issue_credential(MaterialAccessContext(run.id, authorization.digest, specification, processing_spec_digest(specification)))["accessToken"])
-        def call(token, name, args):
-            response = async_to_sync(call_material_tool)(token, name, args)
-            self.assertEqual(response.status_code, 200, response.text)
-            return response.json()["result"]
-        first = call(tokens[0], "read_material", {"input_ref": link.id})["structuredContent"]["operations"][0]
-        replay = call(tokens[0], "read_material", {"input_ref": link.id})["structuredContent"]["operations"][0]
-        second = call(tokens[1], "read_material", {"input_ref": link.id})["structuredContent"]["operations"][0]
+            contexts.append(MaterialAccessContext(run.id, authorization.digest, specification, processing_spec_digest(specification)))
+        first = execute_tool(contexts[0], "read_material", {"input_ref": link.id})["operations"][0]
+        replay = execute_tool(contexts[0], "read_material", {"input_ref": link.id})["operations"][0]
+        second = execute_tool(contexts[1], "read_material", {"input_ref": link.id})["operations"][0]
         self.assertEqual(first, replay)
         self.assertNotEqual(first["operationId"], second["operationId"])
         self.assertEqual(MaterialProcessingTask.objects.count(), 1)
         self.assertEqual(MaterialOperation.objects.count(), 2)
-        self.assertTrue(call(tokens[1], "get_operation", {"operation_id": first["operationId"]})["isError"])
+        with self.assertRaisesRegex(KnowledgeError, "material_operation_not_found"):
+            execute_tool(contexts[1], "get_operation", {"operation_id": first["operationId"]})
         for _ in range(2):
-            self.assertEqual(call(tokens[0], "cancel_operation", {"operation_id": first["operationId"]})["structuredContent"]["status"], "cancelled")
+            self.assertEqual(execute_tool(contexts[0], "cancel_operation", {"operation_id": first["operationId"]})["status"], "cancelled")
         task = MaterialProcessingTask.objects.get()
         self.assertEqual(set(task.payload), {"schema", "inputIdentity", "specDigest", "sizeBytes"})
         self.assertEqual(task.executionBackend, "platform")
         self.assertIsNotNone(claim(task.pk, "acceptance-worker", 300))
-        self.assertEqual(call(tokens[1], "get_operation", {"operation_id": second["operationId"]})["structuredContent"]["status"], "running")
-        self.assertEqual(call(tokens[0], "get_operation", {"operation_id": first["operationId"]})["structuredContent"]["status"], "cancelled")
+        self.assertEqual(execute_tool(contexts[1], "get_operation", {"operation_id": second["operationId"]})["status"], "running")
+        self.assertEqual(execute_tool(contexts[0], "get_operation", {"operation_id": first["operationId"]})["status"], "cancelled")
         MaterialProcessingTask.objects.filter(pk=task.pk).update(status="failed", errorCode="processor_failed")
-        self.assertEqual(call(tokens[1], "get_operation", {"operation_id": second["operationId"]})["structuredContent"]["status"], "failed")
+        self.assertEqual(execute_tool(contexts[1], "get_operation", {"operation_id": second["operationId"]})["status"], "failed")
 
-    def test_platform_mcp_empty_scope_still_verifies_signature_and_run_binding(self):
+    def test_empty_material_scope_still_verifies_signature_and_run_binding(self):
         from .material_access import MaterialAccessContext
-        from .platform_mcp_auth import CredentialRejected, issue_credential, verify_credential
-        from .test_platform_mcp import processing_specification
+        from .material_access import authorize_context
+        from .material_test_support import processing_specification
 
         run = AgentRun.objects.create(workspace=self.workspace, session=self.session, user=self.member, modelConfig=self.model, prompt="read")
         authorization = create_agent_run_authorization(run)
         specification = processing_specification()
         context = MaterialAccessContext(run.id, authorization.digest, specification, processing_spec_digest(specification))
-        token = issue_credential(context)["accessToken"]
-        self.assertEqual(verify_credential(token), context)
+        self.assertEqual(authorize_context(context).agent_run, run)
         original_signature = authorization.signature
         type(authorization).objects.filter(pk=authorization.pk).update(signature="invalid")
-        with self.assertRaises(CredentialRejected):
-            verify_credential(token)
+        with self.assertRaises(KnowledgeError):
+            authorize_context(context)
         type(authorization).objects.filter(pk=authorization.pk).update(signature=original_signature)
         # Inject inconsistent persisted state to exercise defense in depth.
         AgentRun.objects.filter(pk=run.pk).update(user=self.admin)
-        with self.assertRaises(CredentialRejected):
-            verify_credential(token)
+        with self.assertRaises(KnowledgeError):
+            authorize_context(context)
 
 
 class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase):
     serialized_rollback = True
 
-    # The MCP search worker uses a separate connection and must see committed fixtures.
     def test_platform_commit_read_and_search_use_one_derived_representation(self):
         link = self.prepare_allowed_source_input(b"policy source")
         agent_run = AgentRun.objects.create(
@@ -8321,18 +5303,15 @@ class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase
             "kind": "textSpan", "startByte": startByte, "endByte": endByte,
             "startLine": 5, "endLine": 9, "pageStart": 1, "pageEnd": 2,
         })
-        # The real MCP transport must produce exactly the shared service evidence.
-        from asgiref.sync import async_to_sync
         from .material_access import MaterialAccessContext
-        from .platform_mcp_auth import issue_credential
-        from .test_platform_mcp import call_material_tool
-        token = issue_credential(MaterialAccessContext(agent_run.id, authorization.digest, specification, specDigest))["accessToken"]
-        mcp_read = async_to_sync(call_material_tool)(token, "read_material", {"input_ref": link.id, "start_line": 1, "max_lines": 20})
-        item, = mcp_read.json()["result"]["structuredContent"]["items"]
+        from .material_test_support import execute_tool
+        context = MaterialAccessContext(agent_run.id, authorization.digest, specification, specDigest)
+        recorded_read = execute_tool(context, "read_material", {"input_ref": link.id, "start_line": 1, "max_lines": 20})
+        item, = recorded_read["items"]
         for key in ("content", "representationId", "locator", "evidenceSha256", "citationAllowed"):
             self.assertEqual(item[key], ready["items"][0][key])
-        mcp_search = async_to_sync(call_material_tool)(token, "search_materials", {"query": "policy", "limit": 8})
-        self.assertEqual(mcp_search.json()["result"]["structuredContent"]["hits"], searched["hits"])
+        recorded_search = execute_tool(context, "search_materials", {"query": "policy", "limit": 8})
+        self.assertEqual(recorded_search["hits"], searched["hits"])
         self.assertEqual(
             hit["evidenceSha256"],
             f"sha256:{hashlib.sha256(hit['content'].encode()).hexdigest()}",
@@ -8371,7 +5350,7 @@ class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase
         )
         self.assertEqual(streaming_response_bytes(derivedPreview), canonical)
 
-        # Real authorization, ASGI MCP, durable evidence, Session success, then preview.
+        # Real authorization, recorded tool call, durable evidence, Session success, then preview.
         from .material_receipts import PROVIDER_ID, MaterialEvidenceReceipt
         call_arguments = {"query": "policy", "limit": 8}
         append_session_records(agent_run, [session_record(agent_run, 1, "tool_call", {
@@ -8379,10 +5358,7 @@ class WorkspaceMaterialTransportTests(WorkspaceAssetFixture, TransactionTestCase
             "normalizedInput": call_arguments, "toolContractDigest": "sha256:" + "f" * 64,
             "displayTarget": "policy",
         })])
-        bound_response = async_to_sync(call_material_tool)(token, "search_materials", call_arguments, call_id="material-call")
-        bound_result = bound_response.json()["result"]
-        self.assertFalse(bound_result.get("isError", False))
-        receipt_output = bound_result["structuredContent"]
+        receipt_output = execute_tool(context, "search_materials", call_arguments, call_id="material-call")
         self.assertEqual(MaterialEvidenceReceipt.objects.count(), 1)
         self.assertEqual(list(rebuild_agent_run_citation_projection(agent_run)), [])
         model_content = json.dumps(receipt_output)

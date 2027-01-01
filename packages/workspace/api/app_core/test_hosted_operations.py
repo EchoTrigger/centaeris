@@ -3,15 +3,15 @@ import threading
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.db import close_old_connections, connection
+from django.db import close_old_connections
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
-from app_core.models import AgentRun, HostedOperationReceipt, ModelConfig, Session, Workspace, WorkspaceMembership
+from app_core.models import AgentRun, ModelConfig, Session, Workspace, WorkspaceMembership
 
 
 PROFILE = {"schema": "runtime.execution_profile.v1",
@@ -28,12 +28,20 @@ class OperationFixture:
         self.client.force_login(self.user)
         self.create_url = f"/api/workspaces/{self.workspace.id}/sessions"
         self.submit_url = self.create_url + "/new/messages"
-        profile = patch("app_core.http.workspaces.request_execution_profile", return_value=PROFILE)
-        schedule = patch("app_core.http.workspaces.schedule_agent_run_lifecycle", return_value="inserted")
-        self.profile = profile.start()
-        self.schedule = schedule.start()
-        self.addCleanup(profile.stop)
-        self.addCleanup(schedule.stop)
+        from app_core.http.workspaces import _message_selection
+
+        # Race tests can change authorization after the preflight succeeds
+        # and before admission repeats selection under its transaction locks.
+        self.before_admission = Mock()
+
+        def select(request, *args):
+            result = _message_selection(request, *args)
+            if not getattr(request, "_preflight_observed", False):
+                request._preflight_observed = True
+                self.before_admission()
+            return result
+
+        self.enterContext(patch("app_core.http.workspaces._message_selection", new=select))
 
     def post(self, url=None, **changes):
         payload = {"operationId": "submit-1", "text": "hello",
@@ -80,7 +88,7 @@ class HostedOperationTests(OperationFixture, TestCase):
         self.assertTrue(RunMaterialScope.objects.get(agent_run_id=first.json()["agentRunId"]).personal_library)
         self.model.enabled = False
         self.model.save(update_fields=["enabled"])
-        self.profile.side_effect = RuntimeError("offline")
+        self.before_admission.side_effect = RuntimeError("offline")
         for status in ("completed", "failed", "cancelled"):
             with self.subTest(status=status):
                 AgentRun.objects.filter(id=first.json()["agentRunId"]).update(status=status)
@@ -91,7 +99,7 @@ class HostedOperationTests(OperationFixture, TestCase):
         self.assertNotIn("session", first.json())
         self.assertEqual(self.query().json(), first.json())
         self.assertEqual(AgentRun.objects.count(), 1)
-        self.schedule.assert_called_once()
+        self.assertEqual(AgentRun.objects.filter(allocation_state="neverAllocated").count(), 1)
 
     def test_conflicting_message_and_target_do_not_create_another_run(self):
         first = self.post()
@@ -170,14 +178,15 @@ class HostedOperationTests(OperationFixture, TestCase):
         retry = self.post(text="corrected request")
         self.assertEqual(retry.status_code, 202, retry.content)
 
-    def test_schedule_failure_preserves_accepted_identity(self):
-        self.schedule.side_effect = RuntimeError("scheduler unavailable")
+    def test_accepted_operation_is_claimed_once_without_external_scheduling(self):
+        from .workspace_run_lease import claim_workspace_run
+
         first = self.post()
         self.assertEqual(first.status_code, 202, first.content)
         self.assertEqual(self.post().json(), first.json())
         self.assertEqual(self.query().json(), first.json())
-        self.assertEqual(AgentRun.objects.get().transitionReason, "agent_run_lifecycle_schedule_pending")
-        self.schedule.assert_called_once()
+        self.assertEqual(claim_workspace_run().run_id, first.json()["agentRunId"])
+        self.assertIsNone(claim_workspace_run())
 
     def test_upload_identity_is_content_bound_without_repeated_storage(self):
         def upload(content):
@@ -191,7 +200,7 @@ class HostedOperationTests(OperationFixture, TestCase):
             changed = upload(b"BBB")
         self.assertEqual(second.json(), first.json())
         self.assertEqual(changed.status_code, 409, changed.content)
-        self.schedule.assert_called_once()
+        self.assertEqual(AgentRun.objects.filter(allocation_state="neverAllocated").count(), 1)
 
 
 class HostedOperationConcurrencyTests(OperationFixture, TransactionTestCase):
@@ -206,7 +215,7 @@ class HostedOperationConcurrencyTests(OperationFixture, TransactionTestCase):
             work_sessions.append(created.json()["sessionId"])
             client.force_login(self.user)
         barrier = threading.Barrier(2)
-        self.profile.side_effect = lambda: (barrier.wait(timeout=10), PROFILE)[1]
+        self.before_admission.side_effect = lambda: barrier.wait(timeout=10)
 
         def submit(index):
             close_old_connections()
@@ -220,19 +229,19 @@ class HostedOperationConcurrencyTests(OperationFixture, TransactionTestCase):
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(submit, range(2)))
-        self.profile.side_effect = None
+        self.before_admission.side_effect = None
         self.assertEqual([status for status, _ in results], [202, 202], results)
         self.assertEqual({body["sessionId"] for _, body in results}, set(work_sessions))
         self.assertEqual(len({body["agentRunId"] for _, body in results}), 2)
         self.assertEqual(AgentRun.objects.filter(session_id__in=work_sessions, status__in=("queued", "running")).count(), 2)
-        self.assertEqual(self.schedule.call_count, 2)
+        self.assertEqual(AgentRun.objects.filter(allocation_state="neverAllocated").count(), 2)
 
     def test_same_identity_with_competing_payloads_accepts_one_and_conflicts_the_other(self):
         clients = [Client(), Client()]
         for client in clients:
             client.force_login(self.user)
         barrier = threading.Barrier(2)
-        self.profile.side_effect = lambda: (barrier.wait(timeout=10), PROFILE)[1]
+        self.before_admission.side_effect = lambda: barrier.wait(timeout=10)
 
         def submit(index):
             close_old_connections()
@@ -250,14 +259,14 @@ class HostedOperationConcurrencyTests(OperationFixture, TransactionTestCase):
         self.assertEqual(next(body for status, body in results if status == 409), {"error": "operation_conflict"})
         self.assertEqual(Session.objects.count(), 1)
         self.assertEqual(AgentRun.objects.count(), 1)
-        self.schedule.assert_called_once()
+        self.assertEqual(AgentRun.objects.filter(allocation_state="neverAllocated").count(), 1)
 
     def test_simultaneous_submissions_create_one_run_and_schedule_once(self):
         clients = [Client(), Client()]
         for client in clients:
             client.force_login(self.user)
         barrier = threading.Barrier(2)
-        self.profile.side_effect = lambda: (barrier.wait(timeout=10), PROFILE)[1]
+        self.before_admission.side_effect = lambda: barrier.wait(timeout=10)
         payload = json.dumps({"operationId": "race-1", "text": "hello",
                               "modelConfigRef": self.model.id})
         def submit(client):
@@ -273,7 +282,7 @@ class HostedOperationConcurrencyTests(OperationFixture, TransactionTestCase):
         self.assertEqual(results[0][1], results[1][1])
         self.assertEqual(Session.objects.count(), 1)
         self.assertEqual(AgentRun.objects.count(), 1)
-        self.schedule.assert_called_once()
+        self.assertEqual(AgentRun.objects.filter(allocation_state="neverAllocated").count(), 1)
 
     def test_concurrent_upload_replay_cleans_losing_upload_storage(self):
         from app_core.http.library import _store_upload_batch
@@ -282,7 +291,7 @@ class HostedOperationConcurrencyTests(OperationFixture, TransactionTestCase):
         for client in clients:
             client.force_login(self.user)
         barrier = threading.Barrier(2)
-        self.profile.side_effect = lambda: (barrier.wait(timeout=10), PROFILE)[1]
+        self.before_admission.side_effect = lambda: barrier.wait(timeout=10)
         def submit(client):
             close_old_connections()
             try:
@@ -303,4 +312,4 @@ class HostedOperationConcurrencyTests(OperationFixture, TransactionTestCase):
         self.assertEqual(results[0][1], results[1][1])
         self.assertEqual(AgentRun.objects.count(), 1)
         self.assertEqual(store.call_count, 2)
-        self.schedule.assert_called_once()
+        self.assertEqual(AgentRun.objects.filter(allocation_state="neverAllocated").count(), 1)

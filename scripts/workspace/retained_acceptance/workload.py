@@ -44,14 +44,6 @@ def instructions_facts(lines, expected_digest):
     return {'observations':len(observations),'distinctCommandIndices':1000,'fixtureSha256':expected_digest}
 
 
-def read_observation_rows(cursor, session_id, last_sequence):
-    cursor.execute(
-        "SELECT sequence,payload::text FROM public.app_core_sessionevent "
-        "WHERE session_id=%s AND sequence<=%s AND payload->>'type' IN ('model_request_started','compaction') "
-        "ORDER BY sequence LIMIT 15001", [session_id,last_sequence])
-    return cursor.fetchall()
-
-
 def observation_views(rows, decode):
     import hashlib,json
     if len(rows)>15000 or sum(len(raw.encode()) for _,raw in rows)>64*1024*1024:

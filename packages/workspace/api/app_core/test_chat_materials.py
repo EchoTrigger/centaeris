@@ -13,7 +13,7 @@ from .models import (
     WorkspaceGroup, WorkspaceMembership,
 )
 from .session_event import citation_snapshot
-from .test_platform_mcp import processing_specification
+from .material_test_support import processing_specification
 from .test_quota_dispatch import create_model
 from .test_shared_material_retrieval import SharedMaterialFixture
 from .test_workspace_run_lease import WebRunFixture
@@ -47,8 +47,7 @@ class ChatMaterialFixture(SharedMaterialFixture, WebRunFixture):
         start = self.dispatch.start(True)
         self.assertIn("Policies", start["messages"][-2]["content"])
         self.assertNotIn("Unselected", str(start))
-        self.profile.assert_not_called()
-        self.schedule.assert_not_called()
+        self.assertEqual(self.run_record.allocation_state, "neverAllocated")
 
     def intent(self, name="search_materials", call_id="search", **args):
         args = args or {"query": "Travel", "scope": "shared"}
@@ -61,7 +60,7 @@ class ChatMaterialFixture(SharedMaterialFixture, WebRunFixture):
         return {"op": "beginTool", "name": name, "callId": call_id, "arguments": args}
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker", MATERIAL_BM25_ENABLED=True)
+@override_settings(MATERIAL_BM25_ENABLED=True)
 class ChatMaterialTests(ChatMaterialFixture, TransactionTestCase):
     serialized_rollback = True
 
@@ -115,6 +114,42 @@ class ChatMaterialTests(ChatMaterialFixture, TransactionTestCase):
             self.assertIn({"role": "assistant", "content": "safe followup"}, messages)
             self.assertNotIn("543", str(messages))
             later.finish(False)
+
+    def test_summary_cannot_cross_material_revocation_or_the_new_history_boundary(self):
+        self.dispatch.receive(self.intent())
+        self.answer(self.dispatch, "Travel limit is 543.")
+        url = f"{self.create_url}/{self.run_record.session_id}/messages"
+
+        def follow(prompt, source_ids):
+            response = self.post(url, operationId=prompt, text=prompt, sourceIds=source_ids)
+            self.assertEqual(response.status_code, 202, response.content)
+            return ChatDispatch(claim_workspace_run(response.json()["agentRunId"]))
+
+        current = follow("compact", [self.source.pk])
+        self.assertEqual(current.start(True)["context"]["turnEnds"], [2])
+        current.receive({"op": "reserve", "fingerprint": "c" * 64, "summaryThrough": 2})
+        current.receive({
+            "op": "settle", "status": "success", "error": "", "usage": {"total_tokens": 17},
+            "response": {"output": [{"type": "message", "role": "assistant",
+                                     "content": [{"type": "output_text", "text": "private 543"}]}]},
+        })
+        self.grant.delete()
+        with self.assertRaises(KnowledgeError):
+            current.reserve("d" * 64)
+        AgentRun.objects.filter(pk=current.lease.run_id).update(lease_expires_at=timezone.now())
+        takeover = ChatDispatch(claim_workspace_run(current.lease.run_id))
+        with self.assertRaises(ValueError):
+            takeover.start(True)
+        takeover.finish(False)
+        safe = follow("fresh", [])
+        request = safe.start(True)
+        self.assertEqual(request["messages"], [{"role": "user", "content": "fresh"}])
+        self.assertEqual(request["context"], {"window": self.model.contextTokens, "turnEnds": []})
+        self.answer(safe, "safe")
+        self.grant_source(self.source)
+        later = follow("restored", [self.source.pk]).start(True)
+        self.assertEqual(later["context"], {"window": self.model.contextTokens, "turnEnds": [2]})
+        self.assertNotIn("543", str(later["messages"]))
 
     def test_snapshot_survives_interruption_before_tool_result(self):
         intent = self.intent()

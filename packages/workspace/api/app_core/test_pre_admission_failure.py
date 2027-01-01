@@ -7,13 +7,12 @@ from django.utils import timezone
 
 from .models import AgentRun, SessionEvent, Workspace
 from .session_event import committed_session_terminal_state, project_committed_agent_run
-from . import test_retained_lifecycle as lifecycle
+from .environment_lifecycle import acquire_environment_cleanup_controller, project_run_for_environment_cleanup
 from .test_execution_publication_fencing import ExecutionPublicationFixture
 
 
 class PreAdmissionFailureTests(ExecutionPublicationFixture, TransactionTestCase):
     serialized_rollback = True
-    post = lifecycle.RetainedLifecycleTests.post
 
     def setUp(self):
         super().setUp()
@@ -45,10 +44,11 @@ class PreAdmissionFailureTests(ExecutionPublicationFixture, TransactionTestCase)
     def test_receipt_projects_failure_without_model_history_and_resolves_cleanup(self):
         self.receipt()
         self.assertEqual(committed_session_terminal_state(self.run), 'failed')
-        result = self.post()
-        self.assertEqual(result.status_code, 200, result.content)
-        self.assertEqual(result.json()['terminalState'], 'failed')
-        self.assertEqual(result.json()['agentRunCleanup']['environmentAuthorization']['payload']['controllerPurpose'], 'cleanup')
+        projected = project_run_for_environment_cleanup(self.run.pk, self.owner, project_committed_agent_run)
+        self.assertEqual(projected.status, 'failed')
+        grant = acquire_environment_cleanup_controller(self.run.pk, self.owner)
+        self.assertEqual(grant["controllerPurpose"], "cleanup")
+        self.assertEqual(grant["controllerId"], self.run.pk)
         self.run.refresh_from_db()
         self.assertEqual(self.run.status, 'failed')
         self.assertIsNone(self.run.startedAt)
@@ -65,9 +65,10 @@ class PreAdmissionFailureTests(ExecutionPublicationFixture, TransactionTestCase)
     def test_status_only_is_not_failure_evidence(self):
         AgentRun.objects.filter(pk=self.run.pk).update(status='failed')
         self.assertIsNone(committed_session_terminal_state(self.run))
-        response = self.post()
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.json()['error'], 'agent_run_semantic_terminal_missing')
+        projected = project_committed_agent_run(self.run)
+        self.assertIsNone(projected.completedAt)
+        self.assertIsNone(committed_session_terminal_state(projected))
+        self.assertFalse(SessionEvent.objects.filter(agent_run=self.run).exists())
 
     def test_receipt_provenance_survives_lease_replacement(self):
         self.receipt()

@@ -8,13 +8,14 @@ from django.conf import settings
 from django.core import signing
 from django.db import DatabaseError, transaction
 from django.http import HttpResponse, JsonResponse
-from django.db.models import Max
+from django.db.models import F, Max
 from django.utils import timezone
 from ninja import Router, Status
 from ninja.responses import codes_4xx
 from pydantic import Field, ValidationError, field_validator, model_validator
 
 from app_core.assets import captured_input_fields, DeferredInputResolutionError
+from app_core.chat_children import child_attempts
 from app_core.feature_access import feature_allowed
 from app_core.material_receipts import CITABLE_TOOLS
 from app_core.supplement_inputs import capture_supplement_inputs, validate_attachment_only_images
@@ -31,14 +32,13 @@ from app_core.hosted_operations import (
 from app_core.models import (
     Session,
     SessionProject,
-    ModelConfig,
     SessionAssetLink,
     SessionEvent,
     AgentRun,
     McpBearerCredential,
+    ModelRunLog,
     Workspace,
     WorkspacePluginEnablement,
-    validate_thinking_mode,
 )
 from app_core.plugin_catalog import (
     activation_digest,
@@ -54,24 +54,13 @@ from app_core.workspace_transcript import read_transcript_content, read_transcri
 from app_core.session_model_settings import session_selection, SessionModelSettingsError
 from app_core.session_outputs import published_artifact_fields, published_artifacts, session_output_page
 from app_core.shared_source_scope import can_select_shared_sources
-from app_core.session_deletion import purge_session_runtime, purge_worker_session_locked, record_session_purge_intent
+from app_core.session_deletion import purge_worker_session_locked, record_session_purge_intent
 from app_core.agent_run_stream import encode_stream_cursor
 from app_core.presentation_activity import pending_agent_run_supplements
-from app_core.runtime_client import (
-    TranscriptRuntimeError,
-    request_agent_run_cancellation,
-    request_agent_run_supplement,
-    request_agent_run_question_response,
-    request_workspace_skill_catalog,
-    request_workspace_skill_detail,
-    request_workspace_hook_catalog,
-    request_workspace_mcp_catalog,
-    request_execution_profile,
-    request_transcript_page,
-    request_transcript_patches,
-    request_transcript_content,
-    schedule_agent_run_lifecycle,
-)
+from app_core.plugin_inspection import request_workspace_hook_catalog
+from app_core.workspace_skills import request_workspace_skill_catalog, request_workspace_skill_detail
+from app_core.transcript_validation import TranscriptRuntimeError
+from app_core.chat_inputs import respond, supplement
 from app_core.session_event import (
     committed_session_terminal_state,
     project_committed_agent_run,
@@ -92,6 +81,7 @@ from .response_schema import (
     SessionEnvelope,
     SessionProjectEnvelope,
     SessionProjectsEnvelope,
+    ContextUsageResponse,
     SessionContextUsageEnvelope,
     SessionOutputsEnvelope,
     TranscriptContentRangeResponse,
@@ -121,7 +111,6 @@ from .library import (
 from .schema import ErrorResponse, SourceId, StrictSchema
 from .security import session_auth, usage_auth
 from .serialization import (
-    serialize_model,
     serialize_session,
     serialize_session_project,
     serialize_workspace,
@@ -134,7 +123,6 @@ logger = logging.getLogger(__name__)
 router = Router(tags=["workspaces-sessions"], by_alias=True)
 TRANSCRIPT_PROJECTION_VERSION = "transcript.projection.v1"
 TRANSCRIPT_CONTENT_RANGE_BYTES = 64 * 1024
-CONTEXT_COMPACTION_HEADROOM_TOKENS = 32_768
 
 
 class AgentSessionCreationError(Exception):
@@ -750,8 +738,10 @@ def delete_session(request, session_id: str):
         agent, session = _locked_owned_session(request.user, session_id)
         if session is None:
             return Status(404, {"error": "session_not_found"})
+        if session.purgedAt is not None:
+            return {"deleted": True}
         try:
-            record_session_purge_intent(session)
+            archive = record_session_purge_intent(session)
         except RuntimeError:
             return Status(503, {"error": "session_delete_purge_unavailable"})
         active_agent_runs = list(
@@ -761,36 +751,25 @@ def delete_session(request, session_id: str):
         )
         for agent_run in active_agent_runs:
             try:
-                if agent_run.allocation_state == "neverAllocated":
-                    cancel_workspace_run(agent_run)
-                    continue
-                cancellation = request_agent_run_cancellation(agent_run)
+                cancel_workspace_run(agent_run)
             except (RuntimeError, DatabaseError):
                 logger.exception(
                     "Session deletion could not stop AgentRun",
                     extra={"agentRunId": agent_run.id, "sessionId": session.id},
                 )
+                transaction.set_rollback(True)
                 return Status(503, {"error": "session_delete_cancel_unavailable"})
-            if cancellation["disposition"] == "terminal":
-                projected = project_committed_agent_run(
-                    agent_run, cancellation["terminalState"]
-                )
-                if projected.status in {"queued", "running"}:
-                    return Status(503, {"error": "session_delete_cancel_unavailable"})
-            else:
-                AgentRun.objects.filter(
-                    id=agent_run.id, status__in={"queued", "running"}
-                ).update(transitionReason="agent_run_cancel_requested")
         if session.agent_runs.filter(status__in={"queued", "running"}).exists():
+            transaction.set_rollback(True)
             return Status(503, {"error": "session_delete_cancel_pending"})
-        if purge_worker_session_locked(session):
-            return {"deleted": True}
-    # Runtime revalidates the owner/workspace and commits tree erasure and its
-    # tombstone atomically. Release the Session lock before crossing that boundary.
+        return _finish_delete(session, archive)
+
+
+def _finish_delete(session, archive):
     try:
-        purge_session_runtime(session)
-    except RuntimeError:
-        logger.exception("Failed to purge Runtime tree for session %s", session.id)
+        purge_worker_session_locked(session, archive)
+    except (DatabaseError, RuntimeError, ValueError):
+        transaction.set_rollback(True)
         return Status(503, {"error": "session_delete_purge_unavailable"})
     return {"deleted": True}
 
@@ -870,17 +849,10 @@ def permanently_delete_session(request, session_id: str):
         if session.purgedAt is not None:
             return Status(410, {"error": "session_purged"})
         try:
-            record_session_purge_intent(session)
+            archive = record_session_purge_intent(session)
         except RuntimeError:
             return Status(503, {"error": "session_delete_purge_unavailable"})
-        if purge_worker_session_locked(session):
-            return {"deleted": True}
-    try:
-        purge_session_runtime(session)
-    except RuntimeError:
-        logger.exception("Failed to purge Runtime tree for session %s", session.id)
-        return Status(503, {"error": "session_delete_purge_unavailable"})
-    return {"deleted": True}
+        return _finish_delete(session, archive)
 
 
 @router.get(
@@ -952,7 +924,7 @@ def session_transcript(request, session_id: str):
             return _transcript_json_response({"error": "transcript_page_cursor_invalid"}, status=400)
         body["anchorSequence"] = str(anchor_event["sequence"])
     try:
-        page = read_transcript_page(body, request_transcript_page)
+        page = read_transcript_page(body)
     except TranscriptRuntimeError as error:
         return _transcript_json_response(error.payload, status=409)
     except RuntimeError:
@@ -1009,7 +981,7 @@ def session_transcript_patches(request, session_id: str):
         "throughSourceHighWater": through,
     }
     try:
-        result = read_transcript_patches(body, request_transcript_patches)
+        result = read_transcript_patches(body)
     except TranscriptRuntimeError as error:
         return _transcript_json_response(error.payload, status=409)
     except RuntimeError:
@@ -1071,7 +1043,7 @@ def session_transcript_content(request, session_id: str):
                 "byteLength": byte_length_raw,
                 "offset": offset_raw,
                 "maxBytes": 64 * 1024,
-            }, request_transcript_content))
+            }))
         except TranscriptRuntimeError as error:
             return _transcript_json_response(error.payload, status=409)
         except RuntimeError:
@@ -1298,29 +1270,31 @@ def session_transcript_active_agent_run(request, session_id: str):
     auth=usage_auth("sessions:read"),
     response={200: SessionContextUsageEnvelope} | COMMON_ERROR_RESPONSES,
 )
-def session_context_usage(request, session_id: str):
+def session_context_usage(request, response: HttpResponse, session_id: str):
+    response["Cache-Control"] = "no-store"
     session = _session_for_update(request.user, session_id, lock=False)
     if session is None:
         return Status(404, {"error": "session_not_found"})
-    boundaries = (
-        SessionEvent.objects.filter(
-            session=session,
-            payload__type="model_request_started",
-        )
-        .select_related("agent_run__modelConfig")
-    )
-    event = boundaries.filter(payload__payload__purpose="main").order_by("-sequence").first()
-    latest_boundary = boundaries.order_by("-sequence").first()
-    try:
-        is_compacting = bool(
-            latest_boundary
-            and latest_boundary.payload["payload"]["purpose"] == "compaction"
-            and latest_boundary.agent_run.status == "running"
-        )
-        context_usage = None if event is None else _context_usage(event, is_compacting)
-    except (KeyError, TypeError, ValueError):
-        logger.exception("Session context usage is invalid", extra={"sessionId": session_id})
-        return Status(409, {"error": "session_context_usage_invalid"})
+    require_request_delegation(request, "sessions:read", session_id=session_id)
+    event = session.events.filter(payload__type="model_response").select_related("agent_run__session").only(
+        "workspace_id", "agent_run__workspace_id", "agent_run__user_id", "agent_run__session__purpose",
+        "agent_run__modelConfig_id", "agent_run__membership_ref", "agent_run__createdAt",
+    ).annotate(
+        wire_session=F("payload__sessionId"), wire_run=F("payload__agentRunId"),
+        attempt=F("payload__payload__attemptId"), window=F("payload__payload__maxContextTokens"),
+        breakdown=F("payload__payload__contextTokenBreakdown"),
+    ).order_by("-sequence").first()
+    context_usage = None
+    if event:
+        run = event.agent_run
+        if (run.session_id != session.pk or run.user_id != request.user.pk
+                or run.workspace_id != session.workspace_id or event.workspace_id != session.workspace_id
+                or not agent_run_membership_is_current(run)):
+            return Status(404, {"error": "session_not_found"})
+        try:
+            context_usage = _context_usage(event)
+        except (ValueError, ModelRunLog.DoesNotExist):
+            return Status(409, {"error": "session_context_usage_invalid"})
     return {
         "schema": "session.context_usage.v1",
         "sessionId": session.id,
@@ -1381,15 +1355,14 @@ def _message_selection(request, workspace, payload, grant):
 
 
 def _accept_session_message(request, membership, session, payload, prompt, attachment_refs,
-                            execution_profile, digest, *, grant):
+                            digest, *, grant):
     """Accept a message in the caller's transaction after authority/session locks."""
     workspace = membership.workspace
     model, thinking_mode, shared_source_ids = _message_selection(request, workspace, payload, grant)
     if not can_select_shared_sources(membership, shared_source_ids):
         raise AgentSessionCreationError(404, "source_not_found")
-    local_admission = settings.WORKSPACE_EXECUTOR == "worker"
     agent_run = AgentRun.objects.create(
-        allocation_state="neverAllocated" if local_admission else "legacy",
+        allocation_state="neverAllocated",
         workspace=workspace,
         session=session,
         user=request.user,
@@ -1406,7 +1379,7 @@ def _accept_session_message(request, membership, session, payload, prompt, attac
     create_agent_run_authorization(
         agent_run,
         message_asset_refs=attachment_refs,
-        image_digest=None if local_admission else execution_profile["imageDigest"],
+        image_digest=None,
         personal_library=True,
         shared_source_ids=shared_source_ids,
     )
@@ -1431,19 +1404,6 @@ def _accept_session_message(request, membership, session, payload, prompt, attac
         from app_core.session_titles import enqueue_session_title
         enqueue_session_title(session, agent_run)
     return agent_run, receipt
-
-
-def _schedule_accepted_agent_run(agent_run):
-    try:
-        schedule_agent_run_lifecycle(agent_run)
-    except Exception:
-        logger.exception(
-            "Workspace AgentRun lifecycle scheduling is pending reconciliation",
-            extra={"agentRunId": agent_run.id},
-        )
-        AgentRun.objects.filter(id=agent_run.id, status="queued").update(
-            transitionReason="agent_run_lifecycle_schedule_pending"
-        )
 
 
 MESSAGE_FORM_REQUIRED_FIELDS = ("operationId",)
@@ -1558,14 +1518,7 @@ def create_session_message(
         _message_selection(request, workspace, payload, grant)
     except AgentSessionCreationError as error:
         return Status(error.status, {"error": error.code})
-    execution_profile = None
-    if settings.WORKSPACE_EXECUTOR == "runtime":
-        try:
-            execution_profile = request_execution_profile()
-        except RuntimeError:
-            logger.exception("Runtime execution profile is unavailable")
-            return Status(503, {"error": "runtime_execution_profile_unavailable"})
-    elif grant is not None:
+    if grant is not None:
         return Status(403, {"error": "delegation_scope_forbidden"})
     stored = []
     if uploads:
@@ -1636,12 +1589,11 @@ def create_session_message(
                     return Status(404, {"error": "session_not_found"})
                 if session.purgeRequestedAt is not None:
                     return Status(409, {"error": "session_delete_pending"})
-                if settings.WORKSPACE_EXECUTOR == "worker":
-                    from app_core.workspace_run_lease import cancel_revoked_workspace_runs
-                    try:
-                        cancel_revoked_workspace_runs(session)
-                    except (RuntimeError, DatabaseError) as error:
-                        raise AgentSessionCreationError(503, "agent_run_cancel_unavailable") from error
+                from app_core.workspace_run_lease import cancel_revoked_workspace_runs
+                try:
+                    cancel_revoked_workspace_runs(session)
+                except (RuntimeError, DatabaseError) as error:
+                    raise AgentSessionCreationError(503, "agent_run_cancel_unavailable") from error
                 if session.agent_runs.filter(status__in={"queued", "running"}).exists():
                     return Status(409, {"error": "session_has_active_agent_run"})
                 # Cleanup publishes the final workspace under this same Session
@@ -1655,11 +1607,10 @@ def create_session_message(
                     return Status(409, {"error": "session_workspace_preservation_blocked"})
                 if pending_preservation.exists():
                     return Status(409, {"error": "session_workspace_preservation_pending"})
-                if settings.WORKSPACE_EXECUTOR == "worker":
-                    if payload.tail_action is not None:
-                        return Status(409, {"error": "chat_input_unsupported"})
-                    if not sealed_chat_history(session.pk):
-                        return Status(409, {"error": "chat_history_unsupported"})
+                if payload.tail_action is not None:
+                    return Status(409, {"error": "chat_input_unsupported"})
+                if not sealed_chat_history(session.pk):
+                    return Status(409, {"error": "chat_history_unsupported"})
                 linked_attachment_refs = set(
                     session.assetLinks.filter(id__in=attachment_refs).values_list(
                         "id",
@@ -1670,7 +1621,7 @@ def create_session_message(
                     return Status(403, {"error": "attachment_not_accessible"})
             agent_run, receipt = _accept_session_message(
                 request, membership, session, payload, prompt, attachment_refs,
-                execution_profile, digest, grant=grant,
+                digest, grant=grant,
             )
     except AcceptedOperationReplay as replay:
         _delete_stored_upload_batch(stored)
@@ -1691,8 +1642,6 @@ def create_session_message(
         except RuntimeError as cleanup_error:
             raise cleanup_error from database_error
         raise
-    if agent_run.allocation_state == "legacy":
-        _schedule_accepted_agent_run(agent_run)
     return Status(
         202,
         serialize_operation(receipt),
@@ -1774,9 +1723,6 @@ def respond_question(request, session_id: str, agent_run_id: str, question_id: s
                 id=agent_run_id, session=session, workspace_id=session.workspace_id, user=request.user).first()
             if run is None or not agent_run_membership_is_current(run):
                 return Status(404, {"error": "agent_run_not_found"})
-            respond = request_agent_run_question_response
-            if settings.WORKSPACE_EXECUTOR == "worker":
-                from app_core.chat_inputs import respond
             respond(run, operation_id=payload.operation_id,
                 continuation_id=payload.continuation_id, question_id=question_id,
                 action=payload.action, answer=payload.answer)
@@ -1828,9 +1774,6 @@ def supplement_agent_run(
     except (DeferredInputResolutionError, ValueError, OSError):
         return Status(400, {"error": "invalid_attachment_refs"})
     try:
-        supplement = request_agent_run_supplement
-        if settings.WORKSPACE_EXECUTOR == "worker":
-            from app_core.chat_inputs import supplement
         result = supplement(agent_run, payload.supplement_id, payload.message, attachments)
     except ValueError as error:
         if str(error) == "turn_supplement_attachment_invalid":
@@ -1878,36 +1821,20 @@ def cancel_agent_run(request, session_id: str, agent_run_id: str):
     if not agent_run_membership_is_current(agent_run):
         return Status(404, {"error": "agent_run_not_found"})
     require_request_delegation(request, "runs:cancel", session_id=session_id)
+    # The cutover accepts only settled historical jobs. A late cancellation
+    # can acknowledge their recorded outcome, never acquire an old lease.
+    if agent_run.allocation_state == "legacy":
+        if agent_run.status not in ("completed", "failed", "cancelled"):
+            return Status(503, {"error": "agent_run_cancel_unavailable"})
+        return {"agentRunId": agent_run.id, "status": agent_run.status, "disposition": "terminal"}
     try:
-        if agent_run.allocation_state == "neverAllocated":
-            cancelled = cancel_workspace_run(agent_run)
-            return {"agentRunId": cancelled.id, "status": cancelled.status, "disposition": "terminal"}
-        # Runtime also consumes any remaining continuation for a terminal owner.
-        cancellation = request_agent_run_cancellation(agent_run)
+        cancelled = cancel_workspace_run(agent_run)
     except (RuntimeError, DatabaseError):
         logger.exception(
             "Workspace AgentRun cancellation request failed", extra={"agentRunId": agent_run.id}
         )
         return Status(503, {"error": "agent_run_cancel_unavailable"})
-    if cancellation["disposition"] == "terminal":
-        projected = project_committed_agent_run(agent_run, cancellation["terminalState"])
-        return {
-            "agentRunId": projected.id,
-            "status": projected.status,
-            "disposition": "terminal",
-        }
-    AgentRun.objects.filter(id=agent_run.id, status__in={"queued", "running"}).update(
-        transitionReason="agent_run_cancel_requested"
-    )
-    agent_run.refresh_from_db(fields=["status"])
-    return Status(
-        202,
-        {
-            "agentRunId": agent_run.id,
-            "status": agent_run.status,
-            "disposition": "requested",
-        },
-    )
+    return {"agentRunId": cancelled.id, "status": cancelled.status, "disposition": "terminal"}
 
 
 def _plugin_workspace_for_user(user, workspace_id, *, allowed_roles=None):
@@ -1940,28 +1867,8 @@ def _workspace_for_user(
 
 
 def _workspace_mcp_servers(catalog: dict) -> dict[str, list[dict]]:
-    if settings.WORKSPACE_EXECUTOR == "worker":
-        from ..chat_mcp import catalog_servers
-        return catalog_servers(catalog)
-    result = request_workspace_mcp_catalog(catalog)
-    plugins = result.get("plugins")
-    if not isinstance(plugins, list):
-        raise ValueError("workspace_mcp_catalog_plugins_invalid")
-    by_name = {}
-    for plugin in plugins:
-        if (
-            not isinstance(plugin, dict)
-            or set(plugin) != {"pluginName", "servers"}
-            or not isinstance(plugin["pluginName"], str)
-            or not isinstance(plugin["servers"], list)
-            or plugin["pluginName"] in by_name
-        ):
-            raise ValueError("workspace_mcp_catalog_plugin_invalid")
-        by_name[plugin["pluginName"]] = plugin["servers"]
-    expected = {package["name"] for package in catalog["packages"]}
-    if set(by_name) != expected:
-        raise ValueError("workspace_mcp_catalog_plugin_mismatch")
-    return by_name
+    from ..chat_mcp import catalog_servers
+    return catalog_servers(catalog)
 
 
 def _workspace_hooks(catalog: dict) -> dict[str, list[dict]]:
@@ -2104,70 +2011,21 @@ def _serialize_workspace_plugin(
     }
 
 
-def _context_usage(event: SessionEvent, is_compacting: bool) -> dict:
-    payload = event.payload["payload"]
-    purpose = payload["purpose"]
-    estimate = payload["contextTokenEstimate"]
-    breakdown = payload["contextTokenBreakdown"]
-    expected_breakdown_fields = {
-        "systemPromptTokens",
-        "systemToolTokens",
-        "mcpToolTokens",
-        "skillsTokens",
-        "messageTokens",
-        "mcpTools",
-    }
-    if (
-        purpose != "main"
-        or type(estimate) is not int
-        or estimate < 0
-        or not isinstance(breakdown, dict)
-        or set(breakdown) != expected_breakdown_fields
-    ):
-        raise ValueError("session_context_usage_payload_invalid")
-    token_fields = expected_breakdown_fields - {"mcpTools"}
-    if any(type(breakdown[field]) is not int or breakdown[field] < 0 for field in token_fields):
-        raise ValueError("session_context_usage_breakdown_invalid")
-    if sum(breakdown[field] for field in token_fields) != estimate:
-        raise ValueError("session_context_usage_total_mismatch")
-    mcp_tools = breakdown["mcpTools"]
-    if not isinstance(mcp_tools, list) or any(
-        not isinstance(tool, dict)
-        or set(tool) != {"providerId", "name", "tokens"}
-        or not isinstance(tool["providerId"], str)
-        or not tool["providerId"].strip()
-        or not isinstance(tool["name"], str)
-        or not tool["name"].strip()
-        or type(tool["tokens"]) is not int
-        or tool["tokens"] < 0
-        for tool in mcp_tools
-    ):
-        raise ValueError("session_context_usage_mcp_tools_invalid")
-    if len({(tool["providerId"], tool["name"]) for tool in mcp_tools}) != len(mcp_tools):
-        raise ValueError("session_context_usage_mcp_tool_identity_duplicate")
-    if sum(tool["tokens"] for tool in mcp_tools) != breakdown["mcpToolTokens"]:
-        raise ValueError("session_context_usage_mcp_total_mismatch")
-    max_context_tokens = event.agent_run.modelConfig.contextTokens
-    auto_compact_buffer_tokens = min(
-        max(max_context_tokens - estimate, 0),
-        CONTEXT_COMPACTION_HEADROOM_TOKENS,
-    )
-    used_tokens = min(estimate + auto_compact_buffer_tokens, max_context_tokens)
-    return {
-        "usedTokens": used_tokens,
-        "maxContextTokens": max_context_tokens,
-        "usedPercentage": min(
-            (used_tokens * 100 + max_context_tokens // 2) // max_context_tokens,
-            100,
-        ),
-        "updatedAt": event.createdAtMs,
-        "isCompacting": is_compacting,
-        "breakdown": {
-            **breakdown,
-            "autoCompactBufferTokens": auto_compact_buffer_tokens,
-            "freeSpaceTokens": max(max_context_tokens - used_tokens, 0),
-        },
-    }
+def _context_usage(event: SessionEvent):
+    run = event.agent_run
+    if (event.wire_session != run.session_id or event.wire_run != run.pk
+            or not isinstance(event.attempt, str) or not event.attempt
+            or run.events.filter(payload__type="workspace_compaction_requested",
+                                 payload__payload__attemptId=event.attempt).exists()):
+        raise ValueError("session_context_usage_binding_invalid")
+    receipt = ModelRunLog.objects.filter(
+        pk=event.attempt, agentRunId=run.pk, workspaceId=run.workspace_id, userId=run.user_id,
+        modelConfig_id=run.modelConfig_id, status="success",
+    ).exclude(pk__in=child_attempts(run)).only("promptTokens").get()
+    # Older deliveries did not capture the window. Today's config cannot reconstruct it.
+    return ContextUsageResponse.model_validate({
+        "usedTokens": receipt.promptTokens, "maxContextTokens": event.window, "breakdown": event.breakdown,
+    }).model_dump(by_alias=True)
 
 
 def _transcript_utf8_range(content: str, offset: int) -> tuple[str, int]:

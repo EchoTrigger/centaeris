@@ -1,5 +1,8 @@
 # Session environments
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/development/SessionEnvironments.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 Every Session has a stable logical environment. Each AgentRun captures that
 environment; child work Sessions receive their own. The environment is the
 execution context, and an AgentRun is one use of it. `perRun` and `retained`
@@ -17,8 +20,8 @@ An immutable `runtime.environment_profile.v1` holds image digest,
 `workspaceRoot`, numeric `user`, `network` and resources. Ordinary first use
 freezes the authoritative image/defaults. Independently authorized maintenance
 may bind an unused environment to explicit values before provisioning it.
-Harbor uses this same profile and lifecycle. Profile digests bind the complete
-configuration, and existing physical instances must match that digest.
+The profile digest covers the complete configuration. Existing physical
+instances must match that digest.
 
 Session responses expose `currentEnvironmentId` and `executionMode`.
 `GET /api/sessions/{sessionId}/agent-runs/{agentRunId}/environment` returns the
@@ -108,7 +111,7 @@ its accepted Jobs. Missing or failed collection is `notObserved`; nested phase
 intervals must not be added together. These timings explain delays independently
 of the sustained physical-concurrency acceptance gate.
 
-The native [host supervisor](../../packages/workspace/executor/deploy/README.md)
+The native [host supervisor](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/packages/workspace/executor/deploy/README.md)
 owns process launch, task journals and output. It attests the Docker/runc target,
 runs commands with the profile's identity and security configuration, and
 loads fixed helpers from a protected root-owned installation path and seals
@@ -149,10 +152,8 @@ An expired execution lease only permits independently acquired cleanup recovery.
 Hot attachment uses live files instead of restoring an older checkpoint.
 Host loss does not reconstruct live processes or missing exit status.
 
-Provision and maintenance completion follow the same ownership rules; see
-[maintenance authority](EnvironmentMaintenance.md). `/internal/environments/observe`
-reports environment allocation and physical facts independently of AgentRun
-status.
+The [archived maintenance contract](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/development/EnvironmentMaintenance.md)
+describes how the previous controller recorded provisioning and cleanup.
 
 ## Persistence and upgrades
 

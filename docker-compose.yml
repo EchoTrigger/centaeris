@@ -25,11 +25,8 @@ x-upload-temp-mount: &upload-temp-mount
   source: upload-temp
   target: &upload-temp-root /var/lib/centaeris-upload-temp
 x-plugin-root: &plugin-root /opt/centaeris/plugins
-x-api-internal-url: &api-internal-url http://api:8000
 x-redis-url: &redis-url redis://redis:6379/0
 x-material-broker-url: &material-broker-url redis://material-broker:6379/0
-
-x-workspace-general-image: &workspace-general-image centaeris-workspace-general:local
 
 x-postgres-image: &postgres-image centaeris-postgres:local
 x-postgres-build: &postgres-build
@@ -51,8 +48,6 @@ x-artifact-networks: &artifact-networks
 x-api-environment: &api-environment
   DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
   DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS}
-  # MCP validates Host separately; Runtime connects through the Compose service name.
-  PLATFORM_MCP_ALLOWED_HOSTS: localhost,127.0.0.1,api
   DJANGO_DEBUG: ${DJANGO_DEBUG}
   API_WORKERS: ${API_WORKERS}
   POSTGRES_DB: ${POSTGRES_DB}
@@ -73,10 +68,7 @@ x-api-environment: &api-environment
   GC_RETRY_BASE_SECONDS: ${GC_RETRY_BASE_SECONDS-86400}
   GC_RETRY_MAX_SECONDS: ${GC_RETRY_MAX_SECONDS-604800}
   REDIS_BROWSER_MAX_CONNECTIONS: ${REDIS_BROWSER_MAX_CONNECTIONS}
-  RUNTIME_URL: http://runtime:${RUNTIME_PORT}
-  RUNTIME_START_TIMEOUT_SECONDS: ${RUNTIME_START_TIMEOUT_SECONDS}
   EXECUTION_QUEUE_WAIT_SECONDS: ${EXECUTION_QUEUE_WAIT_SECONDS-300}
-  RUNTIME_HTTP_CONTROL_TIMEOUT_SECONDS: ${RUNTIME_HTTP_CONTROL_TIMEOUT_SECONDS-5}
   WORK_RETURN_AUDIT_INTERVAL_SECONDS: ${WORK_RETURN_AUDIT_INTERVAL_SECONDS:?Set the shared work-return audit page interval}
   WEB_ORIGIN: ${WEB_ORIGIN}
   LOCAL_LOGIN_IDLE_DAYS: ${LOCAL_LOGIN_IDLE_DAYS-30}
@@ -204,141 +196,20 @@ services:
       args:
         PROCESSOR_DEVICE: *processor-device
     command: ["spec"]
+    runtime: runc
+    user: "10001:10001"
     network_mode: none
     read_only: true
     tmpfs:
-      - /tmp:rw,nosuid,nodev,mode=1777
+      - /tmp:rw,nosuid,nodev,mode=1777,size=4g
+    cpus: 4
+    mem_limit: 4g
     restart: "no"
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    pids_limit: 64
-
-  runtime:
-    restart: unless-stopped
-    image: centaeris-workspace-runtime
-    build:
-      context: .
-      dockerfile: packages/workspace/runtime/Dockerfile
-      labels: *release-image-labels
-    environment:
-      <<: *workspace-directory-environment
-      RUNTIME_NATIVE_SHARED_ADMISSION: ${RUNTIME_NATIVE_SHARED_ADMISSION-1}
-      RUNTIME_RUNSC_MAX_RUNNING_ENVIRONMENTS:
-      RUNTIME_RUNSC_IDLE_PAUSE_MS: ${RUNTIME_RUNSC_IDLE_PAUSE_MS-3000}
-      RUNTIME_BIND_ADDRESS: 0.0.0.0
-      RUNTIME_PORT: ${RUNTIME_PORT}
-      API_INTERNAL_URL: *api-internal-url
-      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
-      AGENT_RUN_AUTHORIZATION_SIGNING_KEY: ${AGENT_RUN_AUTHORIZATION_SIGNING_KEY}
-      ENVIRONMENT_MAINTENANCE_TOKEN: ${ENVIRONMENT_MAINTENANCE_TOKEN-}
-      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
-      AGENT_RUN_EXECUTION_MODE: ${AGENT_RUN_EXECUTION_MODE-perRun}
-      RUNTIME_JOB_LEASE_MS: ${RUNTIME_JOB_LEASE_MS-120000}
-      RUNTIME_POSTGRES_POOL_SIZE: ${RUNTIME_POSTGRES_POOL_SIZE-10}
-      RUNTIME_PREWARM_SLOTS: ${RUNTIME_PREWARM_SLOTS-1}
-      DOCKER_CREATE_CONCURRENCY: ${DOCKER_CREATE_CONCURRENCY-4}
-      RESIDENT_GLOBAL_COUNT:
-      RESIDENT_GLOBAL_MEMORY_BYTES: ${RESIDENT_GLOBAL_MEMORY_BYTES-12884901888}
-      RESIDENT_GLOBAL_CPU_MILLI: ${RESIDENT_GLOBAL_CPU_MILLI-8000}
-      RESIDENT_GLOBAL_PIDS: ${RESIDENT_GLOBAL_PIDS-8192}
-      RESIDENT_GLOBAL_WORKSPACE_BYTES: ${RESIDENT_GLOBAL_WORKSPACE_BYTES-34359738368}
-      RESIDENT_TENANT_COUNT:
-      RESIDENT_TENANT_MEMORY_BYTES: ${RESIDENT_TENANT_MEMORY_BYTES-12884901888}
-      RESIDENT_TENANT_CPU_MILLI: ${RESIDENT_TENANT_CPU_MILLI-4000}
-      RESIDENT_TENANT_PIDS: ${RESIDENT_TENANT_PIDS-2048}
-      RESIDENT_TENANT_WORKSPACE_BYTES: ${RESIDENT_TENANT_WORKSPACE_BYTES-34359738368}
-      RESIDENT_STARTUP_MEMORY_BYTES: ${RESIDENT_STARTUP_MEMORY_BYTES-268435456}
-      RESIDENT_HOST_COUNT:
-      RESIDENT_HOST_MEMORY_HEADROOM_BYTES:
-      RESIDENT_HOST_CPU_HEADROOM_MILLI:
-      RUNTIME_HTTP_REQUEST_TIMEOUT_SECONDS: ${RUNTIME_HTTP_REQUEST_TIMEOUT_SECONDS-30}
-      RUNTIME_HTTP_CONTROL_TIMEOUT_SECONDS: ${RUNTIME_HTTP_CONTROL_TIMEOUT_SECONDS-5}
-      RUNTIME_EXECUTION_RECOVERY_MAX_ATTEMPTS: ${RUNTIME_EXECUTION_RECOVERY_MAX_ATTEMPTS-5}
-      RUNTIME_POSTGRES_CONTROL_POOL_SIZE: ${RUNTIME_POSTGRES_CONTROL_POOL_SIZE-2}
-      RUNTIME_POSTGRES_CLEANUP_POOL_SIZE: ${RUNTIME_POSTGRES_CLEANUP_POOL_SIZE-2}
-      RUNTIME_POSTGRES_LISTENER_LIMIT: ${RUNTIME_POSTGRES_LISTENER_LIMIT-8}
-      RUNTIME_POSTGRES_CHECKOUT_TIMEOUT_MS: ${RUNTIME_POSTGRES_CHECKOUT_TIMEOUT_MS-5000}
-      RUNTIME_POSTGRES_CONNECT_TIMEOUT_MS: ${RUNTIME_POSTGRES_CONNECT_TIMEOUT_MS-3000}
-      RUNTIME_STATE_ROOT: /var/lib/centaeris-runtime/state
-      CENTAERIS_WORKSPACE_DIRECTORY_VOLUME: ${COMPOSE_PROJECT_NAME:-centaeris-workspace}_workspace-directory
-      REDIS_URL: *redis-url
-      RUNTIME_STREAM_TTL_SECONDS: ${RUNTIME_STREAM_TTL_SECONDS}
-      RUNTIME_LIVE_STATE_TTL_SECONDS: ${RUNTIME_LIVE_STATE_TTL_SECONDS}
-      OCI_RUNTIME: ${OCI_RUNTIME-runsc}
-      WORKSPACE_GENERAL_IMAGE: *workspace-general-image
-      ENVIRONMENT_HOST_SOCKET: /run/centaeris-host/control.sock
-      ENVIRONMENT_EXECUTION_HELPER: ${ENVIRONMENT_EXECUTION_HELPER:?Set the sealed host execution_agent absolute path}
-      PLUGIN_VOLUME_NAME: ${COMPOSE_PROJECT_NAME:-centaeris-workspace}_plugin-data
-      AGENT_MEMORY_VOLUME_NAME: ${COMPOSE_PROJECT_NAME:-centaeris-workspace}_agent-memory
-    entrypoint: ["runtime_server"]
-    volumes:
-      - type: bind
-        source: ${ENVIRONMENT_HOST_SOCKET_DIRECTORY:-/run/centaeris-host}
-        target: /run/centaeris-host
-        read_only: true
-      - type: bind
-        source: ${ENVIRONMENT_EXECUTION_HELPER:?Set the sealed host execution_agent absolute path}
-        target: ${ENVIRONMENT_EXECUTION_HELPER:?Set the sealed host execution_agent absolute path}
-        read_only: true
-      - runtime-data:/var/lib/centaeris-runtime
-      - *workspace-directory-mount
-      - agent-memory:/var/lib/centaeris-agent-memory
-      - type: volume
-        source: plugin-data
-        target: *plugin-root
-        read_only: true
-      - /var/run/docker.sock:/var/run/docker.sock
-    depends_on:
-      workspace-general:
-        condition: service_completed_successfully
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      api:
-        condition: service_healthy
-
-  platform-reconciler:
-    image: centaeris-workspace-agent-api
-    build: *api-build
-    init: true
-    user: "10001:10001"
-    restart: unless-stopped
-    entrypoint: ["python", "-m", "app_core.platform_reconciler"]
-    environment:
-      API_INTERNAL_URL: *api-internal-url
-      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
-    depends_on:
-      api:
-        condition: service_healthy
-    logging:
-      driver: json-file
-      options:
-        max-size: "20m"
-        max-file: "5"
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    pids_limit: 64
-
-  workspace-general:
-    image: *workspace-general-image
-    build:
-      context: .
-      dockerfile: packages/workspace/executor/Dockerfile.agent
-      labels: *release-image-labels
-    command: ["/bin/sh", "-ec", "test -x /opt/centaeris/bin/execution_agent"]
-    network_mode: none
-    read_only: true
-    restart: "no"
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    pids_limit: 64
+    pids_limit: 512
 
   api-init:
     image: centaeris-workspace-agent-api
@@ -407,6 +278,34 @@ services:
       timeout: 3s
       retries: 20
 
+  chat-worker:
+    image: centaeris-workspace-agent-api
+    init: true
+    entrypoint: ["python", "manage.py", "run_chat_worker"]
+    restart: unless-stopped
+    networks: *artifact-networks
+    environment:
+      <<: [*api-environment, *artifact-storage-environment]
+      POSTGRES_APPLICATION_NAME: centaeris-chat-worker
+    volumes:
+      - *upload-temp-mount
+      - type: volume
+        source: storage-data
+        target: *storage-root
+      - type: volume
+        source: plugin-data
+        target: *plugin-root
+        read_only: true
+    depends_on:
+      api-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
   mail-sender:
     image: centaeris-workspace-agent-api
     entrypoint: ["python", "manage.py", "send_password_reset_mail"]
@@ -445,7 +344,6 @@ services:
       MATERIAL_PROCESSOR_NAMESPACE: ${COMPOSE_PROJECT_NAME:-centaeris-workspace}
       MATERIAL_PROCESSOR_IMAGE: *document-processor-image
       MATERIAL_PROCESSOR_DEVICE: *processor-device
-      MATERIAL_PROCESSOR_RUNTIME: ${MATERIAL_PROCESSOR_RUNTIME-runsc}
     volumes:
       - *upload-temp-mount
       - type: volume
@@ -548,9 +446,7 @@ volumes:
   postgres-data:
   postgres-test-data:
   material-broker-data:
-  runtime-data:
   storage-data:
   workspace-directory:
   plugin-data:
-  agent-memory:
   upload-temp:

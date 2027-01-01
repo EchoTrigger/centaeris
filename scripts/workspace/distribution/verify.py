@@ -7,7 +7,7 @@ import re
 import subprocess
 import tarfile
 
-ROLES = ("postgres", "runtime", "workspace-general", "api", "web", "document-processor")
+ROLES = ("postgres", "api", "web", "document-processor")
 
 
 def digest(path):
@@ -51,12 +51,37 @@ def verify(folder, repo, ref, revision, run, version, *, archives=None, accepted
                 if digest(root / name) != value:
                     raise ValueError(f"Checksum mismatch: {name}")
     with tarfile.open(folder / bundle, "r:gz") as tar:
+        required = {"compose.yaml", "docker-compose.local.yml", ".env.example", "centaeris", "host/rc",
+                    "host/LICENSE-APACHE", "host/LICENSE-MIT", "LICENSE", "COPYRIGHT", "LICENSING.md",
+                    "THIRD_PARTY_NOTICES.md", "WORKSPACE_NOTICES.md", "installer-licenses/index.json",
+                    "packages/model-catalog/centaeris_model_catalog/logos/LICENSE"}
+        files = {entry.name.removeprefix("centaeris/"): entry for entry in tar if entry.isfile()}
+        if not required <= files.keys() or files.keys() != data["components"].keys():
+            raise ValueError("Unexpected release component set")
+        for path, entry in files.items():
+            if hashlib.file_digest(tar.extractfile(entry), "sha256").hexdigest() != data["components"][path]:
+                raise ValueError(f"Invalid release component: {path}")
+        notices = json.load(tar.extractfile("centaeris/installer-licenses/index.json"))
+        if not notices["packages"]:
+            raise ValueError("Missing installer license notices")
+        for package in notices["packages"]:
+            if not package["files"] or any(data["components"].get("installer-licenses/" + f["path"]) != f["sha256"]
+                                            for f in package["files"]):
+                raise ValueError("Installer license notice mismatch")
         services = json.load(tar.extractfile("centaeris/compose.yaml"))["services"]
     if (any(services[k]["image"] != v for k, v in {**images, **data["upstream"]}.items())
             or any("build" in s or s["image"] not in (*images.values(), *data["upstream"].values())
                    for s in services.values())
             or services["api"]["environment"]["CENTAERIS_SOURCE_REVISION"] != revision
-            or services["runtime"]["environment"]["WORKSPACE_GENERAL_IMAGE"] != images["workspace-general"]
+            or any(name in services for name in ("runtime", "workspace-general", "platform-reconciler"))
+            or services["document-processor"].get("runtime") != "runc"
+            or any(key in {"WORKSPACE_EXECUTOR", "WORKSPACE_LOCAL_SOCKET", "MATERIAL_PROCESSOR_RUNTIME"} or key.startswith("RUNTIME_")
+                   for service in services.values() for key in service.get("environment", {}))
+            or services["chat-worker"]["image"] != images["api"]
+            or services["chat-worker"]["entrypoint"] != [
+                "python", "manage.py", "wait_for_installation", "--", "python", "manage.py", "run_chat_worker",
+            ]
+            or any(m["type"] == "bind" for m in services["chat-worker"]["volumes"])
             or any(services[name]["environment"]["MATERIAL_PROCESSOR_IMAGE"] != images["document-processor"]
                    for name in ("material-init", "material-worker"))):
         raise ValueError("Compose does not match manifest")

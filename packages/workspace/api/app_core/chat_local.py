@@ -27,7 +27,7 @@ _COMMAND = {
 
 
 def add_local_tools(run, tools):
-    if not settings.WORKSPACE_LOCAL_ROOT:
+    if not (settings.WORKSPACE_LOCAL_ROOT or settings.WORKSPACE_LOCAL_SOCKET):
         return
     try:
         plugins = local_plugins(run)
@@ -51,7 +51,7 @@ def _command(args):
 
 
 def local_actions(run, tool, args, key):
-    if not settings.WORKSPACE_LOCAL_ROOT:
+    if not (settings.WORKSPACE_LOCAL_ROOT or settings.WORKSPACE_LOCAL_SOCKET):
         raise McpToolError("chat_tool_denied")
     if tool == _COMMAND:
         action, inputs = _command(args), []

@@ -1,5 +1,8 @@
 # Runtime command reliability
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/architecture/RuntimeCommandReliability.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 The Local Runtime uses JSON-RPC 2.0 framing over a local JSONL transport. The
 transport looks like a function call, but a caller can lose the connection or
 time out after the Runtime has already committed a mutation. This page records

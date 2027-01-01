@@ -1,5 +1,6 @@
 """Supervise one persistent Agents SDK process. Only business operations cross the pipe."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -34,11 +35,21 @@ async def database(operation, *args):
     return await asyncio.to_thread(_db, operation, *args)
 
 
+def _renew(renew, lease):
+    # A renewal thread may be the last to use its own unpooled connection.
+    try:
+        renew(lease)
+    finally:
+        connections.close_all()
+
+
 class Supervisor:
     def __init__(self, process, tools):
         self.process = process
         self.tools = tools
         self.inboxes = {}
+        # MCP and tool waits can occupy every thread of the ordinary executor.
+        self.renewals = ThreadPoolExecutor(thread_name_prefix="chat-renewal")
 
     async def send(self, job, **message):
         data = json.dumps({"id": job, **message}, ensure_ascii=False, allow_nan=False)
@@ -57,7 +68,7 @@ class Supervisor:
         while True:
             await asyncio.sleep(2)
             try:
-                await database(renew, lease)
+                await asyncio.get_running_loop().run_in_executor(self.renewals, _renew, renew, lease)
             except Exception as error:
                 if not isinstance(error, WorkspaceLeaseLost):
                     LOGGER.warning("Chat renewal failed (%s)", type(error).__name__)
@@ -152,13 +163,17 @@ async def run(node, tools):
     }}
     if settings.WORKSPACE_LOCAL_ROOT:
         env["WORKSPACE_LOCAL_ROOT"] = settings.WORKSPACE_LOCAL_ROOT
+    if settings.WORKSPACE_LOCAL_SOCKET:
+        env["WORKSPACE_LOCAL_SOCKET"] = settings.WORKSPACE_LOCAL_SOCKET
     env.update(OPENAI_AGENTS_DONT_LOG_MODEL_DATA="1", OPENAI_AGENTS_DONT_LOG_TOOL_DATA="1")
     process = await asyncio.create_subprocess_exec(
         node, str(WORKER), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, env=env, limit=4 * 1024 * 1024,
     )
     try:
-        await Supervisor(process, tools).serve()
+        supervisor = Supervisor(process, tools)
+        with supervisor.renewals:
+            await supervisor.serve()
     finally:
         if process.returncode is None:
             process.kill()
@@ -172,8 +187,6 @@ class Command(BaseCommand):
         parser.add_argument("--no-tools", action="store_true")
 
     def handle(self, *, no_tools, **options):
-        if settings.WORKSPACE_EXECUTOR != "worker":
-            raise CommandError("Set WORKSPACE_EXECUTOR=worker before starting the chat worker")
         node = shutil.which("node")
         if not node or not WORKER.is_file():
             raise CommandError("Install Node and build @centaeris/agent-worker")

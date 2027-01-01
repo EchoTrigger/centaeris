@@ -45,7 +45,6 @@ class WorkspaceAdmissionContractTests(SimpleTestCase):
                 workspace_admission_proof(payload | change)
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class WorkspaceAdmissionAuthorizationTests(OperationFixture, TestCase):
     def setUp(self):
         super().setUp()
@@ -55,8 +54,7 @@ class WorkspaceAdmissionAuthorizationTests(OperationFixture, TestCase):
         self.grant = self.run.authorization
 
     def test_accepts_only_business_policy_and_keeps_input_checks(self):
-        self.profile.assert_not_called()
-        self.schedule.assert_not_called()
+        self.assertFalse(AgentRun.objects.exclude(allocation_state="neverAllocated").exists())
         self.assertIsNone(self.run.environment.environment_profile)
         self.assertEqual(self.grant.payload["schema"], WORKSPACE_ADMISSION_SCHEMA)
         self.assertEqual(self.grant.payload["environmentPolicy"], {
@@ -101,7 +99,6 @@ class WorkspaceAdmissionAuthorizationTests(OperationFixture, TestCase):
             validate_workspace_admission(self.run)
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class WorkspaceAdmissionInputTests(OperationFixture, TestCase):
     def test_workspace_can_verify_an_attachment_but_runtime_cannot_access_it(self):
         with TemporaryDirectory() as storage, override_settings(MEDIA_ROOT=storage):
@@ -118,11 +115,11 @@ class WorkspaceAdmissionInputTests(OperationFixture, TestCase):
             self.assertEqual(current["sizeBytes"], len(b"workspace only"))
             identity = {name: current[name] for name in ("inputRef", "sourceVersion", "sha256")}
             projection = {**identity, "virtualPath": current["virtualPath"], "sizeBytes": current["sizeBytes"]}
-            for endpoint, schema, fields, error in (
-                ("resolve-input", "runtime.deferred_input.resolve.v1", {"inputRef": ref}, "asset_unavailable"),
-                ("read-input", "runtime.deferred_input.read.v1", identity, "asset_unavailable"),
+            for endpoint, schema, fields in (
+                ("resolve-input", "runtime.deferred_input.resolve.v1", {"inputRef": ref}),
+                ("read-input", "runtime.deferred_input.read.v1", identity),
                 ("validate-inputs", "runtime.projected_input.validate.v1",
-                 {"inputs": [projection]}, "projected_input_validation_invalid"),
+                 {"inputs": [projection]}),
             ):
                 with self.subTest(endpoint=endpoint):
                     response = self.client.post(
@@ -130,5 +127,4 @@ class WorkspaceAdmissionInputTests(OperationFixture, TestCase):
                         {"schema": schema, "agentRunId": run.pk, "authorizationDigest": grant.digest, **fields},
                         content_type="application/json", HTTP_X_INTERNAL_TOKEN=settings.INTERNAL_API_TOKEN,
                     )
-                    self.assertEqual(response.status_code, 409)
-                    self.assertEqual(response.json(), {"error": error})
+                    self.assertEqual(response.status_code, 404, response.content)

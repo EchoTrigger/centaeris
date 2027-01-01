@@ -18,7 +18,7 @@ carrier. The API does not execute `npm install` or package lifecycle scripts.
 ## Install and update
 
 1. The API streams the upload into a bounded staging location.
-2. Runtime/Core inspection validates manifest, resources, paths, contracts, and
+2. The package inspector validates manifest, resources, paths, contracts, and
    package digests.
 3. The API moves the validated package into digest-addressed storage in the Plugin volume.
 4. The API records the package binding for the workspace.
@@ -33,7 +33,7 @@ terminal. Installation alone does not enable the Plugin in every workspace.
 ## Workspace enablement
 
 Enablement is stored per workspace. Each new AgentRun freezes enabled package
-identities, resource digests, credential versions, and compatible Core
+identities, resource digests, credential versions, and applicable tool
 contracts. Enabling or disabling a package affects later runs and does not
 rewrite Session history.
 

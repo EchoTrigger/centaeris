@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { createConnection, type Socket } from 'node:net';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -36,7 +38,7 @@ function openManager(unit: string, { memoryBytes, workspaceBytes, cpuMillis, pid
     child.once('close', () => resolve());
   });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  return { child, exited, lines };
+  return { stdin: child.stdin, exited, lines, cancel: () => { child.stdin.end(); } };
 }
 
 // SandboxManager owns process-global state. Each Run has one private manager.
@@ -60,6 +62,30 @@ export class SrtBackend implements LocalBackend {
   async start(signal: AbortSignal) {
     signal.throwIfAborted();
     if (this.channel || this.closing) throw Error('local_session_inactive');
+    const socket = process.env.WORKSPACE_LOCAL_SOCKET;
+    if (socket) {
+      if (process.env.WORKSPACE_LOCAL_ROOT) throw Error('Ambiguous local backend');
+      const peer = createConnection({ path: socket });
+      const exited = new Promise<void>(resolve => {
+        peer.on('error', () => peer.destroy());
+        peer.once('close', () => resolve());
+      });
+      const lines = createInterface({ input: peer });
+      lines.on('error', () => lines.close());
+      peer.once('close', () => lines.close());
+      this.channel = { stdin: peer, exited, lines: lines[Symbol.asyncIterator](), cancel: () => { peer.destroy(); } };
+      try {
+        peer.write(JSON.stringify(this.limits) + '\n');
+        await this.exchange({ kind: 'ready' }, z.null(), {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+        });
+        return;
+      } catch (error) {
+        peer.destroy();
+        await this.close();
+        throw error;
+      }
+    }
     const unit = 'centaeris-local-' + randomUUID() + '.scope';
     this.channel = openManager(unit, this.limits);
     try {
@@ -89,11 +115,10 @@ export class SrtBackend implements LocalBackend {
     signal?.throwIfAborted();
     if (!this.channel || this.closing || this.busy) throw Error('local_session_inactive');
     this.busy = true;
-    const { child, lines } = this.channel;
-    const cancel = () => { child.stdin.end(); };
+    const { stdin, lines, cancel } = this.channel;
     signal?.addEventListener('abort', cancel, { once: true });
     try {
-      child.stdin.write(JSON.stringify(message) + '\n');
+      stdin.write(JSON.stringify(message) + '\n');
       for (;;) {
         const line = await lines.next();
         signal?.throwIfAborted();
@@ -106,7 +131,7 @@ export class SrtBackend implements LocalBackend {
           case 'authorize': {
             const allowed = await authorize?.();
             signal?.throwIfAborted();
-            child.stdin.write(JSON.stringify(allowed === true) + '\n');
+            stdin.write(JSON.stringify(allowed === true) + '\n');
             break;
           }
         }
@@ -117,6 +142,50 @@ export class SrtBackend implements LocalBackend {
     } finally {
       signal?.removeEventListener('abort', cancel);
       this.busy = false;
+    }
+  }
+
+  // systemd passes one private socket per Run. Only the resource bounds and
+  // the existing manager protocol cross this connection, never provider keys.
+  static async serve(peer: Socket) {
+    if (!process.env.WORKSPACE_LOCAL_ROOT || process.env.WORKSPACE_LOCAL_SOCKET) {
+      throw Error('Expected a host toolchain');
+    }
+    const owner = new AbortController();
+    const input = createInterface({ input: peer });
+    input.on('error', () => input.close());
+    peer.once('close', () => input.close());
+    const lines = input[Symbol.asyncIterator]();
+    const disconnect = () => owner.abort();
+    input.once('close', disconnect);
+    const timer = setTimeout(() => peer.destroy(), 30_000);
+    let guest: SrtBackend | undefined;
+    try {
+      const header = await lines.next();
+      const ready = await lines.next();
+      if (header.done || ready.done || request.parse(JSON.parse(ready.value)).kind !== 'ready') {
+        throw Error('Invalid local handshake');
+      }
+      guest = new SrtBackend(resources.parse(JSON.parse(header.value)));
+      await guest.start(owner.signal);
+      clearTimeout(timer);
+      const channel = guest.channel!;
+      owner.signal.addEventListener('abort', () => channel.stdin.end(), { once: true });
+      peer.write(JSON.stringify({ kind: 'result', value: null }) + '\n');
+      const pump = async () => {
+        for await (const line of lines) {
+          if (!channel.stdin.write(line + '\n')) await once(channel.stdin, 'drain', { signal: owner.signal });
+        }
+      };
+      void pump().catch(() => peer.destroy());
+      for await (const line of channel.lines) {
+        if (!peer.write(line + '\n')) await once(peer, 'drain', { signal: owner.signal });
+      }
+    } finally {
+      clearTimeout(timer);
+      input.close();
+      await guest?.close();
+      peer.end();
     }
   }
 
@@ -153,7 +222,7 @@ export class SrtBackend implements LocalBackend {
 
   private async shutdown() {
     if (!this.channel) return;
-    this.channel.child.stdin.end();
+    this.channel.stdin.end();
     await this.channel.exited;
     const deadline = performance.now() + 2_000;
     while (this.group && existsSync(this.group)) {

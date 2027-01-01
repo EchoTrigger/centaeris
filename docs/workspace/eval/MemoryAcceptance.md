@@ -1,5 +1,8 @@
 # Memory acceptance
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/eval/MemoryAcceptance.md).
+> For current setup and contracts, use the [Workspace documentation](../../README.md).
+
 Memory is an existing private Markdown protocol. This acceptance distinguishes
 model discovery, tool transport, storage persistence, and real-model behavior.
 It does not add a background model or a second memory store.

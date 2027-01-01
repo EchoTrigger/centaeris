@@ -249,9 +249,9 @@ export const fallbackFiles = async (item, hostRoot) => {
 export async function collectThirdPartyLicenses(
   repoRoot,
   hostRoot,
-  rustPackageNames = ["centaeris-tui"],
+  rustPackageNames = ["workspace-installer"],
   includeNpm = hostRoot !== undefined,
-  rustTarget = "x86_64-pc-windows-msvc",
+  rustTarget = "x86_64-unknown-linux-gnu",
 ) {
   const items = [
     ...(includeNpm ? await npmPackages(hostRoot) : []),

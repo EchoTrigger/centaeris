@@ -1,14 +1,14 @@
 """Focused Session authority and forward migration behavior, using a fresh test DB."""
 import json
-from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from importlib import import_module
 from unittest.mock import patch
 from django.contrib.auth import get_user_model
-from django.db import DatabaseError, connection, transaction
+from django.db import DatabaseError, transaction
 from django.db.migrations.executor import MigrationExecutor
-from django.test import TestCase, TransactionTestCase, SimpleTestCase
-from .models import ModelConfig, Session, SessionProject, Workspace, WorkspaceMembership
-from .testing import create_session
+from django.test import TestCase, TransactionTestCase, override_settings
+from .models import ModelConfig, Session, Workspace, WorkspaceMembership
 from .session_model_settings import session_selection, SessionModelSettingsError
 
 
@@ -72,33 +72,38 @@ class SessionOwnershipTests(TestCase):
             remove.assert_called_once_with(key)
 
     def test_mcp_credentials_follow_current_workspace_enablement_and_rotation(self):
-        from .models import AgentRun, McpBearerCredential, WorkspacePluginEnablement
-        from .agent_run_authorization_factory import create_agent_run_authorization
-        from .assistant_connectors import authorize_connector, ConnectorRejected
-        from .credentials import encrypt_credential_secret
-        session = create_session(workspace=self.workspace, owner=self.user)
-        model = ModelConfig.objects.create()
-        run = AgentRun.objects.create(workspace=self.workspace, session=session, user=self.user, modelConfig=model, prompt="connector")
-        with patch("app_core.agent_run_authorization_factory.plugin_lifecycle_lock", return_value=nullcontext()), \
-                patch("app_core.plugin_catalog.plugin_lifecycle_lock", return_value=nullcontext()):
-            grant = create_agent_run_authorization(run, image_digest="sha256:"+"a"*64)
-        WorkspacePluginEnablement.objects.create(workspace=self.workspace, pluginName="connector-test")
-        credential = McpBearerCredential.objects.create(workspace=self.workspace, plugin_name="connector-test",
-            credential_ref="token", display_name="Test", encrypted_secret=encrypt_credential_secret("test-bearer"), created_by=self.user, updated_by=self.user)
-        resource = {"resourcePath":"mcp.json", "resourceDigest":"sha256:"+"b"*64, "credentialRef":"token"}
-        body = {"pluginName":"connector-test", "serverId":"server", "resourcePath":resource["resourcePath"],
-            "resourceDigest":resource["resourceDigest"], "operation":"connect", "bindingDigest":None}
-        with patch("app_core.assistant_connectors.connector_resource", return_value=resource):
-            first = authorize_connector(grant, body)
-            self.assertEqual((first["scope"], first["token"]), ("workspace", "test-bearer"))
-            body.update(operation="dispatch", bindingDigest=first["bindingDigest"])
-            self.assertIsNone(authorize_connector(grant, body)["token"])
+        from .chat_mcp import load_mcp_tools, recheck_mcp, McpToolError
+        from .models import McpBearerCredential
+        from .test_chat_mcp import install_notes
+        from .test_quota_dispatch import create_model
+        from .workspace_run_lease import claim_workspace_run, guard_workspace_run
+
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(override_settings(PLUGIN_CATALOG_ROOT=directory))
+        install_notes(self, directory, "https://notes.invalid/mcp")
+        accepted = self.client.post(
+            f"/api/workspaces/{self.workspace.pk}/sessions/new/messages",
+            {"operationId": "connector", "text": "connector", "modelConfigRef": create_model(self.workspace).pk},
+            content_type="application/json",
+        )
+        self.assertEqual(accepted.status_code, 202, accepted.content)
+        lease = claim_workspace_run(accepted.json()["agentRunId"])
+        tool = load_mcp_tools(lease)["notes_write"]
+        credential = McpBearerCredential.objects.get(workspace=self.workspace)
+        self.assertEqual(tool["credentialId"], credential.pk)
+        self.assertNotIn("test-writer", json.dumps(tool))
+        with guard_workspace_run(lease) as run:
+            recheck_mcp(run, tool)
             McpBearerCredential.objects.filter(pk=credential.pk).update(version=2)
-            with self.assertRaisesRegex(ConnectorRejected, "mcp_connector_binding_changed"):
-                authorize_connector(grant, body)
-            WorkspacePluginEnablement.objects.filter(workspace=self.workspace).delete()
-            with self.assertRaisesRegex(ConnectorRejected, "mcp_connector_capability_revoked"):
-                authorize_connector(grant, body)
+            with self.assertRaisesRegex(McpToolError, "chat_tool_denied"):
+                recheck_mcp(run, tool)
+        rotated = load_mcp_tools(lease)["notes_write"]
+        self.assertEqual(rotated["credentialVersion"], 2)
+        self.workspace.pluginEnablements.filter(pluginName="notes").delete()
+        self.assertEqual(load_mcp_tools(lease), {})
+        with guard_workspace_run(lease) as run:
+            with self.assertRaisesRegex(McpToolError, "chat_tool_denied"):
+                recheck_mcp(run, rotated)
 
 
 class SessionOwnershipMigrationTests(TransactionTestCase):

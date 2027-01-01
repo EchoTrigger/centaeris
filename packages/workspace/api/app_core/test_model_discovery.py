@@ -9,10 +9,10 @@ from django.test import Client, TestCase, TransactionTestCase
 from api.ninja_api import api
 
 from .credentials import encrypt_credential_secret
-from .model_adapter import ModelProviderError
+from .model_adapter.common import ModelProviderError
 from .model_access import selectable_models
 from .models import (
-    BrowserLoginSession, ModelAccessEvent, ModelConfig, ModelProvider, ProviderCredential,
+    BrowserLoginSession, ModelAccessEvent, ModelProvider, ProviderCredential,
     Workspace, WorkspaceMembership, WorkspaceModelAccess, WorkspaceModelDefaults,
 )
 

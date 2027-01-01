@@ -105,7 +105,7 @@ class PublicSubmissionLockTests(OperationFixture, TransactionTestCase):
                     self.assertEqual(response.json()['sessionId'], target.pk)
         self.assertEqual(HostedOperationReceipt.objects.filter(command='submitMessage').count(), 2)
         self.assertEqual(AgentRun.objects.filter(session=target).count(), 1)
-        self.assertEqual(self.schedule.call_count, 2)
+        self.assertEqual(AgentRun.objects.filter(allocation_state="neverAllocated").count(), 2)
 
     def test_completion_read_ack_is_compatible_with_runtime_authorization_pins(self):
         from .tests import append_completed, append_started
@@ -175,7 +175,7 @@ class PublicSubmissionLockTests(OperationFixture, TransactionTestCase):
         self.assertEqual(Session.objects.count(), 1)
         self.assertEqual(AgentRun.objects.count(), 1)
         self.assertEqual(HostedOperationReceipt.objects.count(), 1)
-        self.schedule.assert_called_once()
+        self.assertEqual(AgentRun.objects.filter(allocation_state="neverAllocated").count(), 1)
 
     def test_waiting_for_one_session_does_not_block_independent_admission(self):
         target = create_session(workspace=self.workspace, owner=self.user)
@@ -205,8 +205,7 @@ class PublicSubmissionLockTests(OperationFixture, TransactionTestCase):
         target = create_session(workspace=self.workspace, owner=self.user)
         clients = [self.client_for_user(), self.client_for_user()]
         barrier = Barrier(2)
-        self.profile.side_effect = lambda: (barrier.wait(5), {'schema': 'runtime.execution_profile.v1',
-            'imageDigest': 'sha256:' + 'a' * 64})[1]
+        self.before_admission.side_effect = lambda: barrier.wait(5)
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = [pool.submit(self.independently, lambda index=index: self.submit(clients[index],
                 session=target.pk, operation='same-session-' + str(index))) for index in range(2)]
@@ -216,11 +215,11 @@ class PublicSubmissionLockTests(OperationFixture, TransactionTestCase):
             {'error': 'session_has_active_agent_run'})
         self.assertEqual(AgentRun.objects.filter(session=target, status__in=['queued', 'running']).count(), 1)
         self.assertEqual(HostedOperationReceipt.objects.count(), 1)
-        self.schedule.assert_called_once()
+        self.assertEqual(AgentRun.objects.filter(allocation_state="neverAllocated").count(), 1)
 
     def test_terminal_workspace_handoff_blocks_submission_until_release_and_freezes_committed_baseline(self):
-        from django.conf import settings
-        from .runtime_contract import verify_agent_run_authorization_signature
+        from .runtime_contract import validate_workspace_admission
+        from .workspace_chat import append_locked
 
         for status in ('completed', 'failed', 'cancelled'):
             with self.subTest(status=status):
@@ -228,6 +227,12 @@ class PublicSubmissionLockTests(OperationFixture, TransactionTestCase):
                 run = AgentRun.objects.create(workspace=self.workspace, user=self.user, session=target,
                     modelConfig=self.model, prompt='original', status=status, agent_instructions='')
                 create_agent_run_authorization(run, image_digest='sha256:' + 'a' * 64)
+                if status == "completed":
+                    append_locked(run,
+                        ("agent_run_started", {"userObjective": run.prompt}),
+                        ("user_message", {"messageId": "before", "text": run.prompt}),
+                        ("assistant_message", {"messageId": "answer", "modelMarkdown": "ok", "status": "done"}),
+                        ("agent_run_completed", {"doneReason": "finalized"}))
                 client = self.client_for_user()
                 operation = 'handoff-' + status
                 counts = (AgentRun.objects.count(), AgentRunAuthorization.objects.count(),
@@ -267,8 +272,7 @@ class PublicSubmissionLockTests(OperationFixture, TransactionTestCase):
                 self.assertEqual(successor.authorization.payload['sessionWorkspace'], {
                     'generation': 1, 'snapshotSha256': '', 'snapshotSizeBytes': 0,
                     'expandedSizeBytes': 0, 'fileCount': 0})
-                verify_agent_run_authorization_signature(successor.authorization.payload,
-                    settings.AGENT_RUN_AUTHORIZATION_SIGNING_KEY, successor.authorization.signature)
+                validate_workspace_admission(successor)
 
     def test_terminal_handoff_does_not_block_another_session(self):
         original = create_session(workspace=self.workspace, owner=self.user)

@@ -27,20 +27,6 @@ REQUIRED_TEST_UPLOAD_LIMITS = {
     "UPLOAD_MAX_CONCURRENT": "2",
     "WORK_RETURN_AUDIT_INTERVAL_SECONDS": "3600",
 }
-RESIDENT_LIMIT_DEFAULTS = {
-    "RESIDENT_GLOBAL_MEMORY_BYTES": "12884901888",
-    "RESIDENT_GLOBAL_CPU_MILLI": "8000",
-    "RESIDENT_GLOBAL_PIDS": "8192",
-    "RESIDENT_GLOBAL_WORKSPACE_BYTES": "34359738368",
-    "RESIDENT_TENANT_MEMORY_BYTES": "12884901888",
-    "RESIDENT_TENANT_CPU_MILLI": "4000",
-    "RESIDENT_TENANT_PIDS": "2048",
-    "RESIDENT_TENANT_WORKSPACE_BYTES": "34359738368",
-}
-RESIDENT_COUNT_VARIABLES = ("RESIDENT_GLOBAL_COUNT", "RESIDENT_TENANT_COUNT", "RESIDENT_HOST_COUNT")
-RESIDENT_HEADROOM_VARIABLES = (
-    "RESIDENT_HOST_MEMORY_HEADROOM_BYTES", "RESIDENT_HOST_CPU_HEADROOM_MILLI",
-)
 
 
 def compose_config(*, overlays=(), **overrides):
@@ -52,7 +38,7 @@ def compose_config(*, overlays=(), **overrides):
     values["CENTAERIS_SOURCE_REVISION"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     values.update(overrides)
     env = {k: v for k, v in os.environ.items()
-           if k not in values and k not in RETIRED and k not in RESIDENT_HEADROOM_VARIABLES and k not in RESIDENT_COUNT_VARIABLES and k != "RUNTIME_RUNSC_MAX_RUNNING_ENVIRONMENTS"}
+           if k not in values and k not in RETIRED}
     files = [flag for filename in ("docker-compose.yml", *overlays) for flag in ("-f", str(ROOT / filename))]
     with tempfile.TemporaryDirectory(prefix="centaeris-compose-contract-") as temp:
         path = Path(temp) / "synthetic.env"
@@ -72,26 +58,27 @@ class DeploymentContractTests(unittest.TestCase):
                 services = compose_config(MATERIAL_WORKER_CONCURRENCY=setting)["services"]
                 self.assertIn(f"--concurrency={expected}", services["material-worker"]["entrypoint"])
 
-    def test_installed_host_helper_path_reaches_runtime_and_read_only_mount(self):
-        default = compose_config()["services"]["runtime"]["environment"]
-        self.assertTrue(default["ENVIRONMENT_EXECUTION_HELPER"].startswith("/"))
-        helper = "/srv/centaeris/host/execution_agent"
-        runtime = compose_config(ENVIRONMENT_EXECUTION_HELPER=helper)["services"]["runtime"]
-        self.assertEqual(runtime["environment"]["ENVIRONMENT_EXECUTION_HELPER"], helper)
-        mount = next(volume for volume in runtime["volumes"] if volume["target"] == helper)
-        self.assertEqual(
-            (mount["type"], mount["source"], mount["read_only"]),
-            ("bind", helper, True),
-        )
-        with self.assertRaises(subprocess.CalledProcessError) as missing:
-            compose_config(ENVIRONMENT_EXECUTION_HELPER=None)
-        self.assertIn("ENVIRONMENT_EXECUTION_HELPER", missing.exception.stderr)
+    def test_only_the_opted_in_chat_worker_gets_the_read_only_local_socket_directory(self):
+        plain = compose_config()["services"]
+        enabled = compose_config(overlays=("docker-compose.local.yml",))["services"]
+        for name, service in plain.items():
+            self.assertNotIn("WORKSPACE_LOCAL_SOCKET", service.get("environment", {}))
+            if name != "chat-worker":
+                self.assertEqual(enabled[name], service)
+        worker = enabled["chat-worker"]
+        self.assertEqual(worker["environment"]["WORKSPACE_LOCAL_SOCKET"], "/run/centaeris-local/worker.sock")
+        mounts = [m for m in worker["volumes"] if m["type"] == "bind"]
+        self.assertEqual(len(mounts), 1)
+        self.assertEqual(mounts[0]["source"], "/run/centaeris-local")
+        self.assertEqual(mounts[0]["source"], mounts[0]["target"])
+        self.assertTrue(mounts[0]["read_only"])
+        self.assertFalse(mounts[0]["bind"].get("create_host_path", False))
 
     def test_explicit_upload_limits_reach_api_and_gateway_and_missing_inputs_fail(self):
         values = {"UPLOAD_BODY_MAX_BYTES": "2097152", "UPLOAD_TEMP_MAX_BYTES": "8388608",
                   "UPLOAD_MAX_CONCURRENT": "3", "UPLOAD_FILE_MAX_BYTES": "1048576"}
         services = compose_config(**values)["services"]
-        for service in ("api", "api-init", "gc"):
+        for service in ("api", "api-init", "chat-worker", "gc"):
             environment = services[service]["environment"]
             for name, value in values.items():
                 self.assertEqual(environment[name], value)
@@ -201,7 +188,7 @@ sys.stdout.write(re.sub(pattern,replace,text))
         for values, expected in ((dict.fromkeys(defaults), defaults),
                                  ({name: str(value) for name, value in explicit.items()}, explicit)):
             services = compose_config(**values)["services"]
-            for service in ("api", "api-init", "gc"):
+            for service in ("api", "api-init", "chat-worker", "gc"):
                 with self.subTest(service=service, expected=expected):
                     environment = services[service]["environment"]
                     for name, value in expected.items():
@@ -261,20 +248,16 @@ sys.stdout.write(re.sub(pattern,replace,text))
 
     def test_long_running_foundation_services_restart_after_engine_recovery(self):
         services = compose_config()["services"]
-        for service in ("postgres", "redis", "api"):
+        for service in ("postgres", "redis", "api", "chat-worker"):
             with self.subTest(service=service):
                 self.assertEqual(services[service].get("restart"), "unless-stopped")
-        for service in ("api-init", "document-processor", "workspace-general"):
+        for service in ("api-init", "document-processor"):
             with self.subTest(service=service):
                 self.assertEqual(services[service].get("restart"), "no")
 
-    def test_platform_mcp_accepts_runtime_internal_host_without_wildcards(self):
-        services = compose_config()["services"]
-        host = urlsplit(services["runtime"]["environment"]["API_INTERNAL_URL"]).hostname
-        allowed = services["api"]["environment"].get("PLATFORM_MCP_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
-        self.assertIn(host, allowed)
-        self.assertEqual(set(allowed), {host, "localhost", "127.0.0.1"})
-        self.assertFalse(any("*" in value for value in allowed))
+    def test_document_configuration_does_not_expose_a_material_endpoint(self):
+        config = compose_config()
+        self.assertNotIn("PLATFORM_MCP_ALLOWED_HOSTS", config["services"]["api"]["environment"])
 
     def test_docker_release_gate_accepts_current_processor_ownership(self):
         config = compose_config()
@@ -283,15 +266,23 @@ sys.stdout.write(re.sub(pattern,replace,text))
                                   input=json.dumps(value), capture_output=True, text=True)
         accepted = validate(config)
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
-        for name in ("runtime", "web"):
+        for name in ("chat-worker", "api", "web"):
             with self.subTest(missing_image=name):
                 image = config["services"][name].pop("image")
                 self.assertNotEqual(validate(config).returncode, 0)
                 config["services"][name]["image"] = image
+        worker = config["services"]["chat-worker"]
+        worker["volumes"].append({"type": "bind", "source": "/var/run/docker.sock", "target": "/var/run/docker.sock"})
+        self.assertNotEqual(validate(config).returncode, 0)
+        worker["volumes"].pop()
+        worker["privileged"] = True
+        self.assertNotEqual(validate(config).returncode, 0)
+        del worker["privileged"]
+        self.assertEqual(validate(config).returncode, 0)
         del config["services"]["material-worker"]["depends_on"]["document-processor"]
         self.assertNotEqual(validate(config).returncode, 0)
 
-    def test_workspace_gc_must_share_the_runtime_directory_pool(self):
+    def test_workspace_gc_must_share_the_api_directory_pool(self):
         config = compose_config(CENTAERIS_WORKSPACE_DIRECTORY_POOL="test-pool")
         command = [os.sys.executable, str(ROOT / "scripts/workspace/verify-deployment-compose.py")]
         def validate():
@@ -362,7 +353,7 @@ sys.stdout.write(re.sub(pattern,replace,text))
         self.assertEqual(rustfs["environment"]["RUSTFS_CONSOLE_ENABLE"], "false")
         self.assertEqual(rustfs["volumes"][0]["source"], "artifact-data")
         self.assertEqual(rustfs["volumes"][0]["target"], "/data")
-        consumers = {"api", "api-init", "material-worker", "gc"}
+        consumers = {"api", "api-init", "chat-worker", "material-worker", "gc"}
         self.assertEqual(
             {name for name, service in services.items() if "ARTIFACT_S3_BUCKET" in service.get("environment", {})},
             consumers,
@@ -377,122 +368,38 @@ sys.stdout.write(re.sub(pattern,replace,text))
         self.assertEqual(services["api"]["depends_on"]["api-init"]["condition"], "service_completed_successfully")
         self.assertEqual(services["api-init"]["depends_on"]["rustfs"]["condition"], "service_started")
 
-    def test_runtime_compose_starts_without_a_cli_preflight(self):
-        runtime = compose_config()["services"]["runtime"]
-        self.assertEqual(runtime["entrypoint"], ["runtime_server"])
-        self.assertFalse(runtime.get("command"))
+    def test_chat_worker_uses_api_build_and_only_starts_after_initialization(self):
+        services = compose_config()["services"]
+        self.assertFalse({"runtime", "workspace-general", "platform-reconciler"} & services.keys())
+        worker = services["chat-worker"]
+        self.assertEqual(worker["image"], services["api"]["image"])
+        self.assertEqual(worker["entrypoint"], ["python", "manage.py", "run_chat_worker"])
+        self.assertEqual(worker["depends_on"]["api-init"]["condition"], "service_completed_successfully")
+        self.assertFalse(worker.get("privileged"))
+        self.assertFalse(worker.get("cap_add"))
+        self.assertFalse(any(m["type"] == "bind" for m in worker["volumes"]))
 
-    def test_sandbox_and_material_processor_default_to_runsc(self):
-        for values in ({}, {"OCI_RUNTIME": None, "MATERIAL_PROCESSOR_RUNTIME": None}):
-            services = compose_config(**values)["services"]
-            for service, variable in (("runtime", "OCI_RUNTIME"),
-                                      ("material-worker", "MATERIAL_PROCESSOR_RUNTIME")):
-                with self.subTest(values=values, service=service):
-                    self.assertEqual(services[service]["environment"][variable], "runsc")
-
-    def test_sandbox_and_material_processor_runtime_overrides_are_independent(self):
-        for sandbox, processor in (("runc", "runsc"), ("runsc", "runc")):
-            with self.subTest(sandbox=sandbox, processor=processor):
-                services = compose_config(OCI_RUNTIME=sandbox, MATERIAL_PROCESSOR_RUNTIME=processor,
-                    RUNTIME_NATIVE_SHARED_ADMISSION="0", RUNTIME_RUNSC_MAX_RUNNING_ENVIRONMENTS="",
-                    RUNTIME_RUNSC_IDLE_PAUSE_MS="")["services"]
-                self.assertEqual(services["runtime"]["environment"]["RUNTIME_NATIVE_SHARED_ADMISSION"], "0")
-                self.assertEqual(services["runtime"]["environment"]["OCI_RUNTIME"], sandbox)
-                self.assertEqual(services["material-worker"]["environment"]["MATERIAL_PROCESSOR_RUNTIME"], processor)
-
-    def test_compose_does_not_replace_an_explicit_invalid_runtime(self):
-        for value in ("", "RUNSC", "unknown", "runc,runsc"):
-            services = compose_config(OCI_RUNTIME=value, MATERIAL_PROCESSOR_RUNTIME=value)["services"]
-            for service, variable in (("runtime", "OCI_RUNTIME"),
-                                      ("material-worker", "MATERIAL_PROCESSOR_RUNTIME")):
-                with self.subTest(value=value, service=service):
-                    self.assertEqual(services[service]["environment"][variable], value)
+    def test_document_isolation_uses_fixed_runtime_and_resource_limits(self):
+        services = compose_config(OCI_RUNTIME="retired", MATERIAL_PROCESSOR_RUNTIME="retired")["services"]
+        self.assertNotIn("MATERIAL_PROCESSOR_RUNTIME", services["material-worker"]["environment"])
+        self.assertNotIn("OCI_RUNTIME", services["chat-worker"]["environment"])
+        processor = services["document-processor"]
+        self.assertEqual(processor["runtime"], "runc")
+        self.assertEqual(processor["user"], "10001:10001")
+        self.assertEqual(processor["network_mode"], "none")
+        self.assertTrue(processor["read_only"])
+        self.assertEqual(processor["cap_drop"], ["ALL"])
+        self.assertIn("no-new-privileges:true", processor["security_opt"])
+        self.assertEqual(processor["pids_limit"], 512)
+        self.assertEqual(int(processor["cpus"]), 4)
+        self.assertEqual(int(processor["mem_limit"]), 4 << 30)
 
     def test_default_sandbox_resources_reach_authorization_service(self):
-        for overrides in ({}, {"RUNTIME_NATIVE_SHARED_ADMISSION": None, "DOCKER_CREATE_CONCURRENCY": None,
-                              "RUNTIME_RUNSC_MAX_RUNNING_ENVIRONMENTS": None, "RUNTIME_RUNSC_IDLE_PAUSE_MS": None}):
-            services = compose_config(**overrides)["services"]
-            self.assertEqual(services["runtime"]["environment"]["RUNTIME_NATIVE_SHARED_ADMISSION"], "1")
-            self.assertEqual(services["runtime"]["environment"]["DOCKER_CREATE_CONCURRENCY"], "4")
-            self.assertIsNone(services["runtime"]["environment"].get("RUNTIME_RUNSC_MAX_RUNNING_ENVIRONMENTS"))
-            self.assertEqual(services["runtime"]["environment"]["RUNTIME_RUNSC_IDLE_PAUSE_MS"], "3000")
-            self.assertEqual(services["runtime"]["environment"]["AGENT_RUN_EXECUTION_MODE"], "perRun")
-            for service in ("api", "api-init"):
-                with self.subTest(service=service, overrides=overrides):
-                    environment = services[service]["environment"]
-                    self.assertEqual(environment["SANDBOX_CPU_MILLI"], "2000")
-                    self.assertEqual(environment["SANDBOX_MEMORY_BYTES"], "4294967296")
-
-
-    def test_runtime_postgres_connection_budgets_reach_runtime(self):
-        environment = compose_config()["services"]["runtime"]["environment"]
-        self.assertEqual(environment["RUNTIME_POSTGRES_POOL_SIZE"], "10")
-        self.assertEqual(environment["RUNTIME_POSTGRES_CONTROL_POOL_SIZE"], "2")
-        self.assertEqual(environment["RUNTIME_POSTGRES_CLEANUP_POOL_SIZE"], "2")
-        self.assertEqual(environment["RUNTIME_POSTGRES_LISTENER_LIMIT"], "8")
-        self.assertEqual(environment["RUNTIME_POSTGRES_CHECKOUT_TIMEOUT_MS"], "5000")
-        self.assertEqual(environment["RUNTIME_POSTGRES_CONNECT_TIMEOUT_MS"], "3000")
-
-    def test_resident_limits_keep_finite_defaults_with_example_or_unset_inputs(self):
-        documented = {}
-        for line in (ROOT / "docs/workspace/reference/Configuration.md").read_text(encoding="utf-8").splitlines():
-            columns = [column.strip().strip("`") for column in line.split("|")]
-            if len(columns) >= 4 and columns[1] in RESIDENT_LIMIT_DEFAULTS:
-                documented[columns[1]] = columns[2]
-        self.assertEqual(documented, RESIDENT_LIMIT_DEFAULTS)
-        for overrides in ({}, dict.fromkeys(RESIDENT_LIMIT_DEFAULTS)):
-            environment = compose_config(**overrides)["services"]["runtime"]["environment"]
-            for name, expected in RESIDENT_LIMIT_DEFAULTS.items():
-                with self.subTest(unset=bool(overrides), variable=name):
-                    self.assertEqual(environment.get(name), expected)
-
-    def test_unset_counts_leave_resource_budgets_and_idle_pause_in_charge(self):
-        for overrides in ({}, dict.fromkeys(RESIDENT_COUNT_VARIABLES)):
-            environment = compose_config(**overrides)["services"]["runtime"]["environment"]
-            for name in (*RESIDENT_COUNT_VARIABLES, "RUNTIME_RUNSC_MAX_RUNNING_ENVIRONMENTS"):
-                self.assertIsNone(environment.get(name))
-            self.assertEqual(environment["RUNTIME_RUNSC_IDLE_PAUSE_MS"], "3000")
-
-    def test_explicit_resident_limits_reach_runtime(self):
-        configured = {name: str(101 + index) for index, name in enumerate((*RESIDENT_LIMIT_DEFAULTS, *RESIDENT_COUNT_VARIABLES, "RUNTIME_RUNSC_MAX_RUNNING_ENVIRONMENTS"))}
-        environment = compose_config(**configured)["services"]["runtime"]["environment"]
-        for name, expected in configured.items():
-            with self.subTest(variable=name):
-                self.assertEqual(environment.get(name), expected)
-
-    def test_resident_host_headroom_overrides_reach_runtime(self):
-        configured = {
-            "RESIDENT_HOST_MEMORY_HEADROOM_BYTES": "1073741824",
-            "RESIDENT_HOST_CPU_HEADROOM_MILLI": "250",
-        }
-        environment = compose_config(**configured)["services"]["runtime"]["environment"]
-        for name, expected in configured.items():
-            with self.subTest(variable=name):
-                self.assertEqual(environment.get(name), expected)
-
-    def test_unset_resident_headroom_preserves_runtime_dynamic_defaults(self):
-        environment = compose_config(**dict.fromkeys(RESIDENT_HEADROOM_VARIABLES))["services"]["runtime"]["environment"]
-        for name in RESIDENT_HEADROOM_VARIABLES:
-            with self.subTest(variable=name):
-                # Compose renders unresolved pass-through values as null; this
-                # leaves the variable unset in the container, unlike "".
-                self.assertIsNone(environment.get(name))
-
-    def test_invalid_resident_values_reach_runtime_without_compose_fallback(self):
-        variables = (*RESIDENT_LIMIT_DEFAULTS, *RESIDENT_COUNT_VARIABLES, *RESIDENT_HEADROOM_VARIABLES)
-        for value in ("", "0", "-1", "not-an-integer"):
-            environment = compose_config(**dict.fromkeys(variables, value))["services"]["runtime"]["environment"]
-            for name in variables:
-                with self.subTest(variable=name, value=value):
-                    self.assertIn(name, environment)
-                    self.assertEqual(environment[name], value)
-
-    def test_runtime_ordinary_pool_default_and_overrides_render_in_compose(self):
-        for value, expected in ((None, "10"), ("6", "6"), ("10", "10")):
-            with self.subTest(configured=value):
-                environment = compose_config(RUNTIME_POSTGRES_POOL_SIZE=value)["services"]["runtime"]["environment"]
-                self.assertEqual(environment["RUNTIME_POSTGRES_POOL_SIZE"], expected)
-                self.assertEqual(environment["RUNTIME_POSTGRES_CONTROL_POOL_SIZE"], "2")
+        services = compose_config()["services"]
+        for service in ("api", "api-init"):
+            environment = services[service]["environment"]
+            self.assertEqual(environment["SANDBOX_CPU_MILLI"], "2000")
+            self.assertEqual(environment["SANDBOX_MEMORY_BYTES"], "4294967296")
 
     def test_django_pool_budget_only_reaches_asgi_api(self):
         services = compose_config()["services"]
@@ -502,12 +409,10 @@ sys.stdout.write(re.sub(pattern,replace,text))
             compose_config(API_POSTGRES_POOL_MAX_SIZE="0")["services"]["api"]["environment"]["API_POSTGRES_POOL_MAX_SIZE"],
             "0",
         )
-        for service in ("api-init", "material-worker", "material-scheduler", "title-worker", "gc", "mail-sender"):
+        for service in ("api-init", "chat-worker", "material-worker", "material-scheduler", "title-worker", "gc", "mail-sender"):
             with self.subTest(service=service):
                 self.assertNotIn("API_POSTGRES_POOL_MAX_SIZE", services[service]["environment"])
                 self.assertNotEqual(services[service]["environment"]["POSTGRES_APPLICATION_NAME"], "centaeris-api")
-        self.assertNotIn("POSTGRES_HOST", services["platform-reconciler"]["environment"])
-        self.assertNotIn("DATABASE_URL", services["platform-reconciler"]["environment"])
 
     def test_api_pool_default_and_explicit_overrides_render_in_compose(self):
         for value, expected in ((None, "10"), ("", "10"), ("0", "0"), ("6", "6"), ("10", "10")):
@@ -559,16 +464,24 @@ sys.stdout.write(re.sub(pattern,replace,text))
         config = compose_config()
         services = config["services"]
         processor_ref = services["document-processor"]["image"]
-        general_ref = services["workspace-general"]["image"]
+        api_ref = services["api"]["image"]
         images = {
             processor_ref: {"Id": "sha256:processor", "Config": {"Env": ["CENTAERIS_PROCESSOR_DEVICE=cpu"]}},
-            general_ref: {"Id": "sha256:general"},
+            api_ref: {"Id": "sha256:api"},
             "old-but-present:tag": {"Id": "sha256:old"},
         }
         gate.verify_images(config, images.__getitem__)
+        services["chat-worker"]["image"] = "old-but-present:tag"
+        with self.assertRaisesRegex(ValueError, "different image"):
+            gate.verify_images(config, images.__getitem__)
+        services["chat-worker"]["image"] = api_ref
         services["material-worker"]["environment"]["MATERIAL_PROCESSOR_IMAGE"] = "old-but-present:tag"
         with self.assertRaisesRegex(ValueError, "different image"):
             gate.verify_images(config, images.__getitem__)
+        services["chat-worker"]["image"] = "old-but-present:tag"
+        with self.assertRaisesRegex(ValueError, "different image"):
+            gate.verify_images(config, images.__getitem__)
+        services["chat-worker"]["image"] = api_ref
         services["material-worker"]["environment"]["MATERIAL_PROCESSOR_IMAGE"] = processor_ref
         services["material-worker"]["environment"]["MATERIAL_PROCESSOR_DEVICE"] = "gpu:0"
         with self.assertRaisesRegex(ValueError, "built device differs"):
@@ -580,23 +493,19 @@ sys.stdout.write(re.sub(pattern,replace,text))
                 config = compose_config(KNOWLEDGE_PROCESSOR_DEVICE=device,
                                         KNOWLEDGE_PROCESSOR_IMAGE="stale-image:old")
                 processor = config["services"]["document-processor"]
-                runtime = config["services"]["material-worker"]["environment"]
-                self.assertEqual(processor["image"], runtime["MATERIAL_PROCESSOR_IMAGE"])
-                self.assertNotEqual(runtime["MATERIAL_PROCESSOR_IMAGE"], "stale-image:old")
+                worker = config["services"]["material-worker"]["environment"]
+                self.assertEqual(processor["image"], worker["MATERIAL_PROCESSOR_IMAGE"])
+                self.assertNotEqual(worker["MATERIAL_PROCESSOR_IMAGE"], "stale-image:old")
                 self.assertEqual(processor["build"]["args"]["PROCESSOR_DEVICE"], device)
-                self.assertEqual(runtime["MATERIAL_PROCESSOR_DEVICE"], device)
-
-    def test_runtime_port_change_reaches_api_and_platform_client_uses_api(self):
-        services = compose_config(RUNTIME_PORT="9100")["services"]
-        runtime_url = f"http://runtime:{services['runtime']['environment']['RUNTIME_PORT']}"
-        self.assertEqual(services["api"]["environment"]["RUNTIME_URL"], runtime_url)
-        self.assertEqual(services["platform-reconciler"]["environment"]["API_INTERNAL_URL"], "http://api:8000")
+                self.assertEqual(worker["MATERIAL_PROCESSOR_DEVICE"], device)
 
     def test_compose_paths_remain_on_shared_named_volumes(self):
         services = compose_config(STORAGE_ROOT="/wrong/storage", PLUGIN_CATALOG_ROOT="/wrong/plugins")["services"]
         for name, variable, volume in [
             ("api", "STORAGE_ROOT", "storage-data"),
             ("gc", "STORAGE_ROOT", "storage-data"),
+            ("chat-worker", "STORAGE_ROOT", "storage-data"),
+            ("chat-worker", "PLUGIN_CATALOG_ROOT", "plugin-data"),
             ("api", "PLUGIN_CATALOG_ROOT", "plugin-data"),
             ("api-init", "PLUGIN_CATALOG_ROOT", "plugin-data"),
         ]:
@@ -604,31 +513,33 @@ sys.stdout.write(re.sub(pattern,replace,text))
                 service = services[name]
                 mount = next(v for v in service["volumes"] if v["source"] == volume)
                 self.assertEqual(service["environment"][variable], mount["target"])
-        runtime_plugin = next(v for v in services["runtime"]["volumes"] if v["source"] == "plugin-data")
-        self.assertTrue(runtime_plugin["read_only"])
-        self.assertEqual(runtime_plugin["target"], services["api"]["environment"]["PLUGIN_CATALOG_ROOT"])
+        worker_plugin = next(v for v in services["chat-worker"]["volumes"] if v["source"] == "plugin-data")
+        self.assertTrue(worker_plugin["read_only"])
+        self.assertEqual(worker_plugin["target"], services["api"]["environment"]["PLUGIN_CATALOG_ROOT"])
 
     def test_bundled_service_addresses_cannot_split(self):
         services = compose_config(API_INTERNAL_URL="http://wrong:1", REDIS_URL="redis://wrong:1",
                                   POSTGRES_HOST="wrong", POSTGRES_PORT="9999")["services"]
-        for name in ("runtime", "platform-reconciler"):
-            self.assertEqual(services[name]["environment"]["API_INTERNAL_URL"], "http://api:8000")
-        for name in ("api", "runtime"):
-            self.assertEqual(services[name]["environment"]["REDIS_URL"], "redis://redis:6379/0")
-        self.assertEqual(services["api"]["environment"]["POSTGRES_HOST"], "postgres")
-        self.assertEqual(services["api"]["environment"]["POSTGRES_PORT"], "5432")
-        self.assertIn("@postgres:5432/", services["runtime"]["environment"]["DATABASE_URL"])
+        for name in ("api", "chat-worker"):
+            env = services[name]["environment"]
+            self.assertNotIn("API_INTERNAL_URL", env)
+            self.assertNotIn("WORKSPACE_EXECUTOR", env)
+            self.assertFalse(any(key.startswith("RUNTIME_") for key in env))
+            self.assertEqual(env["REDIS_URL"], "redis://redis:6379/0")
+            self.assertEqual(env["POSTGRES_HOST"], "postgres")
+            self.assertEqual(env["POSTGRES_PORT"], "5432")
 
-    def test_api_drops_capabilities_and_blocks_privilege_gain(self):
-        api = compose_config()["services"]["api"]
-        self.assertEqual(api.get("cap_drop"), ["ALL"])
-        self.assertIn("no-new-privileges:true", api.get("security_opt", []))
+    def test_api_and_chat_worker_drop_capabilities_and_block_privilege_gain(self):
+        services = compose_config()["services"]
+        for name in ("api", "chat-worker"):
+            self.assertEqual(services[name].get("cap_drop"), ["ALL"])
+            self.assertIn("no-new-privileges:true", services[name].get("security_opt", []))
 
-    def test_only_execution_services_mount_docker_socket(self):
+    def test_only_document_processing_mounts_docker_socket(self):
         services = compose_config()["services"]
         holders = [name for name, service in services.items()
                    if any(v.get("source") == "/var/run/docker.sock" for v in service.get("volumes", []))]
-        self.assertEqual(set(holders), {"runtime", "material-worker"})
+        self.assertEqual(set(holders), {"material-worker"})
 
 
 if __name__ == "__main__":

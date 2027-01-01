@@ -149,7 +149,7 @@ class EnvironmentNetworkTests(OperationFixture, TestCase):
             run = AgentRun.objects.get(pk=accepted.json()["agentRunId"])
             self.assertEqual(run.environment.resource_defaults, resources)
             self.assertEqual(run.environment.resource_defaults_revision, revision)
-            self.assertEqual(run.authorization.payload["environmentProfile"]["resources"], resources)
+            self.assertEqual(run.authorization.payload["environmentPolicy"]["resources"], resources)
             runs.append(run)
         original_grants = [(deepcopy(run.authorization.payload), run.authorization.digest, run.authorization.signature)
             for run in runs]
@@ -157,7 +157,9 @@ class EnvironmentNetworkTests(OperationFixture, TestCase):
         for run, original in zip(runs, original_grants):
             run.refresh_from_db()
             self.assertEqual((run.authorization.payload, run.authorization.digest, run.authorization.signature), original)
-            self.assertEqual(run.environment.environment_profile, original[0]["environmentProfile"])
+            self.assertEqual(run.environment.network, original[0]["environmentPolicy"]["network"])
+            self.assertEqual(run.environment.resource_defaults, original[0]["environmentPolicy"]["resources"])
+            self.assertIsNone(run.environment.environment_profile)
         later = SessionEnvironment.objects.create(session=old)
         self.assertEqual(later.resource_defaults, new_resources)
         self.assertEqual(later.resource_defaults_revision, 3)
@@ -173,7 +175,7 @@ class EnvironmentNetworkTests(OperationFixture, TestCase):
         self.assertEqual(accepted.status_code, 202, accepted.content)
         run = AgentRun.objects.get(pk=accepted.json()["agentRunId"])
         self.assertEqual(run.environment.network, "publicInternet")
-        self.assertEqual(run.authorization.payload["environmentProfile"]["network"], "publicInternet")
+        self.assertEqual(run.authorization.payload["environmentPolicy"]["network"], "publicInternet")
         old.current_environment.refresh_from_db()
         self.assertEqual(old.current_environment.network, "disabled")
         run.environment.network = "disabled"

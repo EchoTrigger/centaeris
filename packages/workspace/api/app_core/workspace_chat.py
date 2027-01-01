@@ -1,13 +1,15 @@
 """Commit Web chat facts under the Session and Run locks held by the lease guard."""
 from itertools import groupby
 from operator import attrgetter
+import re
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Case, F, Max, When
 from django.utils import timezone
 
 from .material_receipts import CITABLE_TOOLS
 from .models import AgentRun, SessionEvent
+from .presentation_changes import session_change_key
 from .session_event import TERMINAL_STATES, project_committed_agent_run
 from .workspace_run_lease import WorkspaceRunLease, guard_workspace_run
 
@@ -80,7 +82,8 @@ def _valid_message(kind, data):
             and len(set(refs)) == len(refs))
 
 
-_PUBLIC_HISTORY = (*MESSAGE_FIELDS, "agent_run_started", *TERMINAL_STATES)
+_TURN_BOUNDARIES = ("model_request_started", "agent_run_execution_ended")
+_HISTORY_EVENTS = (*MESSAGE_FIELDS, "agent_run_started", *TERMINAL_STATES, *_TURN_BOUNDARIES)
 
 
 def _sealed_turn(records, session_id):
@@ -88,6 +91,7 @@ def _sealed_turn(records, session_id):
     user_seen = False
     answer_status = None
     terminal = None
+    turn = None
     for row in records:
         kind = row.kind
         if row.agent_run_sequence is None and kind == "tool_call_closure":
@@ -97,17 +101,44 @@ def _sealed_turn(records, session_id):
                 or kind in ("tombstone", "host_event_input", "assistant_text_delta")
                 or row.agent_run.session_id != session_id or row.workspace_id != row.agent_run.workspace_id):
             return False
-        if kind not in _PUBLIC_HISTORY:
+        if kind not in _HISTORY_EVENTS:
             continue
         event = row.wire
         data = event.get("payload")
-        if (not row.projects_to_agent_run_stream or not isinstance(data, dict) or event != {
-            "schemaVersion": "session.event.v1", "eventVersion": 1, "eventId": row.pk,
-            "sessionId": session_id, "agentRunId": row.agent_run_id, "turnId": row.agent_run.turn_id,
-            "sequence": row.sequence, "createdAtMs": row.createdAtMs, "type": kind, "payload": data,
-        }):
+        # A legacy run can span several model turns. Its final execution
+        # boundary and terminal event belong to the run itself.
+        if not isinstance(data, dict) or (turn == row.agent_run_id and kind not in TERMINAL_STATES):
             return False
         if kind == "agent_run_started":
+            turn = row.agent_run.turn_id
+        elif kind in TERMINAL_STATES and event.get("turnId") == row.agent_run_id:
+            # Recovery can commit a verified answer after its execution was
+            # already released. In that case only the terminal event is added.
+            turn = row.agent_run_id
+        elif kind == "agent_run_execution_ended":
+            checkpoint = data.get("lastCheckpointId")
+            if (data.get("outcome") == "lost" and data.get("retryable") is True
+                    and isinstance(checkpoint, str) and checkpoint.strip()):
+                if event.get("turnId") not in (turn, row.agent_run.turn_id):
+                    return False
+                turn = event["turnId"]
+            else:
+                turn = row.agent_run_id
+        elif (user_seen and kind in ("model_request_started", "turn_supplement")
+              and isinstance(event.get("turnId"), str)
+              and re.fullmatch(r"turn-[0-9a-f]{1,32}-[0-9a-f]{1,8}-[0-9a-f]{1,16}", event["turnId"])):
+            turn = event["turnId"]
+        if row.projects_to_agent_run_stream == (kind in _TURN_BOUNDARIES) or event != {
+            "schemaVersion": "session.event.v1", "eventVersion": 1, "eventId": row.pk,
+            "sessionId": session_id, "agentRunId": row.agent_run_id, "turnId": turn,
+            "sequence": row.sequence, "createdAtMs": row.createdAtMs, "type": kind, "payload": data,
+        }:
+            return False
+        if kind == "agent_run_started":
+            continue
+        if kind in _TURN_BOUNDARIES:
+            if not user_seen:
+                return False
             continue
         if kind == "user_message":
             if user_seen:
@@ -138,7 +169,7 @@ def sealed_chat_history(session_id):
         "agent_run_id", "agent_run__session_id", "agent_run__workspace_id", "agent_run__turn_id",
         "agent_run__status", "agent_run_sequence", "workspace_id", "sequence", "createdAtMs",
         "projects_to_agent_run_stream",
-    ).annotate(kind=F("payload__type"), wire=Case(When(payload__type__in=_PUBLIC_HISTORY, then="payload")))
+    ).annotate(kind=F("payload__type"), wire=Case(When(payload__type__in=_HISTORY_EVENTS, then="payload")))
     # Exhaust the server-side cursor before releasing the admission savepoint,
     # even when a rejected turn stops consuming its own records early.
     sealed = True
@@ -149,19 +180,25 @@ def sealed_chat_history(session_id):
     return sealed and not required
 
 
-def begin_chat_locked(run, *, history_after=0) -> list[dict]:
+def begin_chat_locked(run, *, history_after=0, turn_ends=None) -> list[dict]:
     if run.tailPolicy != "append":
         raise ValueError("chat_input_unsupported")
     history = SessionEvent.objects.filter(session_id=run.session_id)
     if not sealed_chat_history(run.session_id):
         raise ValueError("chat_history_unsupported")
     messages = []
-    for event in history.filter(
+    events = history.filter(
         sequence__gt=history_after, agent_run__status="completed", payload__type__in=MESSAGE_FIELDS,
-    ).order_by("sequence").values_list("payload", flat=True):
-        kind = event["type"]
-        role = "assistant" if kind == "assistant_message" else "user"
-        messages.append({"role": role, "content": event["payload"][MESSAGE_FIELDS[kind]]})
+    ).order_by("sequence").values_list("agent_run_id", "sequence", "payload")
+    # A Run can have several answers separated by accepted supplements.
+    # Only its last message seals a prefix that can be summarized.
+    for _, turn in groupby(events, key=lambda row: row[0]):
+        for _, sequence, event in turn:
+            kind = event["type"]
+            role = "assistant" if kind == "assistant_message" else "user"
+            messages.append({"role": role, "content": event["payload"][MESSAGE_FIELDS[kind]]})
+        if turn_ends is not None:
+            turn_ends[len(messages)] = sequence
     if run.startedAt is None:
         _start(run)
     return [*messages, {"role": "user", "content": run.prompt}]
@@ -172,10 +209,13 @@ def append_text(lease: WorkspaceRunLease, text: str):
         append_locked(run, ("assistant_text_delta", {"text": text}))
 
 
-def deliver_response(run, attempt_id, response, route_digest, *, history_after, remote):
+def deliver_response(run, attempt_id, response, route_digest, *, history_after, remote, context_tokens, breakdown):
     # The ModelRunLog row is locked. If COMMIT succeeded but the caller lost
     # its acknowledgement, retry the same delivery without appending twice.
-    payload = {"attemptId": attempt_id, "response": response, "routeDigest": route_digest}
+    payload = {
+        "attemptId": attempt_id, "response": response, "routeDigest": route_digest,
+        "maxContextTokens": context_tokens, "contextTokenBreakdown": breakdown,
+    }
     if remote and not run.events.filter(payload__type="model_response").exclude(
         payload__payload__attemptId=attempt_id,
     ).exists():
@@ -183,13 +223,21 @@ def deliver_response(run, attempt_id, response, route_digest, *, history_after, 
         payload["workspaceTools"] = remote
     if history_after:
         payload["historyAfter"] = history_after
+    if deliver_attempt(run, "model_response", payload):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT public.workspace_presentation_bump_v1(%s)", [session_change_key(run.session_id, "context")])
+
+
+def deliver_attempt(run, kind, payload):
     prior = run.events.filter(
-        payload__type="model_response", payload__payload__attemptId=attempt_id,
+        payload__type=kind, payload__payload__attemptId=payload["attemptId"],
     ).values_list("payload", flat=True).first()
     if prior is None:
-        append_locked(run, ("model_response", payload))
-    elif prior["payload"] != payload:
+        append_locked(run, (kind, payload))
+        return True
+    if prior["payload"] != payload:
         raise ValueError("chat_response_conflict")
+    return False
 
 
 def append_tool_result_locked(run, identity, result, *, summary, state="successWithOutput"):
@@ -204,8 +252,8 @@ def append_tool_result_locked(run, identity, result, *, summary, state="successW
     }))
 
 
-def response_text(response):
-    """Match getOutputText for the SDK's text agent and supported response items."""
+def response_text(response, *, summary=False):
+    """Summary calls join every text block. Final answers follow SDK getOutputText."""
     if not isinstance(response, dict) or not isinstance(response.get("output"), list):
         raise ValueError("chat_response_invalid")
     messages = []
@@ -227,7 +275,7 @@ def response_text(response):
                 messages.append("".join(blocks))
             case _:
                 raise ValueError("chat_response_invalid")
-    text = "".join(messages if segmented else messages[-1:])
+    text = "".join(messages if summary or segmented else messages[-1:])
     if not text.strip() or "\0" in text:
         raise ValueError("chat_answer_missing")
     return text

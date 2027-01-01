@@ -10,7 +10,6 @@ import redis
 
 from .credentials import CredentialDecryptionError, decrypt_credential_secret
 from .decision_models import decision_routes, dispatch_authority, linked_credentials
-from .delegated_execution import current_execution_lease
 from .material_context import indexed_text
 from .material_contract import KnowledgeError, sha256_bytes
 from .material_identity import canonical_json, representation_id, require_representation_input
@@ -127,15 +126,12 @@ def _score(pool, query, refresh, digest, workspace_id):
         nonlocal execution
         access, current, call_pk = refresh()
         run, child = access.agent_run, access.child
-        if access.workspace_lease is not None:
-            with guard_workspace_run(access.workspace_lease) as current_run:
-                if child or current_run.pk != run.pk or current_run.authorization.digest != access.authorization_digest:
-                    raise KnowledgeError("material_search_refresh_required")
-                lease_owner = str(access.workspace_lease.token)
-        else:
-            lease_owner = current_execution_lease(
-                run, access.authorization_digest, child.job_id if child else None, child.lease_owner if child else None,
-            )
+        if access.workspace_lease is None or child:
+            raise KnowledgeError("material_search_refresh_required")
+        with guard_workspace_run(access.workspace_lease) as current_run:
+            if current_run.pk != run.pk or current_run.authorization.digest != access.authorization_digest:
+                raise KnowledgeError("material_search_refresh_required")
+            lease_owner = str(access.workspace_lease.token)
         # A replacement worker cannot inherit the original batch or its reservation.
         observed = (call_pk, run.pk, run.membership_ref, access.authorization_digest, lease_owner, child)
         if (not lease_owner or run.workspace_id != workspace_id or (not child and run.status != "running")
@@ -181,7 +177,7 @@ def _score(pool, query, refresh, digest, workspace_id):
         return DispatchGrant(secret, dispatch_authority(
             workspace_id=workspace_id, membership_id=access.agent_run.membership_ref, access=access,
             lease_owner=lease_owner, call_ref=call_pk, revision=binding.revision, route=route, credential=identity,
-        ), via_worker=access.workspace_lease is not None)
+        ))
 
     scores = score_passages(
         endpoint=route.endpoint, model=binding.model, started_at=started_at,

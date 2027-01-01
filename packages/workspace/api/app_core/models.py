@@ -1,3 +1,5 @@
+import hashlib
+import json
 import secrets
 import unicodedata
 import uuid
@@ -1563,7 +1565,7 @@ class EnvironmentMaintenanceOperation(models.Model):
 
 
 class EnvironmentMaintenanceGrant(models.Model):
-    """Append-only signatures; cleanup renewal never rewrites execution authority."""
+    """Append-only signatures retained for historical maintenance operations."""
     id = models.CharField(primary_key=True, max_length=64, default=new_environment_maintenance_grant_id)
     operation = models.ForeignKey(EnvironmentMaintenanceOperation, on_delete=models.PROTECT, related_name="grants")
     previous_controller_epoch = models.PositiveBigIntegerField()
@@ -1587,8 +1589,16 @@ class EnvironmentMaintenanceGrant(models.Model):
     def save(self, *args, **kwargs):
         if not self._state.adding:
             raise ValueError("maintenance_grant_immutable")
-        from .environment_maintenance import _digest
-        digest = _digest(self.payload)
+        if not isinstance(self.payload, dict) or not self.payload:
+            raise ValueError('maintenance_grant_payload_invalid')
+        try:
+            encoded = json.dumps(self.payload, ensure_ascii=False, allow_nan=False,
+                                 sort_keys=True, separators=(',', ':')).encode()
+        except (TypeError, ValueError, RecursionError):
+            raise ValueError('maintenance_grant_payload_invalid') from None
+        if len(encoded) > 64 * 1024:
+            raise ValueError('maintenance_grant_payload_invalid')
+        digest = 'sha256:' + hashlib.sha256(encoded).hexdigest()
         if self.digest not in ('', digest):
             raise ValueError('maintenance_grant_digest_invalid')
         self.digest = digest
@@ -1945,6 +1955,7 @@ class ChatChild(models.Model):
     lease_token = models.UUIDField(null=True)
     lease_expires_at = models.DateTimeField(null=True)
     attempt_id = models.CharField(max_length=64, unique=True, null=True)
+    rejected_attempt_id = models.CharField(max_length=64, unique=True, null=True)
     result = models.TextField(default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

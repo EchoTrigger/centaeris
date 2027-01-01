@@ -100,10 +100,11 @@ maintained indefinitely, and may be redistributed under the applicable license.
 Discuss changes to a public protocol, persisted schema, extension contract, or
 architecture boundary before implementation.
 
-Keep `packages/core` host-agnostic. Public JSON and Host fields use exact
-`camelCase`; model-visible tools and parameters use canonical
-`lower_snake_case`. Unsupported versions and unknown fields fail rather than
-gaining compatibility aliases.
+The Workspace API owns authorization, durable state and accounting. Keep
+the TypeScript agent loop in the Worker. Public JSON fields use exact
+`camelCase`. Model-visible tools and parameters use `lower_snake_case`.
+Reject unknown fields and unsupported schema versions. Cover persisted
+data changes with upgrade tests.
 
 ### State ownership and lifecycle
 
@@ -148,15 +149,9 @@ Do not turn removed implementation names or source spellings into permanent
 blacklists. Preserve behavior and contract coverage when replacing brittle
 tests; static architecture checks require a documented invariant.
 
-Every Rust change runs:
-
-```powershell
-cargo test --locked -p centaeris-core query_loop
-```
-
-Before merging a change, run the relevant focused gate and the full commands
-described in [Testing](docs/development/Testing.md) and the
-[release gate](docs/eval/ReleaseGate.md).
+Run the relevant [source and integration checks](docs/development/Testing.md).
+For deployment changes, follow the
+[Workspace release gate](docs/workspace/eval/ReleaseGate.md).
 
 ## Repository boundary and third-party material
 

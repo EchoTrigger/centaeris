@@ -143,10 +143,9 @@ test('Session information docks beside chat, floats over messages during preview
           const url = new URL(input.url ?? input, location.href);
           const sessionId = 'session-4';
           if (url.pathname.endsWith('/context-usage')) return Response.json({ schema: 'session.context_usage.v1', sessionId,
-            contextUsage: { usedTokens: 233000, maxContextTokens: 272000, updatedAt: 1800000000000, isCompacting: false, breakdown: {
-              messageTokens: 165000, systemToolTokens: 11000, systemPromptTokens: 10000, skillsTokens: 4000,
+            contextUsage: { usedTokens: 200000, maxContextTokens: 272000, breakdown: {
+              messageTokens: 165000, systemToolTokens: 11000, systemPromptTokens: 10000,
               mcpToolTokens: 10000, mcpTools: [{ name: 'lookup', providerId: 'docs', tokens: 10000 }],
-              autoCompactBufferTokens: 33000, freeSpaceTokens: 39000,
             } } });
           if (url.pathname.endsWith('/outputs')) {
             const first = !url.searchParams.has('cursor');
@@ -167,7 +166,7 @@ test('Session information docks beside chat, floats over messages during preview
         };
         document.querySelector('button[aria-label="Session information"]').click();
       });
-      await waitFor(() => evaluate("document.body.textContent.includes('74% used') && document.querySelector('button[title=\"demo.txt\"]') !== null"), 'usage excluding reserved space and first output');
+      await waitFor(() => evaluate("document.body.textContent.includes('74% used') && document.querySelector('button[title=\"demo.txt\"]') !== null"), 'delivered prompt usage and first output');
       const measure = () => evaluate(() => {
         const panel = document.querySelector('aside[aria-label="Session information"]');
         const rect = panel.getBoundingClientRect();

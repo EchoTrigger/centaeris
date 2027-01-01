@@ -158,6 +158,17 @@ class WorkspaceSnapshotGcTests(TestCase):
         )]
 
 
+    def test_worker_retains_live_roots_without_asking_the_retired_service(self):
+        active, active_run = self.create_owner()
+        retained = self.snapshot(session=active, run=active_run, current=True)
+        deleted, run = self.create_owner(purged=True)
+        purged = self.snapshot(session=deleted, run=run, current=True)
+        with patch("urllib.request.urlopen") as request:
+            self.collect()
+            request.assert_not_called()
+        self.assertTrue(default_storage.exists(retained))
+        self.assertFalse(default_storage.exists(purged))
+
     def test_only_session_purge_reclaims_its_files_after_retention(self):
         children = self.session_pair()
         keys = self.child_keys(children)

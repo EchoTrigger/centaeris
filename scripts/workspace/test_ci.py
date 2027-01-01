@@ -14,40 +14,18 @@ spec.loader.exec_module(ci)
 
 
 class PortableCITests(unittest.TestCase):
-    def test_workspace_harbor_runs_with_pinned_dependency_early_in_support_stage(self):
-        harbor = ["uv", "run", "--no-project", "--with", "harbor==0.21.0", "python", "-B",
-                  "-m", "unittest", "discover", "-s", "scripts/harbor", "-p", "test_workspace*.py"]
-        config = {"services": {"document-processor": {}, "workspace-general": {},
-                  "runtime": {"depends_on": {"workspace-general": {"condition": "service_completed_successfully"}}},
-                  "material-worker": {"depends_on": {"document-processor": {"condition": "service_completed_successfully"}}}}}
-        for stage in ci.STAGES:
-            with self.subTest(stage=stage):
-                calls = []
-                def record(label, args, **kwargs):
-                    calls.append(args)
-                    return json.dumps(config)
-                with patch.object(ci, "run", record):
-                    ci.main(stage=stage)
-                self.assertEqual(calls.count(harbor), 1 if stage in ("Support", "All") else 0)
-                if stage in ("Support", "All"):
-                    adapter = calls.index(harbor)
-                    self.assertLess(adapter, next(i for i, command in enumerate(calls)
-                                                  if "scripts/workspace/python_test_gate.py" in command))
-
     def test_support_failure_reports_failure_after_other_independent_checks(self):
         calls = []
-        def fail_adapter(label, args, **kwargs):
+        def fail_discovery(label, args, **kwargs):
             calls.append(args)
-            if "harbor==0.21.0" in args:
+            if args[-2:] == ["scripts/workspace/python_test_gate.py", "gate"]:
                 raise subprocess.CalledProcessError(1, args)
-            return json.dumps({"services": {"document-processor": {}, "workspace-general": {},
-                "runtime": {"depends_on": {"workspace-general": {"condition": "service_completed_successfully"}}},
-                "material-worker": {"depends_on": {"document-processor": {"condition": "service_completed_successfully"}}}}})
-        with patch.object(ci, "run", fail_adapter):
-            with self.assertRaisesRegex(RuntimeError, "Workspace Harbor adapter regressions"):
+        with patch.object(ci, "run", fail_discovery):
+            with self.assertRaisesRegex(RuntimeError, "Python discovery gate regressions"):
                 ci.main(stage="Support")
-        self.assertTrue(any("scripts/workspace/python_test_gate.py" in command for command in calls))
-        self.assertFalse(any("scripts/workspace/runtime_outbox_gate.py" in command for command in calls))
+        self.assertTrue(any(command[-2:] == ["scripts/workspace/python_test_gate.py", "document_processor"]
+                            for command in calls))
+        self.assertFalse(any(command[-2:] == ["scripts/workspace/python_test_gate.py", "api"] for command in calls))
 
     def test_compose_structure_chooses_isolated_capacity_inputs_without_changing_host_environment(self):
         host_environment = {key: value for key, value in os.environ.items()
@@ -62,26 +40,31 @@ class PortableCITests(unittest.TestCase):
             self.assertEqual(environment["UPLOAD_TEMP_MAX_BYTES"], "4194304")
             self.assertEqual(environment["UPLOAD_MAX_CONCURRENT"], "2")
             self.assertEqual(environment["WORK_RETURN_AUDIT_INTERVAL_SECONDS"], "3600")
-            self.assertEqual(environment["ENVIRONMENT_EXECUTION_HELPER"], "/opt/centaeris/host/execution_agent")
+            self.assertNotIn("ENVIRONMENT_EXECUTION_HELPER", environment)
             self.assertEqual(dict(os.environ), host_environment)
             self.assertNotIn("UPLOAD_BODY_MAX_BYTES", os.environ)
 
-    def test_web_prepares_rust_and_core_before_parallel_tests(self):
+    def test_web_prepares_locked_dependencies_without_a_runtime_build(self):
         for stage in ("Web", "All"):
             with self.subTest(stage=stage):
                 calls = []
                 def record(label, args, **kwargs):
                     calls.append(args)
-                    return json.dumps({"services": {"document-processor": {}, "workspace-general": {},
-                        "runtime": {"depends_on": {"workspace-general": {"condition": "service_completed_successfully"}}},
+                    return json.dumps({"services": {"document-processor": {}, "api-init": {},
+                        "chat-worker": {"depends_on": {"api-init": {"condition": "service_completed_successfully"}}},
                         "material-worker": {"depends_on": {"document-processor": {"condition": "service_completed_successfully"}}}}})
                 with patch.object(ci, "run", record):
                     ci.main(stage=stage)
-                toolchain = calls.index(["rustup", "show", "active-toolchain"])
-                source = calls.index(["node", "scripts/workspace/core-source.mjs"])
+                install = next(i for i, command in enumerate(calls) if "--frozen-lockfile" in command)
                 tests = next(i for i, command in enumerate(calls) if "test:unit" in command)
-                self.assertLess(toolchain, source)
-                self.assertLess(source, tests)
+                self.assertLess(install, tests)
+                native = [cmd for cmd in calls if cmd[0] in {"rustup", "cargo"}]
+                if stage == "Web":
+                    self.assertFalse(native)
+                else:
+                    self.assertTrue(native)
+                    for cmd in native:
+                        self.assertIn("packages/workspace/installer/Cargo.toml", cmd)
         with patch.object(ci, "run", side_effect=RuntimeError("preparation failed")) as run:
             with self.assertRaises(RuntimeError):
                 ci.main(stage="Web")
@@ -93,8 +76,8 @@ class PortableCITests(unittest.TestCase):
     def test_backend_matrix_partitions_every_backend_check_exactly_once(self):
         selected = {}
         enabled = {"condition": "service_completed_successfully"}
-        config = {"services": {"document-processor": {}, "workspace-general": {},
-                  "runtime": {"depends_on": {"workspace-general": enabled}},
+        config = {"services": {"document-processor": {}, "api-init": {},
+                  "chat-worker": {"depends_on": {"api-init": enabled}},
                   "material-worker": {"depends_on": {"document-processor": enabled}}}}
         for stage in ci.STAGES:
             calls = []
@@ -105,7 +88,7 @@ class PortableCITests(unittest.TestCase):
         self.assertEqual(backend, selected["All"] - selected["Rust"] - selected["Web"])
         self.assertEqual(sum(len(selected[stage]) for stage in ci.BACKEND_STAGES), len(backend))
 
-    def test_api_matrix_splits_django_and_runs_the_mcp_gate_once(self):
+    def test_api_matrix_runs_each_selected_django_partition_once(self):
         for part in (None, "regular", "migrations"):
             with self.subTest(part=part), patch.object(ci, "run") as run:
                 ci.main(stage="ApiPostgres", api_part=part)
@@ -113,14 +96,13 @@ class PortableCITests(unittest.TestCase):
                 django = [cmd[cmd.index("scripts/workspace/python_test_gate.py") + 1:]
                           for cmd in calls if "scripts/workspace/python_test_gate.py" in cmd]
                 self.assertEqual(django, [["api", "--api-part", part]] if part else [["api"]])
-                self.assertEqual(sum("scripts/workspace/platform-mcp-client-gate.py" in cmd for cmd in calls),
-                                 int(part != "migrations"))
+                self.assertEqual(len(calls), 1)
         with self.assertRaises(ValueError):
             ci.main(stage="All", api_part="regular")
 
     def test_web_checks_shared_types_and_component_interactions(self):
-        config = {"services": {"document-processor": {}, "workspace-general": {},
-            "runtime": {"depends_on": {"workspace-general": {"condition": "service_completed_successfully"}}},
+        config = {"services": {"document-processor": {}, "api-init": {},
+            "chat-worker": {"depends_on": {"api-init": {"condition": "service_completed_successfully"}}},
             "material-worker": {"depends_on": {"document-processor": {"condition": "service_completed_successfully"}}}}}
         for skip in (False, True):
             calls = []
@@ -133,8 +115,8 @@ class PortableCITests(unittest.TestCase):
     def test_gate_preserves_backend_checks_and_frontend_skip_scope(self):
         for skip in (False, True):
             calls = []
-            config = {"services": {"document-processor": {}, "workspace-general": {},
-                      "runtime": {"depends_on": {"workspace-general": {"condition": "service_completed_successfully"}}},
+            config = {"services": {"document-processor": {}, "api-init": {},
+                      "chat-worker": {"depends_on": {"api-init": {"condition": "service_completed_successfully"}}},
                       "material-worker": {"depends_on": {"document-processor": {"condition": "service_completed_successfully"}}}}}
             def record(label, args, **kwargs):
                 calls.append(args)
@@ -143,9 +125,8 @@ class PortableCITests(unittest.TestCase):
                 ci.main(skip)
             self.assertTrue(any("build" in c and "web" in c for c in calls))
             self.assertEqual(any("test:unit" in c for c in calls), not skip)
-            for script in ("scripts/workspace/runtime_outbox_gate.py", "scripts/workspace/agent-run-authorization-gate.py",
-                           "scripts/workspace/transcript-schema.py", "scripts/workspace/test_transcript_schema.py",
-                           "scripts/workspace/platform-mcp-client-gate.py", "scripts/workspace/retained_acceptance"):
+            for script in ("scripts/workspace/transcript-schema.py", "scripts/workspace/test_transcript_schema.py",
+                           "scripts/workspace/retained_acceptance"):
                 self.assertTrue(any(script in c for c in calls), script)
             self.assertTrue(any("scripts/workspace/python_test_gate.py" in c and "api" == c[-1] for c in calls))
 

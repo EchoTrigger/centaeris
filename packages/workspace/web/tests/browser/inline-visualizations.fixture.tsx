@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { parseVisual } from "@centaeris/visuals/contract";
-import visualCases from "../../../../core/tests/fixtures/visualizations.json";
+import visualCases from "../../../../visuals/tests/fixtures/visualizations.json";
 import { MarkdownContent } from "../../src/chat/MarkdownContent";
 import "../../src/globals.css";
 

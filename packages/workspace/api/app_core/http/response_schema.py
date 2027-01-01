@@ -1,7 +1,7 @@
 from typing import Annotated, Literal
 
 from ninja.responses import codes_4xx, codes_5xx
-from pydantic import Field, JsonValue
+from pydantic import Field, JsonValue, model_validator
 
 from app_core.feature_access import WorkspaceNavigationItem
 
@@ -244,29 +244,30 @@ class WorkspaceSkillDetailEnvelope(StrictSchema):
 
 
 class ContextMcpToolResponse(StrictSchema):
-    provider_id: str
-    name: str
-    tokens: int
+    provider_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    tokens: int = Field(gt=0)
 
 
 class ContextTokenBreakdownResponse(StrictSchema):
-    system_prompt_tokens: int
-    system_tool_tokens: int
-    mcp_tool_tokens: int
-    skills_tokens: int
-    message_tokens: int
-    auto_compact_buffer_tokens: int
-    free_space_tokens: int
+    system_prompt_tokens: int = Field(ge=0)
+    system_tool_tokens: int = Field(ge=0)
+    mcp_tool_tokens: int = Field(ge=0)
+    message_tokens: int = Field(ge=0)
     mcp_tools: list[ContextMcpToolResponse]
+
+    @model_validator(mode="after")
+    def validate_tools(self):
+        if (len({tool.name for tool in self.mcp_tools}) != len(self.mcp_tools)
+                or sum(tool.tokens for tool in self.mcp_tools) != self.mcp_tool_tokens):
+            raise ValueError("session_context_usage_mcp_tools_invalid")
+        return self
 
 
 class ContextUsageResponse(StrictSchema):
-    used_tokens: int
-    max_context_tokens: int
-    used_percentage: int
-    updated_at: int
-    is_compacting: bool
-    breakdown: ContextTokenBreakdownResponse
+    used_tokens: int | None = Field(ge=0)
+    max_context_tokens: int | None = Field(gt=0)
+    breakdown: ContextTokenBreakdownResponse | None
 
 
 class SessionContextUsageEnvelope(StrictSchema):

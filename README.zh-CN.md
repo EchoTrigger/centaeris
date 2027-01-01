@@ -6,11 +6,9 @@
 
 [English](README.md) | 简体中文
 
-**通用开源智能体平台**
+在浏览器里跨文档提问，点击引用核对原文。团队可以在工作区内使用已获授权的模型、共享资料、技能和 MCP 工具。
 
-Centaeris 为个人和组织提供知识检索、工具调用与技能执行能力。你可以跨文档提问，点击引用核对原文，通过 MCP 接入工具，并在隔离环境中执行任务。Web 工作台和 Windows 客户端共用 Rust 执行核心。
-
-[Workspace 自托管](docs/workspace/operations/SelfHosting.md) · [Windows TUI](docs/getting-started/Windows.md) · [文档](docs/README.md) · [架构](docs/workspace/architecture/Architecture.md) · [许可证](LICENSE) · [问题与建议](https://github.com/EchoTrigger/centaeris/issues)
+[Workspace 自托管](docs/workspace/operations/SelfHosting.md) · [文档](docs/README.md) · [架构](docs/workspace/architecture/Architecture.md) · [许可证](LICENSE) · [问题与建议](https://github.com/EchoTrigger/centaeris/issues)
 
 ![Web 工作台综合两份资料回答校园雨水花园选址与植物搭配问题，右侧高亮显示选中引用的原文。](assets/workspace-citations.png)
 
@@ -22,57 +20,22 @@ Centaeris 为个人和组织提供知识检索、工具调用与技能执行能�
 
 在自己的服务器上部署 Centaeris，通过浏览器管理工作区、接入模型、上传资料并执行智能体任务。你可以为成员分配共享资料的访问权限。
 
-首发部署目标为 Debian 13 amd64 专用服务器。宿主需要支持 XFS 项目配额、Docker 经典 `overlay2` 和 gVisor。
+安装器面向 Debian 13 amd64 专用服务器。宿主需要 Docker Engine 28 或更高版本、Docker Compose、cgroup v2 和 `runc`。API 和对话 Worker 使用同一镜像。普通对话无需启动本地计算环境。启用本地工具后，宿主服务按需执行命令。每份文档都在独立容器中处理，根文件系统只读，网络禁用。
 
 [查看自托管指南](docs/workspace/operations/SelfHosting.md)
 
-## Windows TUI
-
-在本地项目中使用交互式终端完成开发任务，也可以通过无头模式或 stdio RPC 将 Centaeris 集成到其他工具。
-
-[查看 Windows 安装指南](docs/getting-started/Windows.md)
-
 ## 开发
 
-### 仓库结构
-
-| 包 | 职责 |
+| 源码 | 职责 |
 | --- | --- |
-| [`packages/core`](packages/core/README.md) | 运行时语义与契约 |
-| [`packages/agent`](packages/agent/README.md) | Rust Agent SDK 与本地执行适配器 |
-| [`packages/sdk`](packages/sdk/README.md) | 类型化 TypeScript 会话客户端 |
-| [`packages/cli/runtime`](packages/cli/runtime/README.md) | 进程内本地 Runtime |
-| [`packages/sqlite`](packages/sqlite/README.md) | SQLite RuntimeStore 适配器 |
-| [`packages/mcp`](packages/mcp/README.md) | MCP 适配器 |
-| [`packages/model-catalog`](packages/model-catalog/README.md) | Rust 模型目录 |
-| [`packages/model-http`](packages/model-http/Cargo.toml) | 共享模型 HTTP 与流传输 |
-| [`packages/electron-shell`](packages/electron-shell/README.md) | 暂未启用的 Electron 底座 |
-| [`packages/cli`](packages/cli/README.md) | 交互终端、Print、JSON 和 RPC 入口 |
-| [`packages/ui`](packages/ui/README.md) | 共享前端基础 |
-| [`packages/visuals`](packages/visuals/package.json) | 共享可视化渲染 |
-| [`packages/workspace/api`](packages/workspace/api/README.md) | 托管控制平面 |
-| [`packages/workspace/runtime`](packages/workspace/runtime/README.md) | 托管 Runtime 适配器 |
-| [`packages/workspace/executor`](packages/workspace/executor/README.md) | 托管执行代理与沙箱工具 |
-| [`packages/workspace/web`](packages/workspace/web/README.md) | 托管 Web 界面 |
-| [`packages/workspace/documents`](packages/workspace/documents/README.md) | 材料处理服务 |
+| [Web](packages/workspace/web/) | 浏览器界面 |
+| [API](packages/workspace/api/) | 工作区权限、会话、模型策略和存储 |
+| [Agent Worker](packages/workspace/agent-worker/) | TypeScript 智能体执行与工具调用 |
+| [本地计算](packages/workspace/local-compute/) | 可选的本地工具依赖 |
+| [文档处理器](packages/workspace/documents/) | 在隔离环境中处理文档，供检索和引用使用 |
+| [安装器](packages/workspace/installer/) | 宿主检查、首次安装与升级 |
 
-`system-skills/` 为本地产品内置 Skill，`skills/system/` 为托管产品内置 Skill，两者均不属于 workspace 包。各包 README 目前仅提供英文版本。
-
-目录及产品边界见[源码统一说明](docs/development/SourceUnification.md)，托管产品文档见[Workspace 文档索引](docs/workspace/README.md)。根目录统一依赖与 Compose 入口，各产品分别构建、验证和发行。
-
-### 从源码构建
-
-环境要求：`rust-toolchain.toml` 指定的 Rust、Node.js 22.21.0、pnpm 12.10.1 和 Python 3.12。
-
-```sh
-python3 scripts/ci.py Source
-```
-
-Windows 使用 `python`。跨平台源码检查见[开发指南](docs/development/Building.md)；完整 Windows 构建和首次运行说明见 [Windows 配置指南](docs/getting-started/Windows.md)。运行时和测试无需安装 Plugin。TUI 发行包内置本仓库的公开 System Skills；其他扩展仍是单独版本化的资源。
-
-## 文档
-
-请从[文档索引](docs/README.md)开始，按用户配置、运行时概念、公共契约、开发和发布验证查阅。文档正文目前主要使用英文。
+参阅[源码构建](docs/development/Building.md)、[测试指南](docs/development/Testing.md)和[源码职责划分](docs/development/SourceUnification.md)。
 
 ## 参与贡献
 

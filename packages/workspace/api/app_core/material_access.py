@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from .assets import DeferredInputResolutionError
 from .delegated_execution import ChildExecution
-from .deferred_input import DeferredInputBindingError, input_storage_batch
+from .deferred_input import DeferredInputBindingError, input_storage_batch, verify_input_run
 from .material_contract import BoundInput, KnowledgeError
 from .material_identity import processing_spec_digest, representation_id
 from .models import AgentRun, SessionAssetLink
@@ -41,6 +41,15 @@ class MaterialAccess:
     authorization_digest: str
     child: ChildExecution | None = None
     workspace_lease: "WorkspaceRunLease | None" = None
+
+
+def authorize_context(context: MaterialAccessContext) -> MaterialAccess:
+    access = authorize_material_access(context)
+    try:
+        verify_input_run(access.agent_run, context.authorization_digest)
+    except (DeferredInputBindingError, DeferredInputResolutionError) as error:
+        raise KnowledgeError("knowledge_authorization_mismatch", 403) from error
+    return access
 
 
 def authorize_material_access(context: MaterialAccessContext) -> MaterialAccess:

@@ -1,5 +1,8 @@
 # Local interactive terminals
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/reference/LocalTerminals.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 The local Runtime owns each PTY, independently of Agent Session/AgentRun semantics.
 A terminal records its originating workspace and optional chat ID; changing the
 current workspace does not move a running terminal. Its recorded workspace is the

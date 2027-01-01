@@ -1,14 +1,19 @@
 # Shared source and product boundaries
 
-Shared runtime foundations, the Rust Agent SDK, local clients, and frontend
-foundations live directly under `packages/`. Hosted API, Web, Worker, Runtime,
-Executor, and document processing belong to `packages/workspace/`.
-`packages/core` owns runtime semantics and generic source associations.
-The Core Session module owns ordered observation encoding for the CLI and
-Workspace runtimes. Workspace Runtime and API own the dispatch message digest
-and its validation.
-`packages/cli/runtime` composes the in-process Runtime for the standalone CLI. Workspace owns hosted control-plane facts, material evidence,
-document locators, and citation presentation.
+The release unit is the browser workspace. Use [the architecture guide](../workspace/architecture/Architecture.md)
+for request flow and [invariants](Invariants.md) for ownership checks.
+
+| Location | Owns |
+| --- | --- |
+| `packages/workspace/web` | Browser UI, session views and settings |
+| `packages/workspace/api` | Authentication, grants, run leases, durable events, token receipts and storage |
+| `packages/workspace/agent-worker` | Agent execution with the OpenAI Agents SDK, TypeScript tools and provider clients |
+| `packages/workspace/local-compute` | Locked dependencies for optional local commands |
+| `packages/workspace/documents` | Document conversion, extraction and OCR |
+| `packages/workspace/postgres` | Database image and search extension |
+| `packages/workspace/installer` | Linux host checks, release identity, initialization and upgrade |
+| `packages/ui`, `packages/visuals` | Browser components and visualization rendering |
+| `packages/model-catalog` | Model metadata consumed by the API |
 
 ## Provenance and history
 
@@ -29,74 +34,33 @@ snapshots retain their recorded contents and manifests.
 
 ## Dependencies
 
-Rust uses one Cargo workspace and local Core paths. Local default members retain
-the original local product crates; hosted packages are selected independently.
-The merged resolution retains every registry version within one of the two frozen
-source baselines. Existing Core versions stay selected where constraints allow;
-incompatible major versions required by hosted packages remain side by side.
-The added hosted crates and their dependency graph account for the lock growth.
-
-pnpm links SDK, UI, visuals, and Workspace Web through one root lock. The
-dormant Electron shell has its own lockfile and no product build entry.
-Pinned dependencies and transitive overrides are declared in the root manifests.
-The Python members under `packages/workspace/` share the root `uv.lock`.
-Local product builds use the Cargo and pnpm workspaces.
+Use the root pnpm and uv lockfiles for Workspace packages, and the
+installer's Cargo manifest and lockfile for the installer. The API image
+contains the Node worker. Build all four image roles from the same checkout.
+Application-level model policy and identity stay in the API. The Worker
+owns SDK interaction and validates tool input. The on-demand compute
+service consumes only the local tool contract.
 
 ## Product gates
 
-```sh
-python scripts/ci.py Source
-python scripts/workspace/ci.py --stage Rust
-python scripts/workspace/ci.py --stage Web
-python scripts/workspace/ci.py --stage Contracts
-python scripts/workspace/ci.py --stage RuntimePostgres
-python scripts/workspace/ci.py --stage ApiPostgres
-python scripts/workspace/ci.py --stage Support
-python scripts/workspace/ci.py
-python scripts/products.py build tui
-python scripts/products.py build runtime-server
-python scripts/products.py build hosted-execution
-python scripts/workspace/build.py
-```
-
-The Python gate owns disposable test databases selected by TEST_POSTGRES_*.
-Heavy product builds are serial. The shared CI always runs scope and Required
-gates; selected failed, cancelled, missing or skipped jobs fail the aggregate.
-Shared locks, build inputs and unclassified changes expand validation. UI changes
-include the hosted parity consumers; hosted changes select their actual components.
-Browser interaction E2E remains outside CI.
+Use [Testing](Testing.md) to select gates. The
+[source checks](../../scripts/ci.py) cover shared packages and the Worker.
+The [Workspace checks](../../scripts/workspace/ci.py) cover the installer,
+API, document processor and Web. The Docker gate runs on a disposable
+Linux host. Developer workstations and CI hosts are separate from the
+[installer's target environment](../workspace/operations/SelfHosting.md).
 
 ## Images and data identity
 
-Compose entries stay at the root and retain centaeris-workspace, services, volumes,
-mounts and container data paths. Dockerfiles copy product source plus required
-workspace manifests. .dockerignore protects the actual context independently of
-Git ignore rules, including local overlays, credentials, caches and test output.
-Image source/revision labels use the actual clean monorepo SHA. No database schema
-or stored deployment data is migrated by this source change.
+The installer checks release files, Docker daemon, storage root, installation
+and volume identity. Keep the original directory and a matched backup for
+upgrades. Verify database migrations, versioned objects and model credentials
+before accepting new work.
 
 ## Independent publication
 
-TUI and Workspace manual release entries build independently. Their
-publish input defaults to false. Opt-in publication requires main and passing CI
-for the same source SHA; local implementation does not invoke those workflows.
-The supported local distribution matrix remains Windows x64. A product release
-does not make every platform or other product supported.
-
-## Deferred retry investigations
-
-The following observations come from static review and have not been reproduced
-at runtime. They remain follow-up investigations after source migration; existing
-logic and tests are retained, and these are not claimed as migration regressions.
-
-- Hosted session send page: a network failure occurs before server acceptance.
-  After editing text, model or attachments, the old pending operation blocks the
-  changed input; receipt lookup returns 404 but does not release that state.
-  Verify non-acceptance before permitting a fresh changed input, while retaining
-  duplicate-execution protection.
-- Hosted material library: chat creation is accepted, but later material read or
-  association fails. After deleting the Session/Agent, retry returns 410 while the
-  old operation stays pending and blocks a new material/Agent selection. Verify
-  the terminal missing-resource state and allow a new creation operation.
-
-Neither investigation is repaired, suppressed or certified by this migration.
+[Workspace Release](../../.github/workflows/release-workspace.yml) builds a
+candidate from a selected commit. The [publication workflow](../../.github/workflows/release-product.yml)
+promotes only an explicitly approved, reviewed main candidate. Verify the
+exact source revision, successful CI, host acceptance and signed manifest
+according to the [release process](ReleaseProcess.md).

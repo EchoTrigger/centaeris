@@ -15,7 +15,7 @@ runtime files, without user data or credentials.
 | --- | --- |
 | `deps/usr/bin` | `bwrap`, `socat`, `rg` |
 | `deps/usr/lib/x86_64-linux-gnu` | Runtime libraries for these tools, including libwrap |
-| `python/bin/python3` | CPython interpreter |
+| `python/bin/python3` and `python/bin/python` | The same CPython interpreter |
 | `python/lib` | Matching shared library, standard library and application packages |
 
 The manager runs as the unprivileged Worker user in a private mount,
@@ -23,6 +23,28 @@ network and PID namespace. Its input pipe ties its lifetime to the Worker.
 Each Run gets a new bounded tmpfs. Only the command, plugin and hook
 processes run under sandbox-runtime. This design shares the Linux kernel.
 Keep it on a host with an isolation boundary appropriate for the workload.
+
+## Enable local tools for Compose
+
+Leave the local overlay out for a chat-only deployment. To enable it, create
+a dedicated unprivileged Linux account and group named `centaeris-local`.
+Use `loginctl enable-linger centaeris-local` and verify the user's systemd
+manager has the CPU, memory and PID controllers. Store the toolchain above in
+`/opt/centaeris-local/tools`. Copy `/usr/local/bin/node` and
+`/app/packages/workspace/agent-worker` from the verified API image for this
+release to `/opt/centaeris-local/node` and `/opt/centaeris-local/worker`.
+Keep the installation root-owned and traversable by the service account.
+Preserve the deployed dependency symlinks
+and executable modes.
+
+Install the adjacent `centaeris-local.socket` and `centaeris-local@.service`
+files in `/etc/systemd/system`. Run `systemctl daemon-reload` and
+`systemctl enable --now centaeris-local.socket`. Add `-f docker-compose.local.yml`
+after the main Compose files. Only the chat worker mounts the socket directory.
+The host starts one process on the first local action in a Run. Closing the
+connection releases the private scope. Drain active Runs before replacing
+the image and host files together. Remove the overlay and stop the socket
+to disable local tools.
 
 ## Reproduce the comparison
 
@@ -53,6 +75,7 @@ mkdir -p "$root"/{deps,python/{bin,lib}}
   id=$(docker create --runtime=runsc --network=none --read-only --user 1000:1000 --pull=never "$image" /bin/true)
   trap 'docker rm "$id"' EXIT
   docker cp "$id:/usr/local/bin/python3.12" python/bin/python3
+  ln -s python3 python/bin/python
   docker cp "$id:/usr/local/lib/libpython3.12.so.1.0" python/lib/
   docker cp "$id:/usr/local/lib/python3.12" - | tar -C python/lib -xf -
   for dep in openpyxl et_xmlfile; do

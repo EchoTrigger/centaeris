@@ -1,5 +1,4 @@
 """Best-effort titles from the first accepted prompt; never an agent execution."""
-import asyncio
 import json
 import logging
 import time
@@ -9,7 +8,8 @@ from django.db import transaction
 from django.utils import timezone
 
 from .model_access import run_model_allowed, title_model_allowed
-from .model_adapter.common import model_database_call
+from . import model_background
+from .model_adapter.common import ModelProviderError, credential_for_model
 from .models import AgentRun, ProviderCredential, Session, SessionTitleJob, WorkspaceModelDefaults
 from .workspace_access import agent_run_membership_is_current, locked_workspace_membership_for
 from .workspace_resources import models_for_workspace
@@ -33,14 +33,10 @@ def _log_outcome(job_id, status, reason, started, *, queue_ms=None, error=None):
 
 
 def _failure_reason(error):
-    from .model_adapter.common import ModelProviderError, provider_error
     if isinstance(error, TimeoutError):
         return "timeout"
     if isinstance(error, ModelProviderError):
         return error.reasonType
-    mapped = provider_error(error)
-    if mapped is not None:
-        return mapped.reasonType
     if isinstance(error, ValueError) and str(error) in {"title_incomplete", "title_provider_unsupported"}:
         return str(error)
     return "generation_failed"
@@ -165,38 +161,26 @@ def process_session_title(job_id):
         queue_ms = max(0, round((timezone.now() - job.createdAt).total_seconds() * 1000))
         model = current_title_model(job.session.workspace_id, job.modelConfig)
         remaining = _remaining(job)
-        worker = settings.WORKSPACE_EXECUTOR == "worker"
         if (model is None or remaining <= 0 or not title_mode_supported(model, job.thinkingMode)
-                or (not worker and not _eligible(job, model))):
+                or not _eligible(job, model)):
             finish("skipped", "deadline_expired" if remaining <= 0 else "generation_not_eligible")
             return
-        def authorize():
-            # Client construction can wait on credentials. Check again after
-            # entering the SDK context and immediately before sending the prompt.
+
+        credential = credential_for_model(model)
+
+        def same_credential():
+            return ProviderCredential.objects.filter(
+                pk=credential.pk, provider_id=model.provider_id, version=credential.version,
+            ).exists()
+
+        def check_dispatch():
+            # The Worker can spend time starting up and resolving the route.
             current = _load_job(job_id)
-            if current.status != "running" or _remaining(current) <= 0 or not _eligible(current, model):
+            if (current.status != "running" or _remaining(current) <= 0 or not _eligible(current, model)
+                    or not same_credential()):
                 raise TitleAccessLost
 
-        if worker:
-            from .model_adapter.common import credential_for_model
-            from .model_background import title_request
-            credential = credential_for_model(model)
-
-            def same_credential():
-                return ProviderCredential.objects.filter(
-                    pk=credential.pk, provider_id=model.provider_id, version=credential.version,
-                ).exists()
-
-            def check_dispatch():
-                authorize()
-                if not same_credential():
-                    raise TitleAccessLost
-
-            title = title_request(job, model, TITLE_INSTRUCTIONS, remaining, check_dispatch)
-        else:
-            title = asyncio.run(generate_title(
-                model, job.firstRun.prompt, job.thinkingMode, remaining, job.session_id, model_database_call(authorize),
-            ))
+        title = model_background.title_request(job, model, TITLE_INSTRUCTIONS, remaining, check_dispatch)
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 200 or "\n" in title.strip():
             finish("failed", "title_invalid")
             return
@@ -209,7 +193,7 @@ def process_session_title(job_id):
             current = current_title_model(session.workspace_id, job.modelConfig)
             if (member is None or member.pk != job.firstRun.membership_ref or not _eligible(job, model)
                     or current is None or current.pk != model.pk or _remaining(job) <= 0
-                    or (worker and not same_credential())):
+                    or not same_credential()):
                 finish("skipped", "deadline_expired" if _remaining(job) <= 0 else "publication_not_eligible")
                 return
             Session.objects.filter(pk=session.pk, titleRevision=job.titleRevision).update(title=title.strip())
@@ -223,45 +207,3 @@ def process_session_title(job_id):
 
 def _finish(job_id, status):
     SessionTitleJob.objects.filter(pk=job_id).update(status=status)
-
-
-async def generate_title(model, prompt, thinking_mode, timeout, session_id, authorize):
-    """One cancellable SDK request, zero retries, sharing catalog adapter contracts."""
-    from .model_adapter import openai_completions, openai_responses, anthropic_messages
-    body = {"thinkingMode": thinking_mode or None, "preparedPrompt": {
-        "schema": "prepared_prompt.v1", "systemPrompt": TITLE_INSTRUCTIONS,
-        "messages": [{"messageId": "first-prompt", "role": "user", "content": prompt[:2048]}],
-        "toolDefinitions": [], "toolChoice": {"type": "none"},
-        "maxOutputTokens": min(256, model.maxOutputTokens),
-    }}
-    # resolvedApi is the immutable catalog route; each client rechecks provider/credential.
-    api = model.resolvedApi
-    async with asyncio.timeout(timeout):
-        if api == "openai-completions":
-            client = await openai_completions.async_open_ai_completions_client(model, body, title_session_id=session_id)
-            payload = openai_completions.build_open_ai_completions_request(model, body)
-            async with client:
-                await authorize()
-                result = await client.chat.completions.create(**payload, timeout=timeout)
-                if result.choices[0].finish_reason != "stop":
-                    raise ValueError("title_incomplete")
-                return result.choices[0].message.content
-        if api == "openai-responses":
-            client = await openai_responses.async_open_ai_responses_client(model, body, title_session_id=session_id)
-            payload = openai_responses.build_open_ai_responses_request(model, body)
-            async with client:
-                await authorize()
-                result = await client.responses.create(**payload, timeout=timeout)
-                if result.status != "completed":
-                    raise ValueError("title_incomplete")
-                return result.output_text
-        if api == "anthropic-messages":
-            client = await anthropic_messages.async_anthropic_messages_client(model, body, title_session_id=session_id)
-            payload = anthropic_messages.build_anthropic_messages_request(model, body)
-            async with client:
-                await authorize()
-                result = await client.messages.create(**payload, timeout=timeout)
-                if result.stop_reason != "end_turn":
-                    raise ValueError("title_incomplete")
-                return "".join(block.text for block in result.content if block.type == "text")
-        raise ValueError("title_provider_unsupported")

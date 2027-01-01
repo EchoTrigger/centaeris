@@ -1,5 +1,8 @@
 # Native runsc retained-memory rotation
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/eval/RunscRotation.md).
+> For current setup and contracts, use the [Workspace documentation](../../README.md).
+
 This gate follows the public API → Worker → Runtime → existing Core tools →
 native host supervisor → Docker/runsc path. It uses two retained environments
 and one running-environment slot. Pausing keeps the original container,

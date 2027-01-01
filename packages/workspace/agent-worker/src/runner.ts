@@ -2,17 +2,19 @@ import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   Agent, assistant, type FunctionTool, type Model, OpenAIChatCompletionsModel, OpenAIResponsesModel, protocol, Runner, Usage,
+  type CallModelInputFilter, type ModelRequest, type ModelSettings,
   setSensitiveDataLoggingEnabled, setTracingDisabled, tool, user,
 } from '@openai/agents';
 import type OpenAI from 'openai';
 import { z } from 'zod';
 import { openaiClient, modelSettings } from './clients.js';
 import { messages } from './messages.js';
+import { ContextWindow, contextEstimate } from './context.js';
 import { ResponsesObserver } from './responses.js';
 import { CompletionObserver, ProviderFailure, validateTurn } from './completion.js';
 import {
   FrameTooLarge, interactiveArgs, maxTurns, remoteArgs, toolArgs, toolSchemas,
-  type Exchange, type MaterialTool, type RemoteTool, type RunInput, type Status, type Turn,
+  type ContextEstimate, type Exchange, type MaterialTool, type RemoteTool, type RunInput, type Status, type Turn,
 } from './protocol.js';
 
 setSensitiveDataLoggingEnabled(false);
@@ -45,19 +47,36 @@ function connectionRefused(error: unknown) {
     (reason.code === 'ECONNREFUSED' || reason.code === 'ENOTFOUND');
 }
 
+type Purpose = 'main' | 'shorter' | { summaryThrough: number };
+
+function contextRejection(error: z.infer<typeof unmetered>['error']) {
+  if (error.code === 'context_length_exceeded') return true;
+  return error.type === 'invalid_request_error' && (
+    /^prompt is too long: \d+ tokens > \d+ maximum/i.test(error.message) ||
+    /^this model's maximum context length is \d+ tokens\. however, you requested /i.test(error.message)
+  );
+}
+
 class Attempt {
   private pending = false;
+  private estimate?: ContextEstimate;
+  contextRejected = false;
   readonly completion: CompletionObserver;
 
-  constructor(private input: RunInput, private exchange: Exchange, private signal: AbortSignal) {
+  constructor(
+    private input: RunInput, private exchange: Exchange, private signal: AbortSignal, private purpose: Purpose,
+  ) {
     this.completion = new CompletionObserver(input.api);
   }
 
-  async settle(status: Status, response?: Turn) {
+  async settle(status: Status, response?: Turn, error: string = errors[status]) {
     if (!this.pending) return;
     this.pending = false;
     try {
-      await this.exchange({ op: 'settle', status, error: errors[status], usage: this.completion.usage, response });
+      await this.exchange({
+        op: 'settle', status, error, usage: this.completion.usage, response,
+        contextEstimate: status === 'success' ? this.estimate : undefined,
+      });
     } catch (error) {
       // Only a local frame rejection proves no bytes were sent. The finally
       // block can then settle an error with usage but without the response.
@@ -82,6 +101,9 @@ class Attempt {
         if (content) message.reasoning_content = content;
       }
     }
+    if (input.context && typeof this.purpose !== 'object') {
+      this.estimate = contextEstimate(payload, input.workspaceTools);
+    }
     const body = reasoning.size ? JSON.stringify(payload) : init.body;
     const fingerprint = createHash('sha256').update(body).digest('hex');
     const headers = new Headers(init.headers);
@@ -89,7 +111,9 @@ class Attempt {
     for (let round = 0; ; round++) {
       if (round) await sleep(250, null, { signal });
       signal.throwIfAborted();
-      const { apiKey } = await this.exchange({ op: 'reserve', fingerprint });
+      const summary = typeof this.purpose === 'object' ? this.purpose : undefined;
+      const retryable = this.purpose === 'main' && !round;
+      const { apiKey } = await this.exchange({ op: 'reserve', fingerprint, ...summary });
       this.pending = true;
       if (!apiKey || signal.aborted) {
         await this.settle('not_sent');
@@ -103,7 +127,7 @@ class Attempt {
       } catch (error) {
         if (connectionRefused(error) && !signal.aborted) {
           await this.settle('not_sent');
-          if (!round) continue;
+          if (retryable) continue;
         }
         throw error;
       }
@@ -111,16 +135,22 @@ class Attempt {
       const rejection = await response.json();
       this.completion.observeUsage(rejection?.usage);
       this.completion.observeUsage(rejection?.error?.usage);
-      if (response.status === 429 && unmetered.safeParse(rejection).success) {
-        await this.settle('unmetered_rejection');
-        if (!round && !response.headers.has('retry-after')) continue;
+      const denied = unmetered.safeParse(rejection).data?.error;
+      if (response.status === 429 && denied) {
+        const wait = response.headers.has('retry-after');
+        await this.settle('unmetered_rejection', undefined, wait ? 'rate_limited_retry_after' : 'rate_limited');
+        if (retryable && !wait) continue;
+      }
+      if (input.context && !summary && response.status === 400 && denied && contextRejection(denied)) {
+        await this.settle('unmetered_rejection', undefined, 'context_length_exceeded');
+        this.contextRejected = !round;
       }
       throw Error('Model request failed');
     }
   }
 }
 
-function createWorkspaceModel(input: RunInput, exchange: Exchange, signal: AbortSignal): Model {
+function createWorkspaceModel(input: RunInput, exchange: Exchange, signal: AbortSignal) {
   let turn = 0;
   const schemas = toolSchemas(input);
   // Reuse the SDK client within this run. Every turn still needs its own
@@ -144,7 +174,92 @@ function createWorkspaceModel(input: RunInput, exchange: Exchange, signal: Abort
     return { responseId: response.id, output: response.output, usage: new Usage(response.usage) };
   }
 
-  return {
+  async function invoke(request: ModelRequest, purpose: Purpose) {
+    if (active) throw Error('Overlapping model turns');
+    const summary = typeof purpose === 'object';
+    const attempt = active = new Attempt(input, exchange, signal, purpose);
+    const responses = input.api === 'openai-responses' ? new ResponsesObserver() : undefined;
+    if (client) {
+      client.observe = responses
+        ? frame => responses.observe(frame as OpenAI.Responses.ResponseStreamEvent, attempt.completion)
+        : frame => attempt.completion.observe(frame as OpenAI.Chat.Completions.ChatCompletionChunk);
+    }
+    const stream = model ? model.getStreamedResponse(request) : messages(route, request, attempt.completion);
+    let response: Turn | undefined;
+    let text = '';
+    let sent = 0;
+    let nextFlush = 0;
+    let oversized = false;
+    async function flush() {
+      if (summary || oversized || sent === text.length) return;
+      try {
+        await exchange({ op: 'text', text: text.slice(sent) });
+      } catch (error) {
+        if (!(error instanceof FrameTooLarge)) throw error;
+        // Drain the stream for final counters, without publishing more text.
+        oversized = true;
+        return;
+      }
+      sent = text.length;
+      nextFlush = performance.now() + 100;
+    }
+    try {
+      // Deltas go directly to Session. Runner only consumes the validated
+      // turn after settlement, just as it does during replay.
+      for await (const event of stream) {
+        signal.throwIfAborted();
+        if (event.type === 'output_text_delta') {
+          text += event.delta;
+          if (performance.now() >= nextFlush) await flush();
+        } else if (event.type === 'response_done') {
+          if (response) throw Error('Multiple responses');
+          // Drop request metadata (instructions, tools, etc.) from the replay.
+          const { id, output, usage } = event.response;
+          response = responseSchema.parse({ id, output, usage });
+        }
+      }
+      if (!response || responses && !responses.complete) throw Error('Missing response');
+      if (input.api === 'openai-completions') attempt.completion.validateChat(response);
+      if (summary && attempt.completion.truncated) throw Error('Incomplete summary');
+      const final = validateTurn(response, summary ? new Map() : schemas);
+      if (!final.startsWith(text)) throw Error('Inconsistent output');
+      text = final;
+      await flush();
+      if (oversized) throw new FrameTooLarge();
+      signal.throwIfAborted();
+      await attempt.settle('success', response);
+      signal.throwIfAborted();
+      return { response, text, promptTokens: attempt.completion.usage?.prompt_tokens };
+    } catch (error) {
+      if (attempt.contextRejected) return;
+      if (error instanceof ProviderFailure) attempt.completion.observeFailure(error.frame);
+      throw error;
+    } finally {
+      active = undefined;
+      if (client) client.observe = undefined;
+      const truncated = summary && attempt.completion.truncated && !signal.aborted;
+      await attempt.settle(signal.aborted ? 'cancelled' : 'error', undefined, truncated ? 'summary_truncated' : undefined);
+    }
+  }
+
+  const settings: ModelSettings = {
+    maxTokens: input.maxOutputTokens, store: false, retry: { maxRetries: 0 },
+    ...modelSettings(input.api, input.thinkingMode),
+  };
+  const budget = input.context && new ContextWindow(input, input.context, exchange, reasoning,
+    async (through, systemInstructions, prompt, maxTokens) => {
+      const summary = await invoke({
+        systemInstructions, input: [user(prompt)], tools: [], handoffs: [], outputType: 'text',
+        modelSettings: { ...settings, maxTokens }, tracing: false, signal,
+      }, { summaryThrough: through });
+      if (!summary) throw Error('Missing summary');
+      return summary.text;
+    });
+  let retry = input.context?.retry;
+  const callModelInputFilter: CallModelInputFilter | undefined = budget && (args =>
+    turn >= maxTurns ? args.modelData : budget.filter(args, retry, turn));
+
+  const workspace: Model = {
     async *getStreamedResponse() { throw Error('Session owns streaming'); },
     async getResponse(request) {
       signal.throwIfAborted();
@@ -154,72 +269,25 @@ function createWorkspaceModel(input: RunInput, exchange: Exchange, signal: Abort
       if (replay) {
         const response = responseSchema.parse(replay.response);
         validateTurn(response, schemas);
+        if (turn === input.replay.length) budget?.replay(response.usage?.inputTokens);
         return completed(response);
       }
 
-      if (active) throw Error('Overlapping model turns');
-      const attempt = active = new Attempt(input, exchange, signal);
-      const responses = input.api === 'openai-responses' ? new ResponsesObserver() : undefined;
-      if (client) {
-        client.observe = responses
-          ? frame => responses.observe(frame as OpenAI.Responses.ResponseStreamEvent, attempt.completion)
-          : frame => attempt.completion.observe(frame as OpenAI.Chat.Completions.ChatCompletionChunk);
+      let result = await invoke(request, retry && retry !== 'used' ? 'shorter' : 'main');
+      if (!result) {
+        if (!budget || typeof request.input === 'string') throw Error('Missing response');
+        if (retry) return budget.exceeded();
+        retry = 'shorten';
+        request = { ...request, input: await budget.prepare(retry, request.input) };
+        result = await invoke(request, 'shorter');
+        if (!result) return budget.exceeded();
       }
-      const stream = model ? model.getStreamedResponse(request) : messages(route, request, attempt.completion);
-      let response: Turn | undefined;
-      let text = '';
-      let sent = 0;
-      let nextFlush = 0;
-      let oversized = false;
-      async function flush() {
-        if (oversized || sent === text.length) return;
-        try {
-          await exchange({ op: 'text', text: text.slice(sent) });
-        } catch (error) {
-          if (!(error instanceof FrameTooLarge)) throw error;
-          // Drain the stream for final counters, without publishing more text.
-          oversized = true;
-          return;
-        }
-        sent = text.length;
-        nextFlush = performance.now() + 100;
-      }
-      try {
-        // Deltas go directly to Session. Runner only consumes the validated
-        // turn after settlement, just as it does during replay.
-        for await (const event of stream) {
-          signal.throwIfAborted();
-          if (event.type === 'output_text_delta') {
-            text += event.delta;
-            if (performance.now() >= nextFlush) await flush();
-          } else if (event.type === 'response_done') {
-            if (response) throw Error('Multiple responses');
-            // Drop request metadata (instructions, tools, etc.) from the replay.
-            const { id, output, usage } = event.response;
-            response = responseSchema.parse({ id, output, usage });
-          }
-        }
-        if (!response || responses && !responses.complete) throw Error('Missing response');
-        if (input.api === 'openai-completions') attempt.completion.validateChat(response);
-        const final = validateTurn(response, schemas);
-        if (!final.startsWith(text)) throw Error('Inconsistent output');
-        text = final;
-        await flush();
-        if (oversized) throw new FrameTooLarge();
-        signal.throwIfAborted();
-        await attempt.settle('success', response);
-        signal.throwIfAborted();
-        return completed(response);
-      } catch (error) {
-        if (error instanceof ProviderFailure) attempt.completion.observeFailure(error.frame);
-        throw error;
-      } finally {
-        active = undefined;
-        if (client) client.observe = undefined;
-        await attempt.settle(signal.aborted ? 'cancelled' : 'error');
-      }
+      if (retry) retry = 'used';
+      budget?.record(request.input, result.promptTokens);
+      return completed(result.response);
     },
   };
+  return { model: workspace, settings, callModelInputFilter };
 }
 
 // The model, tool bindings and pipe reply channel belong to a single run.
@@ -309,17 +377,15 @@ const citationInstructions =
   'Never invent references or expose internal IDs.';
 
 export async function runAgent(input: RunInput, exchange: Exchange, signal: AbortSignal) {
+  const { model, settings, callModelInputFilter } = createWorkspaceModel(input, exchange, signal);
   const agent = new Agent<Context>({
-    name: 'Workspace', model: createWorkspaceModel(input, exchange, signal),
+    name: 'Workspace', model,
     instructions: input.tools ? [input.instructions, citationInstructions].filter(Boolean).join('\n\n') : input.instructions,
     tools: !input.tools ? [] : input.workspaceTools
       ? [...workspaceTools, ...interactiveTools, ...input.workspaceTools.map(remoteTool)] : workspaceTools,
-    modelSettings: {
-      maxTokens: input.maxOutputTokens, store: false, retry: { maxRetries: 0 },
-      ...modelSettings(input.api, input.thinkingMode),
-    },
+    modelSettings: settings,
   });
-  const options = { signal, maxTurns, context: { exchange, signal } };
+  const options = { signal, maxTurns, context: { exchange, signal }, callModelInputFilter };
   let result = await runner.run(agent, input.messages.map(messageItem), options);
   for (;;) {
     signal.throwIfAborted();

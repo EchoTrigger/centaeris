@@ -27,7 +27,7 @@ def pool_compose_command(env_file, args):
 class PoolStack(control.Stack):
     def compose(self, args, slots=None, timeout=120, **kwargs):
         if slots is not None:
-            raise ValueError('Pool validation fixes worker slots to two')
+            raise ValueError('Pool validation uses one chat worker')
         command, env = pool_compose_command(self.env_file, args)
         return control.run(command, env=env, cwd=ROOT, timeout=timeout, **kwargs)
 
@@ -148,7 +148,7 @@ def stage(stack, output, size):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=10)
-        for service in ('api', 'worker', 'runtime', 'postgres'):
+        for service in ('api', 'chat-worker', 'postgres'):
             logs = stack.compose(['logs', '--no-color', '--since', start, service])
             for secret in stack.values.values():
                 if len(secret) >= 16:
@@ -177,7 +177,7 @@ def main():
     if args.action == 'build':
         stack.compose(['build', 'api'], timeout=300)
     elif args.action == 'up':
-        stack.compose(['up', '-d', 'worker'], timeout=600)
+        stack.start()
         stack.sql('CREATE EXTENSION IF NOT EXISTS pg_stat_statements')
         stack.preflight()
     elif args.action == 'stop':
@@ -204,7 +204,7 @@ def main():
             raise ValueError('unique alphanumeric experiment ID required')
         output = ROOT.parent / 'centaeris-perf-evidence' / name
         output.mkdir(exist_ok=False)
-        write(output / 'design.json', {'stages': [8, 0], 'apiWorkers': 1, 'workerSlots': 2,
+        write(output / 'design.json', {'stages': [8, 0], 'apiWorkers': 1, 'chatWorkers': 1,
             'arrivalSeconds': 60, 'arrivalIntervalSeconds': 5, 'observersPerRun': 3,
             'maximumOutstandingRuns': 2, 'hardDeadlineSeconds': 210,
             'connectionStopFraction': .8, 'historyMode': 'continuous-history',

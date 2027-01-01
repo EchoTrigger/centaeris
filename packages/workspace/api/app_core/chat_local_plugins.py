@@ -1,5 +1,4 @@
 """Resolve signed local tools and hooks to arguments for the restricted guest."""
-from hashlib import sha256
 import json
 import re
 import unicodedata
@@ -8,11 +7,9 @@ from jsonschema import Draft202012Validator
 
 from .chat_mcp import McpToolError, _servers
 from .plugin_catalog import (
-    MAX_PLUGIN_METADATA_BYTES, _read_plugin_metadata, _require_resource_path, plugin_package_root,
+    MAX_PLUGIN_METADATA_BYTES, _read_plugin_metadata, _require_resource_path, plugin_document, plugin_package_root,
 )
-from .plugin_install_source import (
-    MAX_PLUGIN_ARCHIVE_ENTRIES, MAX_PLUGIN_ARCHIVE_EXPANDED_BYTES, MAX_PLUGIN_ARCHIVE_FILE_BYTES,
-)
+from .plugin_tree import _hash_file, tree_hash, verified_files
 
 
 def _installed(run, kind, name=None):
@@ -55,45 +52,17 @@ def local_plugins(run):
     return tools
 
 
-def _hash_file(digest, name, data):
-    for field in (name.encode(), data):
-        digest.update(len(field).to_bytes(8, "big"))
-        digest.update(field)
-
-
 def _scripts(package, paths):
-    # Match Core's sorted tree digest. Only the bytes actually hashed may be executed.
-    root = plugin_package_root(package)
-    files = {}
-    for path in root.rglob("*"):
-        if path.is_symlink() or not path.resolve(strict=True).is_relative_to(root):
-            raise ValueError("invalid plugin path")
-        if path.is_dir():
-            continue
-        if not path.is_file() or len(files) >= MAX_PLUGIN_ARCHIVE_ENTRIES:
-            raise ValueError("invalid plugin tree")
-        name = path.relative_to(root).as_posix()
-        _require_resource_path(name)
-        files[name] = path
-    digest = sha256(b"centaeris.plugin.tree.v1\0")
-    budget = MAX_PLUGIN_ARCHIVE_EXPANDED_BYTES
-    scripts = {}
-    for name, path in sorted(files.items()):
-        data = _read_plugin_metadata(path, min(budget, MAX_PLUGIN_ARCHIVE_FILE_BYTES))
-        budget -= len(data)
-        _hash_file(digest, name, data)
-        if name in paths:
-            if not data or len(data) > 65536 or b"\0" in data:
-                raise ValueError("invalid plugin script")
-            scripts[name] = data.decode()
-    if "sha256:" + digest.hexdigest() != package["packageDigest"]:
-        raise ValueError("plugin package changed")
-    return scripts
+    scripts = verified_files(package, paths.__contains__)
+    if any(not data or len(data) > 65536 or b"\0" in data for data in scripts.values()):
+        raise ValueError("invalid plugin script")
+    return {name: data.decode() for name, data in scripts.items()}
 
 
 def _path(declaration):
     program, args = declaration["program"], declaration.get("args", [])
-    if (not isinstance(args, list) or len(args) > 32 or any(
+    if (not isinstance(program, str) or not program or program != program.strip()
+            or not isinstance(args, list) or len(args) > 32 or any(
             not isinstance(a, str) or len(a.encode()) > 4096 or not unicodedata.is_normalized("NFC", a)
             or any(unicodedata.category(c) == "Cc" for c in a) for a in args)):
         raise ValueError("invalid plugin argv")
@@ -143,8 +112,9 @@ def plugin_action(run, tool, args, operation_id):
     raise McpToolError("chat_tool_denied")
 
 
-def _handlers(package, tool_name):
-    root = plugin_package_root(package)
+def hook_handlers(package, *, root=None):
+    root = plugin_package_root(package) if root is None else root
+    ids = set()
     budget = MAX_PLUGIN_METADATA_BYTES
     for resource in package["hooks"]:
         path = root
@@ -154,39 +124,43 @@ def _handlers(package, tool_name):
                 raise ValueError("invalid plugin hook path")
         data = _read_plugin_metadata(path, budget)
         budget -= len(data)
-        digest = sha256(b"centaeris.plugin.tree.v1\0")
+        digest = tree_hash()
         _hash_file(digest, resource["path"], data)
         if "sha256:" + digest.hexdigest() != resource["digest"]:
             raise ValueError("plugin hook changed")
-        doc = json.loads(data.decode())
+        doc = plugin_document(data)
         if (set(doc) != {"schema", "handlers"} or doc["schema"] != "plugin_hooks_v1"
                 or not isinstance(doc["handlers"], list) or len(doc["handlers"]) > 64):
             raise ValueError("invalid plugin hooks")
-        ids = set()
         for h in doc["handlers"]:
             if (not isinstance(h, dict) or set(h) - {"id", "event", "matcher", "program", "args", "timeoutMs"}
                     or not isinstance(h["id"], str) or not 1 <= len(h["id"].encode()) <= 128
                     or h["id"] != h["id"].strip() or h["id"] in ids):
                 raise ValueError("invalid hook handler")
             ids.add(h["id"])
-            if h["event"] in ("UserPromptSubmit", "PermissionRequest", "PreCompact", "PostCompact",
-                              "SubagentStart", "SubagentStop"):
-                continue
-            if h["event"] not in ("PreToolUse", "PostToolUse"):
+            event = h["event"]
+            if event not in ("UserPromptSubmit", "PermissionRequest", "PreCompact", "PostCompact",
+                             "SubagentStart", "SubagentStop", "PreToolUse", "PostToolUse"):
                 raise ValueError("invalid hook event")
+            matcher = h.get("matcher")
+            if event in ("PreToolUse", "PermissionRequest", "PostToolUse"):
+                if not isinstance(matcher, str) or not re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", matcher):
+                    raise ValueError("invalid hook matcher")
+            elif matcher is not None:
+                raise ValueError("unexpected hook matcher")
             timeout = h.get("timeoutMs", 5000)
-            if (not re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", h["matcher"])
-                    or type(timeout) is not int or not 1 <= timeout <= 10000):
+            if type(timeout) is not int or not 1 <= timeout <= 10000:
                 raise ValueError("invalid plugin hook")
-            if h["matcher"] == tool_name:
-                yield h
+            _path(h)
+            yield h
 
 
 def command_hooks(run, tool_name, args):
     hooks = []
     try:
         for package in _installed(run, "hooks"):
-            handlers = list(_handlers(package, tool_name))
+            handlers = [h for h in hook_handlers(package)
+                        if h["event"] in ("PreToolUse", "PostToolUse") and h["matcher"] == tool_name]
             if not handlers:
                 continue
             scripts = _scripts(package, {_path(h) for h in handlers})

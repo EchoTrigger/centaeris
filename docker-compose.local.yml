@@ -1,0 +1,11 @@
+services:
+  chat-worker:
+    environment:
+      WORKSPACE_LOCAL_SOCKET: /run/centaeris-local/worker.sock
+    volumes:
+      - type: bind
+        source: /run/centaeris-local
+        target: /run/centaeris-local
+        read_only: true
+        bind:
+          create_host_path: false

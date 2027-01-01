@@ -12,8 +12,8 @@ import time
 from contextlib import aclosing
 from dataclasses import dataclass
 
-from .runtime_client import TranscriptRuntimeError
-from .transcript_content_relay import MAX_CONTENT_REFERENCES
+from .transcript_validation import TranscriptRuntimeError
+from .workspace_transcript import MAX_CONTENT_REFERENCES
 
 
 SCHEMA = "workspace.presentation.v1"
@@ -139,7 +139,7 @@ async def _projection_read(operation, timeout):
             if error.payload.get("error") != "transcript_projection_not_ready":
                 raise
             # Runtime conflict payloads have already been validated against the
-            # request's generation and target by runtime_client.
+            # request's generation and target by the transcript reader.
             next_projected = int(error.payload["projectedHighWater"])
             if next_projected > projected:
                 projected = next_projected
@@ -218,7 +218,7 @@ async def _produce(scope, loader, cursor, read_timeout):
                     except StopAsyncIteration:
                         break
                     yield _encode(scope, "content", range=item)
-            # A batch can only end cleanly after its completion marker and EOF.
+            # Remember a batch only after every local range has been delivered.
             for identity, _ in batch:
                 if len(sent_references) >= 2048:
                     sent_references.clear()

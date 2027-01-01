@@ -1,5 +1,8 @@
 # Cancellation before Session admission
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/architecture/PreAdmissionCancellation.md).
+> For current setup and contracts, use the [Workspace documentation](../../README.md).
+
 Cancelling an unadmitted run must not fabricate a Session turn. Runtime commits
 `AgentRun.preAdmissionCancelledAt` as a hosted receipt instead. This is distinct
 from requesting cancellation and from the API status projection.

@@ -7,7 +7,7 @@ from django.test import TransactionTestCase, override_settings
 from .test_chat_materials import ChatMaterialFixture
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker", MATERIAL_BM25_ENABLED=True)
+@override_settings(MATERIAL_BM25_ENABLED=True)
 class ChatCitationTests(ChatMaterialFixture, TransactionTestCase):
     serialized_rollback = True
 

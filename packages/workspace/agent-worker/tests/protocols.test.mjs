@@ -206,6 +206,17 @@ for (const api of [chat, responses, messages]) {
     assert.deepEqual(limited.events('settle').map(s => s.status), ['unmetered_rejection', 'success']);
     const [first, second] = limited.events('reserve');
     assert.equal(first.fingerprint, second.fingerprint);
+    const waiting = await run(api, res => {
+      res.writeHead(429, { 'Retry-After': '0' });
+      res.end(JSON.stringify({ error: { message: 'slow down' } }));
+    }, { tools: false, fail: true });
+    assert.deepEqual(waiting.events('settle').map(s => [s.status, s.error]),
+      [['unmetered_rejection', 'rate_limited_retry_after']]);
+    const repeated = await run(api, res => {
+      res.writeHead(429);
+      res.end(JSON.stringify({ error: { message: 'slow down' } }));
+    }, { tools: false, fail: true });
+    assert.deepEqual(repeated.events('settle').map(s => s.status), ['unmetered_rejection', 'unmetered_rejection']);
   });
 }
 
@@ -300,6 +311,33 @@ test('Messages partial and cancelled streams retain input without settling provi
     { type: 'error', error: { message: 'stop', usage: { output_tokens: 0 } } },
   ]), { fail: true });
   assert.deepEqual(failed.events('settle')[0].usage, { ...input, completion_tokens: 0 });
+});
+
+test('Messages applies only non-null cumulative usage updates, including on failed streams', async () => {
+  const missing = { input_tokens: null, cache_read_input_tokens: null, cache_creation_input_tokens: null };
+  const zero = { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+  const known = { prompt_tokens: 8, prompt_cache_hit_tokens: 3, prompt_cache_miss_tokens: 5,
+    cache_creation_input_tokens: 1, completion_tokens: 2 };
+  for (const [delta, expected] of [[missing, known], [zero, {
+    prompt_tokens: 0, prompt_cache_hit_tokens: 0, prompt_cache_miss_tokens: 0,
+    cache_creation_input_tokens: 0, completion_tokens: 2,
+  }]]) {
+    const events = frames(messages);
+    events.at(-2).usage = { ...delta, output_tokens: 2 };
+    const result = await run(messages, res => sse(res, events));
+    assert.deepEqual(result.events('settle')[0].usage, expected);
+  }
+  const cumulative = frames(messages);
+  cumulative.splice(-2, 0, { type: 'message_delta', delta: { stop_reason: null },
+    usage: { input_tokens: 6, output_tokens: 1 } });
+  cumulative.at(-2).usage = { ...missing, output_tokens: 2 };
+  const updated = await run(messages, res => sse(res, cumulative));
+  assert.deepEqual(updated.events('settle')[0].usage, { ...known, prompt_tokens: 10, prompt_cache_miss_tokens: 7 });
+
+  const failed = await run(messages, res => sse(res, [...frames(messages).slice(0, -2),
+    { type: 'error', error: { message: 'stop', usage: { ...missing, output_tokens: 2, total_tokens: 12 } } },
+  ]), { fail: true });
+  assert.deepEqual(failed.events('settle')[0].usage, { ...known, total_tokens: 12 });
 });
 
 test('Messages preserves reported totals independently of input and output', async () => {

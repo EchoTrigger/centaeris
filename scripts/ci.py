@@ -1,12 +1,11 @@
-"""Portable source gates. Windows distribution acceptance remains in ci.ps1 Release."""
+"""Cross-platform Worker and frontend source gates."""
 import argparse
+import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 
-from products import package_flags
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,39 +25,40 @@ def run_command(args, capture=False):
     return result.stdout or ""
 
 
-def run_gate(stage, run=run_command, platform=sys.platform, format_checked=False):
-    if stage not in ("Rust", "Node", "Source"):
+def check_worker_dependencies(report):
+    projects = json.loads(report)
+    if len(projects) != 1 or projects[0].get("name") != "@centaeris/agent-worker":
+        raise RuntimeError("Expected exactly one Worker package")
+    dependencies = projects[0]["dependencies"]
+    if not {"@openai/agents", "@anthropic-ai/sandbox-runtime", "zod"} <= dependencies.keys():
+        raise RuntimeError("Worker SDK dependencies missing")
+    pending = [dependencies]
+    while pending:
+        for name, package in pending.pop().items():
+            if name in {"@centaeris/sdk", "@centaeris/core", "@centaeris/cli", "@centaeris/runtime"}:
+                raise RuntimeError(f"Retired execution dependency: {name}")
+            if package.get("dependencies"):
+                pending.append(package["dependencies"])
+
+
+def run_gate(stage, run=run_command, platform=sys.platform):
+    if stage not in ("Node", "Worker", "Source"):
         raise ValueError(f"Unknown source gate: {stage}")
     run([sys.executable, "-B", "scripts/test_product_licensing.py"])
     pnpm = "pnpm.cmd" if platform == "win32" else "pnpm"
     run([sys.executable, "-B", "scripts/test_product_version.py"])
-    if stage in ("Rust", "Source"):
-        run([sys.executable, "-B", "scripts/check_core_dependencies.py"])
-        run([sys.executable, "-B", "scripts/test_core_dependencies.py"])
-        run([sys.executable, "-B", "-m", "unittest", "discover", "-s",
-             "scripts/harbor", "-p", "test_runner.py"])
-        if not format_checked:
-            run(["cargo", "fmt", "--all", "--", "--check"])
-        for args in (
-            ["check", "--locked", *package_flags()],
-            ["clippy", "--all-targets", "--locked", *package_flags(), "--", "-D", "warnings"],
-            ["run", "--locked", "-p", "centaeris-cli-runtime", "--bin", "centaeris-runtime-protocol-docs", "--", "--check"],
-        ):
-            run(["cargo", *args])
-        run(["node", "scripts/visualization-contract.mjs", "--check"])
-        run([sys.executable, "-B", "scripts/test_product_licensing.py", "--crate-payloads"])
-        tree = run(["cargo", "tree", "--locked", "-p", "centaeris-core", "--edges", "normal,build,dev"], capture=True)
-        if re.search(r"centaeris-runtime-sqlite|rusqlite", tree):
-            raise RuntimeError("Core depends on the SQLite adapter")
-        run(["cargo", "test", "--locked", "-p", "centaeris-core", "query_loop"])
-        run(["cargo", "test", "--locked", "-p", "centaeris-runtime-sqlite", "--test", "core_runtime"])
-        run(["cargo", "test", "--locked", *package_flags()])
+    run([sys.executable, "-B", "scripts/test_products.py"])
+    if stage in ("Worker", "Source"):
+        worker = [pnpm, "--filter", "@centaeris/agent-worker"]
+        run([*worker, "install", "--frozen-lockfile"])
+        check_worker_dependencies(run([*worker, "list", "--prod", "--depth", "Infinity", "--json"], capture=True))
+        run([*worker, "run", "typecheck"])
+        run([*worker, "run", "test"])
     if stage in ("Node", "Source"):
         run([sys.executable, "-B", "scripts/test_system_skills.py"])
         run(["node", "--test", "scripts/system-skills.test.mjs", "scripts/product-licenses.test.mjs"])
         run([pnpm, "install", "--frozen-lockfile"])
-        run([pnpm, "--filter", "@centaeris/sdk", "run", "typecheck"])
-        run([pnpm, "--filter", "@centaeris/sdk", "run", "test"])
+        run(["node", "scripts/visualization-contract.mjs", "--check"])
         run([pnpm, "--filter", "@centaeris/ui", "run", "typecheck"])
         run([pnpm, "--filter", "@centaeris/visuals", "run", "typecheck"])
         run([pnpm, "run", "lint:ui"])
@@ -66,9 +66,7 @@ def run_gate(stage, run=run_command, platform=sys.platform, format_checked=False
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", nargs="?", choices=("Rust", "Node", "Source"), default="Source")
-    parser.add_argument("--format-checked", action="store_true",
-                        help="Use the required formatting result from the same CI checkout")
+    parser.add_argument("stage", nargs="?", choices=("Node", "Worker", "Source"), default="Source")
     args = parser.parse_args()
     run_command([sys.executable, "-B", "scripts/test_ci.py"])
-    run_gate(args.stage, format_checked=args.format_checked)
+    run_gate(args.stage)

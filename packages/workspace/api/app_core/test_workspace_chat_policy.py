@@ -17,7 +17,8 @@ from .models import (
 )
 from .shared_source_scope import shared_source_ids_for_run
 from .test_hosted_operations import OperationFixture, PROFILE
-from .testing import release_simulated_run
+from .workspace_run_lease import cancel_workspace_run
+from django.db import transaction
 
 
 EMPTY = {
@@ -338,14 +339,16 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
         self.assertEqual(self.submit("first", useDefaultSources=True).json(), first.json())
         run.refresh_from_db()
         self.assertEqual((run.modelConfig_id, run.thinkingMode), (self.a.pk, "high"))
-        release_simulated_run(self, run)
+        with transaction.atomic():
+            self.assertEqual(cancel_workspace_run(run).status, "cancelled")
         url = f"{self.create_url}/{run.session_id}/messages"
         second = self.submit("second", url=url, useDefaultSources=True)
         self.assertEqual(second.status_code, 202, second.content)
         next_run = AgentRun.objects.get(pk=second.json()["agentRunId"])
         self.assertEqual((next_run.modelConfig_id, next_run.thinkingMode), (self.b.pk, "low"))
         self.assertEqual(list(shared_source_ids_for_run(next_run)), [second_source.pk])
-        release_simulated_run(self, next_run)
+        with transaction.atomic():
+            self.assertEqual(cancel_workspace_run(next_run).status, "cancelled")
         third = self.submit("third", url=url, modelConfigRef=self.a.pk, thinkingMode="high", sourceIds=[first_source.pk])
         self.assertEqual(third.status_code, 202, third.content)
         explicit = AgentRun.objects.get(pk=third.json()["agentRunId"])
@@ -357,7 +360,7 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
         for values in ({"modelConfigRef": self.b.pk}, {"thinkingMode": "low"}):
             rejected = self.submit("first", **values)
             self.assertEqual((rejected.status_code, rejected.json()), (400, {"error": "chat_policy_locked"}))
-        self.profile.assert_not_called()
+        self.before_admission.assert_not_called()
         first = self.submit("first")
         self.assertEqual(first.status_code, 202, first.content)
         run = AgentRun.objects.get(pk=first.json()["agentRunId"])
@@ -366,27 +369,28 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
         self.save(self.team, revision=1, modelConfigRef=self.b.pk, allowModelSwitch=False)
         self.assertEqual(self.submit("first").json(), first.json())
         self.assertEqual(self.submit("first", modelConfigRef=self.b.pk).status_code, 409)
-        release_simulated_run(self, run)
+        with transaction.atomic():
+            self.assertEqual(cancel_workspace_run(run).status, "cancelled")
         second = self.submit("second", url=f"{self.create_url}/{run.session_id}/messages")
         self.assertEqual(second.status_code, 202, second.content)
         current = AgentRun.objects.get(pk=second.json()["agentRunId"])
         self.assertEqual((current.modelConfig_id, current.thinkingMode), (self.b.pk, "low"))
         run.refresh_from_db()
         self.assertEqual(run.authorization.payload, frozen)
-        self.assertEqual(self.schedule.call_count, 2)
+        self.assertEqual(AgentRun.objects.filter(allocation_state="neverAllocated").count(), 2)
         WorkspaceModelAccess.objects.filter(family_id=self.a.familyId).update(chat_all_members=False)
         self.assertEqual(self.submit("first").json(), {"error": "operation_not_found"})
         self.assertEqual(self.query(operation_id="first").status_code, 404)
 
-    def test_policy_changed_while_loading_execution_profile_cannot_be_bypassed(self):
+    def test_policy_changed_after_preflight_cannot_be_bypassed(self):
         def lock():
             self.save(self.team, modelConfigRef=self.a.pk, allowModelSwitch=False)
             return PROFILE
 
-        self.profile.side_effect = lock
+        self.before_admission.side_effect = lock
         self.assertEqual(self.post(modelConfigRef=self.b.pk).json(), {"error": "chat_policy_locked"})
         self.assertFalse(Session.objects.exists())
-        self.schedule.assert_not_called()
+        self.assertFalse(AgentRun.objects.exists())
 
     def test_unlocked_defaults_and_model_revisions_never_fall_back_from_a_retired_target(self):
         self.assertEqual(self.submit("no-policy").status_code, 400)
@@ -466,7 +470,7 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
         self.save(self.team, revision=1, modelConfigRef=self.b.pk, sourceIds=[])
         self.assertEqual(upload().json(), response.json())
         self.assertEqual(upload(useDefaultSources="false").status_code, 409)
-        self.schedule.assert_called_once()
+        self.assertEqual(AgentRun.objects.filter(allocation_state="neverAllocated").count(), 1)
         path = "/api/workspaces/{workspace_id}/sessions/{session_id}/messages"
         content = api.get_openapi_schema()["paths"][path]["post"]["requestBody"]["content"]
         for media in (JSON, "multipart/form-data"):
@@ -486,7 +490,7 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
         for selected in ([], [first.pk], ids):
             result = self.submit("override", sourceIds=selected)
             self.assertEqual((result.status_code, result.json()), (400, {"error": "chat_policy_locked"}))
-        self.profile.assert_not_called()
+        self.before_admission.assert_not_called()
         accepted = self.submit("legacy")
         self.assertEqual(accepted.status_code, 202)
         run = AgentRun.objects.get(pk=accepted.json()["agentRunId"])
@@ -494,8 +498,9 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
         self.assertEqual(self.submit("legacy").json(), accepted.json())
         conflict = self.submit("legacy", sourceIds=[])
         self.assertEqual((conflict.status_code, conflict.json()), (409, {"error": "operation_conflict"}))
-        self.assertEqual(self.schedule.call_count, 1)
-        release_simulated_run(self, run)
+        self.assertEqual(AgentRun.objects.filter(allocation_state="neverAllocated").count(), 1)
+        with transaction.atomic():
+            self.assertEqual(cancel_workspace_run(run).status, "cancelled")
         url = f"{self.create_url}/{run.session_id}/messages"
         self.assertEqual(self.submit("bypass", url=url, sourceIds=[]).status_code, 400)
         self.save(self.team, revision=1, modelConfigRef=self.a.pk, allowSourceSwitch=False, sourceIds=[first.pk])
@@ -513,14 +518,14 @@ class WorkspaceChatSubmissionTests(PolicyFixture, TransactionTestCase):
             SourceGrant.objects.filter(source=lost).delete()
             return PROFILE
 
-        self.profile.side_effect = revoke
+        self.before_admission.side_effect = revoke
         refused = self.submit("late-revocation", useDefaultSources=True)
         self.assertEqual((refused.status_code, refused.json()), (400, {"error": "chat_policy_unavailable"}))
         for path in (self.effective, self.base + "/chat-preferences"):
             self.assertEqual(self.client.get(path).status_code, 409)
         self.assertEqual(self.submit("explicit", modelConfigRef=self.b.pk).status_code, 400)
         self.assertFalse(Session.objects.exists())
-        self.schedule.assert_not_called()
+        self.assertFalse(AgentRun.objects.exists())
 
     def test_multipart_lock_cannot_be_bypassed_and_accepts_attachments(self):
         item = self.source(self.team)

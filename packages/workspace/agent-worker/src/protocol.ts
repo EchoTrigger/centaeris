@@ -1,11 +1,15 @@
 import type { protocol } from '@openai/agents';
 import { z } from 'zod';
+import { modelFields } from './clients.js';
 import { localGrant, type Outcome } from './local-execution.js';
 
 // Matches the byte limit of the supervisor's shared stdout reader.
 export const maxFrameBytes = 4 * 1024 * 1024;
 export const maxTurns = 8;
 export class FrameTooLarge extends Error {}
+
+const text = z.string().refine(value => !/[\0\p{Cs}]/u.test(value));
+const nonblank = text.refine(value => !!value.trim());
 
 const userMessage = z.strictObject({
   role: z.literal('user'), content: z.string(),
@@ -26,9 +30,8 @@ export type RemoteTool = z.infer<typeof remoteTool>;
 export const runInput = z.strictObject({
   op: z.literal('run'),
   id: z.string().min(1),
-  model: z.string().min(1),
+  ...modelFields,
   baseUrl: z.url({ protocol: /^https?$/ }),
-  api: z.enum(['openai-completions', 'openai-responses', 'anthropic-messages']),
   thinkingMode: z.string(),
   headers: z.strictObject({
     'CommandCode-Session-Id': z.string().optional(),
@@ -36,7 +39,6 @@ export const runInput = z.strictObject({
     'x-opencode-session': z.string().optional(),
   }),
   replay: z.array(z.strictObject({ response: z.record(z.string(), z.unknown()) })).max(maxTurns),
-  maxOutputTokens: z.int().positive(),
   messages: z.array(z.discriminatedUnion('role', [
     z.strictObject({ role: z.literal('assistant'), content: z.string() }),
     userMessage,
@@ -44,7 +46,24 @@ export const runInput = z.strictObject({
   instructions: z.string(),
   tools: z.boolean(),
   workspaceTools: z.array(remoteTool).optional(),
-});
+  context: z.strictObject({
+    window: z.int().positive(),
+    retry: z.enum(['shorten', 'resume', 'used']).optional(),
+    rejectedTurn: z.int().nonnegative().optional(),
+    replayInputTokens: z.int().nonnegative().optional(),
+    turnEnds: z.array(z.int().positive()),
+    summary: z.strictObject({ through: z.int().positive(), text: nonblank }).optional(),
+  }).optional(),
+}).refine(({ context, messages, replay }) => !context || (
+  context.turnEnds.every((end, i, ends) =>
+    end > (ends[i - 1] ?? 0) && end < messages.length && messages[end - 1].role === 'assistant') &&
+  (context.retry !== 'resume' || context.summary !== undefined) &&
+  (context.retry === 'used'
+    ? context.rejectedTurn !== undefined && context.rejectedTurn < replay.length
+    : context.rejectedTurn === undefined) &&
+  (context.replayInputTokens === undefined || (replay.length > 0 && context.retry !== 'resume')) &&
+  (!context.summary || context.turnEnds.includes(context.summary.through))
+));
 
 export const reply = z.strictObject({
   local: localGrant.optional(), authorized: z.boolean().optional(),
@@ -53,7 +72,6 @@ export const reply = z.strictObject({
 });
 export type Reply = z.infer<typeof reply>;
 
-const text = z.string().refine(value => !/[\0\p{Cs}]/u.test(value));
 const inputRef = text.min(1).max(1024);
 const cursor = text.min(1).max(32768).optional();
 
@@ -78,7 +96,6 @@ export const toolArgs = {
   }).refine(args => args.cursor ? Object.keys(args).length === 1 : args.input_ref !== undefined),
 };
 
-const nonblank = text.refine(value => !!value.trim());
 const task = z.strictObject({ task_id: text.regex(/^subagent\.run:[0-9a-f]{16}$/) });
 const spawn = z.strictObject({ description: nonblank, prompt: nonblank });
 export const interactiveArgs = {
@@ -114,9 +131,16 @@ export type Usage = Record<string, number> | null;
 export type Status = 'success' | 'not_sent' | 'unmetered_rejection' | 'error' | 'cancelled';
 export type Turn = protocol.StreamEventResponseCompleted['response'];
 export type MaterialTool = Exclude<keyof typeof toolArgs, 'count_words'>;
+export type ContextEstimate = {
+  messageTokens: number;
+  systemPromptTokens: number;
+  systemToolTokens: number;
+  workspaceTools: { name: string; tokens: number }[];
+};
 export type Request =
-  | { op: 'reserve'; fingerprint: string }
-  | { op: 'settle'; status: Status; usage: Usage; error: string; response?: Turn }
+  | { op: 'reserve'; fingerprint: string; summaryThrough?: number }
+  | { op: 'contextExceeded' }
+  | { op: 'settle'; status: Status; usage: Usage; error: string; response?: Turn; contextEstimate?: ContextEstimate }
   | { op: 'text'; text: string }
   | { op: 'continue'; finalOutput: string }
   | { op: 'authorizeLocal'; callId: string }

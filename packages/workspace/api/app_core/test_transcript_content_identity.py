@@ -186,6 +186,52 @@ class TranscriptContentIdentityTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content[:200])
         self.assertEqual(response.json()["content"], original)
 
+    def test_control_byte_capture_restores_the_exact_committed_preview_and_full_output(self):
+        original = "kernel\0 literal \\u0000 " + "a" * 70000 + "中文"
+        query = self.commit_output(original, spilled=True, model_content="kernel\0")
+        capture = self.archive(original)
+        parts = []
+        while True:
+            response = self.client.get(self.url, query)
+            self.assertEqual(response.status_code, 200, response.content[:200])
+            parts.append(response.json()["content"])
+            if not response.json()["hasMore"]:
+                break
+            query["offset"] = response.json()["endOffset"]
+        self.assertEqual("".join(parts), original)
+        self.assertEqual(capture.event.payload["payload"]["modelContent"], "kernel\0")
+
+    def test_ambiguous_call_identity_does_not_select_an_arbitrary_capture(self):
+        original = "a" * 70000
+        query = self.commit_output(original, spilled=True)
+        self.archive(original)
+        self.commit_output("b" * 70000, spilled=True, sequence=2)
+        self.assert_unavailable(self.client.get(self.url, query))
+
+    def test_purge_after_first_range_prevents_continuation(self):
+        original = "x" * 70000
+        query = self.commit_output(original, spilled=True)
+        capture = self.archive(original)
+        first = self.client.get(self.url, query).json()
+        self.assertTrue(first["hasMore"])
+        self.purge_capture_owner()
+        request = {**query, "offset": first["endOffset"]}
+        self.assertEqual(self.client.get(self.url, request).status_code, 404)
+        self.assertFalse(capture.chunks.exists())
+
+    def test_rolled_back_purge_keeps_original_capture_and_chunks(self):
+        original = "x" * 70000
+        query = self.commit_output(original, spilled=True)
+        capture = self.archive(original)
+        with transaction.atomic():
+            self.purge_capture_owner()
+            self.assertFalse(capture.chunks.exists())
+            transaction.set_rollback(True)
+        capture.refresh_from_db()
+        self.assertIsNone(capture.purgedAt)
+        self.assertEqual(capture.chunks.count(), 2)
+        self.assertEqual(self.client.get(self.url, query).json()["content"], original[:65536])
+
     def test_captured_utf8_pages_reauthorize_and_do_not_mix_versions(self):
         original = "x" * (65536 - 2) + "世界" + "z" * 65536
         query = self.commit_output(original, spilled=True)
@@ -212,7 +258,7 @@ class TranscriptContentIdentityTests(TestCase):
         self.assert_unavailable(self.client.get(self.url, query))
 
     def purge_capture_owner(self):
-        """Exercise the storage owner boundary; public deletion has a Runtime contract test."""
+        """Exercise storage independently of the Web erase and archive ownership checks."""
         with transaction.atomic():
             session = Session.objects.select_for_update().get(pk=self.session.pk)
             at = timezone.now()

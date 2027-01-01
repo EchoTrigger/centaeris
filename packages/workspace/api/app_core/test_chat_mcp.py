@@ -19,10 +19,11 @@ from django.db import connection
 from django.test import TransactionTestCase, override_settings
 
 from . import model_background
+from .chat_dispatch import ChatDispatch
 from .chat_mcp import McpToolError, _contract_digest, catalog_servers, invoke_mcp, load_mcp_tools
 from .credentials import encrypt_credential_secret
 from .model_adapter.common import ModelProviderError
-from .models import McpBearerCredential, McpCredentialAuditEvent, WorkspaceMembership, WorkspacePluginInstallation
+from .models import AgentRun, McpBearerCredential, McpCredentialAuditEvent, WorkspaceMembership, WorkspacePluginInstallation
 from .test_quota_dispatch import create_model
 from .test_workspace_run_lease import WebRunFixture
 from .workspace_run_lease import claim_workspace_run
@@ -146,7 +147,6 @@ def mcp_fixture(case, *, dynamic=False):
             thread.join()
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class WebMcpTests(WebRunFixture, TransactionTestCase):
     serialized_rollback = True
 
@@ -163,7 +163,7 @@ class WebMcpTests(WebRunFixture, TransactionTestCase):
     def test_settings_inspects_installed_contracts_without_runtime_or_remote_calls(self):
         self.lease()
         WorkspaceMembership.objects.filter(workspace=self.workspace, user=self.user).update(role="owner")
-        with patch("app_core.http.workspaces.request_workspace_mcp_catalog", side_effect=AssertionError("runtime")), \
+        with patch("socket.create_connection", side_effect=AssertionError("network access")), \
                 patch.object(model_background, "_call", side_effect=AssertionError("remote call")):
             response = self.client.get(f"/api/workspaces/{self.workspace.pk}/plugins/notes")
         self.assertEqual(response.status_code, 200, response.content)
@@ -184,6 +184,36 @@ class WebMcpTests(WebRunFixture, TransactionTestCase):
         (self.root / "notes/mcp.json").write_text("{}")
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
             load_mcp_tools(lease)
+
+    @override_settings(WORKSPACE_LOCAL_ROOT="", WORKSPACE_LOCAL_SOCKET="")
+    def test_discovery_is_unlocked_and_only_a_response_freezes_the_empty_directory(self):
+        lease = self.lease(dynamic=True)
+
+        def takeover():
+            AgentRun.objects.filter(pk=lease.run_id).update(lease_expires_at=dt.datetime.now(dt.timezone.utc))
+            return ChatDispatch(claim_workspace_run(lease.run_id))
+
+        def discover(operation, timeout, prepare, *, before_dispatch):
+            self.assertFalse(connection.in_atomic_block)
+            self.assertEqual(prepare()["action"]["kind"], "list")
+            self.assertFalse(connection.in_atomic_block)
+            return {"tools": []}
+
+        with patch.object(model_background, "_call", side_effect=discover) as catalog:
+            self.assertEqual(ChatDispatch(lease).start(True)["workspaceTools"], [])
+            resumed = takeover()
+            self.assertEqual(resumed.start(True)["workspaceTools"], [])
+            self.assertEqual(catalog.call_count, 2)
+            resumed.reserve("a" * 64)
+            response = {"output": [{"type": "message", "role": "assistant",
+                                    "content": [{"type": "output_text", "text": "done"}]}]}
+            resumed.receive({"op": "settle", "status": "success", "usage": {"total_tokens": 12},
+                             "error": "", "response": response})
+            with override_settings(WORKSPACE_LOCAL_SOCKET="/run/example.sock"):
+                replay = takeover().start(True)
+            self.assertEqual(replay["workspaceTools"], [])
+            self.assertEqual(replay["replay"], [{"response": response}])
+            self.assertEqual(catalog.call_count, 2)
 
     def test_recheck_after_directory_discovery_blocks_rotated_credentials(self):
         lease = self.lease(dynamic=True)
@@ -233,6 +263,35 @@ class WebMcpTests(WebRunFixture, TransactionTestCase):
                     invoke_mcp(lease, tool, {"text": "note"}, "b" * 64)
         event = deliveries.get()
         self.assertEqual((event.actor, event.plugin_name, event.credential_ref), (self.user, "notes", "writer"))
+
+    def test_independent_directories_overlap_and_keep_binding_order(self):
+        from threading import Barrier, Event
+        from unittest.mock import Mock
+
+        lease = self.lease(dynamic=True)
+        from . import chat_mcp
+        names = ("first", "second")
+        bindings = [
+            ({"server": name}, {"startupTimeoutMs": 15000, "toolTimeoutMs": 15000,
+             "toolDiscovery": {"namePrefix": name, "scopes": ["notes:write"], "concurrencySafe": False}}, None)
+            for name in names
+        ]
+        started = Mock()
+        waiting = Barrier(2, timeout=5)
+        finished = Event()
+
+        def directory(_lease, binding, action, timeout):
+            started.assert_called_once()
+            waiting.wait()
+            if binding["server"] == "first":
+                self.assertTrue(finished.wait(5))
+            else:
+                finished.set()
+            return [WRITE]
+
+        with patch.object(chat_mcp, "_bindings", return_value=bindings), patch.object(chat_mcp, "_request", directory):
+            self.assertEqual(list(load_mcp_tools(lease, started)), ["first_write", "second_write"])
+        started.assert_called_once()
 
     def test_dynamic_policy_is_checked_before_discovery_and_remote_errors_stay_local(self):
         policy = {"namePrefix": "other", "scopes": ["other:read"], "concurrencySafe": True}

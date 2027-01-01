@@ -5,10 +5,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from django.test import TransactionTestCase, override_settings
+from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 
-from .chat_dispatch import ChatDispatch
+from .chat_dispatch import ChatDispatch, _batch
 from .chat_mcp import McpToolError
 from .models import AgentRun, ModelRunLog, WorkspacePluginEnablement
 from .presentation_activity import pending_agent_run_supplements, presentation_question
@@ -20,7 +20,6 @@ from .workspace_transcript import read_transcript_patches, worker_generation
 from .workspace_run_lease import claim_workspace_run
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class ChatContinuationTests(WebRunFixture, TransactionTestCase):
     serialized_rollback = True
 
@@ -119,6 +118,9 @@ class ChatContinuationTests(WebRunFixture, TransactionTestCase):
 
     def test_unsettled_draft_cannot_be_sealed_as_success(self):
         self.start()
+        with self.assertRaisesRegex(ValueError, "chat_worker_message_invalid"):
+            self.dispatch.receive({"op": "text", "text": "unreserved"})
+        self.dispatch.reserve("b" * 64)
         self.dispatch.receive({"op": "text", "text": "Checking"})
         with self.assertRaisesRegex(ValueError, "chat_answer_missing"):
             finish_chat(self.dispatch.lease, True)
@@ -175,13 +177,13 @@ class ChatContinuationTests(WebRunFixture, TransactionTestCase):
         events = self.run_row.events
         request = {"sessionId": session, "projectionVersion": 1, "projectionGeneration": worker_generation(session),
                    "afterSourceHighWater": "0", "throughSourceHighWater": str(events.latest("sequence").sequence)}
-        page = read_transcript_patches(request, self.fail)
+        page = read_transcript_patches(request)
         patch_row, = page["patches"]
         removed = [row["blockId"] for row in patch_row["removals"]]
         self.assertEqual(len(set(removed)), 2)
         last_delta = events.filter(payload__type="assistant_text_delta").latest("sequence")
         request["throughSourceHighWater"] = str(last_delta.sequence)
-        draft_page = read_transcript_patches(request, self.fail)["patches"][0]
+        draft_page = read_transcript_patches(request)["patches"][0]
         self.assertEqual(draft_page["upserts"][-1]["orderKey"]["sourceSequence"], str(last_delta.sequence))
         self.assertNotEqual(draft_page["upserts"][-1]["blockId"], draft_page["removals"][0]["blockId"])
 
@@ -222,7 +224,7 @@ class ChatContinuationTests(WebRunFixture, TransactionTestCase):
         page = read_transcript_patches({
             "sessionId": session, "projectionVersion": 1, "projectionGeneration": worker_generation(session),
             "afterSourceHighWater": "0", "throughSourceHighWater": str(self.run_row.events.latest("sequence").sequence),
-        }, self.fail)
+        })
         tools = [row["body"] for patch_row in page["patches"] for row in patch_row["upserts"]
                  if row["body"]["kind"] == "tool"]
         self.assertEqual([(t["status"], t["summary"], t["outputRef"]) for t in tools], [("failed", "notes_write", None)])
@@ -288,3 +290,22 @@ class ChatContinuationTests(WebRunFixture, TransactionTestCase):
             with self.assertRaises(ValueError):
                 self.settle({"name": "notes_write", "callId": "write", "arguments": {"text": "note"}})
             send.assert_not_called()
+
+
+class ToolContractTests(SimpleTestCase):
+    def test_builtin_arguments(self):
+        fixture = Path(__file__).resolve().parents[2] / "agent-worker/tests/tool-contracts.json"
+        cases = json.loads(fixture.read_text(encoding="utf-8"))
+        cases.append(("search_materials", {"query": "文" * 683}, False))
+        for name, args, accepted in cases:
+            with self.subTest(name=name, arguments=args):
+                response = {"output": [{"type": "function_call", "callId": "call",
+                                        "name": name, "arguments": json.dumps(args)}]}
+                if accepted:
+                    calls = _batch(response)
+                    self.assertEqual(calls, {"call": (name, args)})
+                    if "start_line" in args:
+                        self.assertIs(type(calls["call"][1]["start_line"]), int)
+                else:
+                    with self.assertRaisesRegex(ValueError, "chat_tool_invalid"):
+                        _batch(response)

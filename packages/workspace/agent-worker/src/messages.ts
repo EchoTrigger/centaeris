@@ -83,7 +83,7 @@ export async function* messages(
     return { name: tool.name, description: tool.description, input_schema: { ...tool.parameters, required: tool.parameters.required.map(String) } };
   });
   const stream = client.messages.stream({
-    model: route.model, max_tokens: route.maxOutputTokens,
+    model: route.model, max_tokens: request.modelSettings.maxTokens ?? route.maxOutputTokens,
     messages: conversation(request.input), system: request.systemInstructions || undefined,
     tools: tools.length ? tools : undefined,
     ...thinkingOptions(route.api, route.thinkingMode),
@@ -108,8 +108,9 @@ export async function* messages(
         yield { type: 'response_started' };
       } else if (event.type === 'message_delta') {
         completion.observeUsage(event.usage);
+        if (event.delta.stop_reason === 'max_tokens') completion.truncated = true;
         if (open || finished) throw Error('Invalid final delta');
-        finished = true;
+        finished = event.delta.stop_reason != null;
       } else if (event.type === 'message_stop') {
         if (!finished) throw Error('Missing final delta');
         stopped = true;

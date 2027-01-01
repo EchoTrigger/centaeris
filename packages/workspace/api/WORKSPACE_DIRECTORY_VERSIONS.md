@@ -1,5 +1,10 @@
 # Workspace directory versions
 
+> Historical storage contract for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/packages/workspace/api/WORKSPACE_DIRECTORY_VERSIONS.md).
+> For new installations, leave `CENTAERIS_WORKSPACE_DIRECTORY_POOL` empty.
+> During [upgrade](../../../docs/workspace/operations/SelfHosting.md#upgrade-an-existing-installation--升级已有实例), keep the original pool ID and named volume.
+> The API and GC use them to read and reclaim existing `directoryV1` versions.
+
 A workspace can use an independent writable XFS directory and immutable reflink versions. Docker overlay2 continues to own the container root. The host supervisor verifies the mounted subdirectory and applies the container's existing XFS project ID before user execution. The container root and its writable workspace share the signed storage limit. Version storage consumes its own blocks and quota accounting. A reflink may consume project budget without allocating an equivalent number of new physical blocks.
 
 Set `CENTAERIS_WORKSPACE_DIRECTORY_POOL` to a stable, unique identifier of up to 64 lowercase ASCII letters, digits and hyphens. Leave it empty for full tar.zst versions. Compose mounts the same `workspace-directory` named volume at `/var/lib/centaeris-workspace-directory` in Runtime, API, and GC. Startup confirms the host daemon sees the same volume on the Docker data root's XFS device, project quota enforcement is active, and reflink succeeds. Use one directory-controlling Runtime process per pool. The process uses four file synchronization workers per workspace and shares 32 synchronization permits across publication and restore on each device.

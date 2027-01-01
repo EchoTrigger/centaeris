@@ -6,20 +6,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def rust_packages(hosted=False):
-    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
-    local = set(workspace["default-members"])
-    paths = [path for path in workspace["members"] if (path not in local) == hosted]
-    return [tomllib.loads((ROOT / path / "Cargo.toml").read_text(encoding="utf-8"))["package"]["name"] for path in paths]
-
-
-def package_flags(hosted=False):
-    return [flag for name in rust_packages(hosted) for flag in ("-p", name)]
 
 
 def source_revision(clean=True):
@@ -33,10 +21,12 @@ def source_revision(clean=True):
 
 def build_commands(product, release=False):
     pnpm = "pnpm.cmd" if os.name == "nt" else "pnpm"
-    rust = {"core": "centaeris-core", "runtime": "centaeris-cli-runtime", "tui": "centaeris-tui",
-            "runtime-server": "runtime_server", "hosted-execution": "hosted_execution"}
-    if product in rust:
-        return [["cargo", "build", "--locked", "-p", rust[product], *(["--release"] if release else [])]]
+    if product == "installer":
+        return [["cargo", "build", "--locked", "--manifest-path", "packages/workspace/installer/Cargo.toml",
+                 *(["--release"] if release else [])]]
+    if product == "agent-worker":
+        return [[pnpm, "--filter", "@centaeris/agent-worker", "install", "--frozen-lockfile"],
+                [pnpm, "--filter", "@centaeris/agent-worker", "run", "build"]]
     if product == "web":
         return [[pnpm, "--filter", "web...", "--filter", "centaeris", "install", "--frozen-lockfile"],
                 [pnpm, "--filter", "web", "run", "build"]]
@@ -51,8 +41,8 @@ def build_commands(product, release=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("build",))
-    parser.add_argument("product", choices=("core", "runtime", "tui", "runtime-server", "hosted-execution",
-                                           "web", "api", "document-processor", "workspace-images"))
+    parser.add_argument("product", choices=("web", "api", "agent-worker", "document-processor",
+                                           "installer", "workspace-images"))
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()

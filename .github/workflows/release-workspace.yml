@@ -27,7 +27,6 @@ jobs:
   candidate:
     uses: ./.github/workflows/release-product.yml
     with:
-      product: workspace
       candidate_run: ${{ inputs.candidate_run }}
       accepted_manifest: ${{ inputs.accepted_manifest }}
       publish: ${{ inputs.publish }}

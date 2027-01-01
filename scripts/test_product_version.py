@@ -9,19 +9,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ProductVersionTests(unittest.TestCase):
-    def test_product_metadata_matches_rust_workspace(self):
-        cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-        version = cargo["workspace"]["package"]["version"]
-        self.assertEqual(version, "0.1.0")
-        self.assertEqual(cargo["workspace"]["dependencies"]["centaeris-model-catalog"]["version"], f"={version}")
-        first_party = set()
-        for member in cargo["workspace"]["members"]:
-            package = tomllib.loads((ROOT / member / "Cargo.toml").read_text(encoding="utf-8"))["package"]
-            self.assertEqual(package["version"], {"workspace": True})
-            first_party.add(package["name"])
-        lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
-        locked = {p["name"]: p["version"] for p in lock["package"] if p["name"] in first_party}
-        self.assertEqual(locked, dict.fromkeys(first_party, version))
+    def test_installer_and_node_metadata_match_the_release(self):
+        version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
+        installer = ROOT / "packages/workspace/installer"
+        package = tomllib.loads((installer / "Cargo.toml").read_text(encoding="utf-8"))["package"]
+        self.assertEqual(package["version"], version)
+        lock = tomllib.loads((installer / "Cargo.lock").read_text(encoding="utf-8"))
+        self.assertEqual([p["version"] for p in lock["package"] if p["name"] == package["name"]], [version])
         for manifest in [ROOT / "package.json", *(ROOT / "packages").glob("*/package.json"), *(ROOT / "packages/workspace").glob("*/package.json")]:
             package = json.loads(manifest.read_text(encoding="utf-8"))
             self.assertEqual(package["version"], version, str(manifest))

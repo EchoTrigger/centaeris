@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ChevronDown } from "lucide-react";
-import visualCases from "../../../../core/tests/fixtures/visualizations.json";
+import visualCases from "../../../../visuals/tests/fixtures/visualizations.json";
 import { MarkdownContent } from "../../src/chat/MarkdownContent";
 import { TranscriptSearchQuery } from "../../src/chat/TranscriptSearchHighlight";
 import { changeTheme } from "../../src/theme";

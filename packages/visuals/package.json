@@ -7,7 +7,7 @@
   "exports": {
     ".": "./src/index.tsx",
     "./contract": "./src/contract.ts",
-    "./catalog": "./src/generated.json",
+    "./catalog": "./src/catalog.json",
     "./styles.css": "./src/styles.css",
     "./renderer": "./src/Renderer.tsx"
   },

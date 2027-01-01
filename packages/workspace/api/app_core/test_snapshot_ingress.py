@@ -12,7 +12,6 @@ import tempfile
 from unittest.mock import patch
 
 from asgiref.testing import ApplicationCommunicator
-from django.conf import settings
 from django.test import SimpleTestCase, override_settings
 
 
@@ -66,7 +65,7 @@ class SnapshotIngressMeasurements(SimpleTestCase):
         isolated.enable()
         self.addCleanup(isolated.disable)
         # Exercise the production middleware, ASGI body reader, router, and
-        # internal-token authentication. Invalid metadata stops before any DB I/O.
+        # spool cleanup for routes that no longer dispatch an upload.
         from api.asgi import application
         self.application = application
         self.files = []
@@ -113,7 +112,7 @@ class SnapshotIngressMeasurements(SimpleTestCase):
             if not message.get("more_body", False):
                 break
         await communicator.wait(timeout=5)
-        return start["status"], json.loads(body)
+        return start["status"], None if start["status"] == 404 else json.loads(body)
 
     async def exchange(self, path, body, **kwargs):
         communicator = self.communicator(path, body, **kwargs)
@@ -136,23 +135,19 @@ class SnapshotIngressMeasurements(SimpleTestCase):
                 with self.subTest(path=path, size=size):
                     body = b"\0" * 4 + b"x" * (size - 4)
                     previous = len(self.files)
-                    status, error = asyncio.run(self.exchange(
-                        path, body, token=settings.INTERNAL_API_TOKEN))
-                    self.assertEqual(status, 400)
-                    expected = ("session_workspace_commit_invalid" if path == SNAPSHOT_PATHS[0]
-                                else "execution_workspace_stage_invalid")
-                    self.assertEqual(error, {"error": expected})
+                    status, _ = asyncio.run(self.exchange(
+                        path, body))
+                    self.assertEqual(status, 404)
                     created = self.files[previous:]
                     self.assertEqual(len(created), int(size > 64))
                     if created:
-                        self.assert_closed_spool(created[0], body, read_bytes=4)
+                        self.assert_closed_spool(created[0], body, read_bytes=0)
 
     def test_current_chunked_body_spool_counts_rollover_copy_and_waits_for_eof(self):
         body = b"\0" * 4 + b"x" * 116
 
         async def exercise():
-            communicator = self.communicator(SNAPSHOT_PATHS[0], body,
-                                              token=settings.INTERNAL_API_TOKEN)
+            communicator = self.communicator(SNAPSHOT_PATHS[0], body)
             try:
                 # The first chunk is buffered in memory. The next crosses the
                 # threshold, copying both chunks into the real temporary file.
@@ -169,19 +164,18 @@ class SnapshotIngressMeasurements(SimpleTestCase):
             finally:
                 communicator.stop()
 
-        self.assertEqual(asyncio.run(exercise()),
-                         (400, {"error": "session_workspace_commit_invalid"}))
+        self.assertEqual(asyncio.run(exercise()), (404, None))
         self.assertEqual(len(self.files), 1)
-        self.assert_closed_spool(self.files[0], body, read_bytes=4)
+        self.assert_closed_spool(self.files[0], body, read_bytes=0)
 
-    def test_rejected_internal_tokens_keep_401_and_close_the_current_pre_auth_spool(self):
+    def test_removed_endpoints_close_the_body_without_reading_it(self):
         body = b"\0" * 4 + b"x" * 100
         for path in SNAPSHOT_PATHS:
             for token in (None, "invalid-token"):
                 with self.subTest(path=path, token=token):
                     previous = len(self.files)
                     status, _ = asyncio.run(self.exchange(path, body, token=token))
-                    self.assertEqual(status, 401)
+                    self.assertEqual(status, 404)
                     created = self.files[previous:]
                     self.assertEqual(len(created), 1)
                     self.assert_closed_spool(created[0], body, read_bytes=0)
@@ -190,8 +184,7 @@ class SnapshotIngressMeasurements(SimpleTestCase):
         prefix = b"x" * 80
 
         async def exercise():
-            communicator = self.communicator(SNAPSHOT_PATHS[1], prefix + b"remaining",
-                                              token=settings.INTERNAL_API_TOKEN)
+            communicator = self.communicator(SNAPSHOT_PATHS[1], prefix + b"remaining")
             try:
                 await communicator.send_input({"type": "http.request", "body": prefix,
                                                "more_body": True})
@@ -206,7 +199,7 @@ class SnapshotIngressMeasurements(SimpleTestCase):
         self.assertEqual(len(self.files), 1)
         self.assert_closed_spool(self.files[0], prefix, read_bytes=0)
 
-    def test_snapshot_authentication_still_runs_when_the_public_upload_pool_is_exhausted(self):
+    def test_removed_routes_cannot_bypass_multipart_capacity_limits(self):
         from .upload_capacity import UploadCapacityError
         with patch("app_core.upload_ingress.reserve_ingress",
                    side_effect=UploadCapacityError("upload_capacity_exhausted")) as reserve:
@@ -217,15 +210,18 @@ class SnapshotIngressMeasurements(SimpleTestCase):
             reserve.assert_called_once()
             for path in SNAPSHOT_PATHS:
                 status, _ = asyncio.run(self.exchange(path, b"\0" * 80))
-                self.assertEqual(status, 401)
-            reserve.assert_called_once()
+                self.assertEqual(status, 404)
+                status, error = asyncio.run(self.exchange(
+                    path, b"part", content_type=b"multipart/form-data; boundary=test"))
+                self.assertEqual((status, error), (429, {"error": "upload_capacity_exhausted"}))
+            self.assertEqual(reserve.call_count, 1 + len(SNAPSHOT_PATHS))
         self.assertTrue(all(file.closed for file in self.files))
 
     def test_ambiguous_snapshot_framing_is_rejected_before_temporary_file_writes(self):
         for path in SNAPSHOT_PATHS:
             with self.subTest(path=path):
                 status, error = asyncio.run(self.exchange(
-                    path, b"x" * 80, token=settings.INTERNAL_API_TOKEN,
+                    path, b"x" * 80,
                     extra_headers=[(b"Content-Length", b"1")]))
                 self.assertEqual((status, error), (400, {"error": "upload_headers_ambiguous"}))
                 self.assertEqual(self.files, [])

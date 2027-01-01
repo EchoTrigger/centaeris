@@ -908,8 +908,8 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 }
 .workspaceContextUsagePanel strong { color: var(--on-surface); font-weight: 500; }
 .workspaceContextUsagePanel header strong { font-size: 14px; }
-.workspaceContextUsageBar { display: flex; height: 4px; margin: 5px 0 12px; border-radius: 3px; overflow: hidden; }
-.workspaceContextUsageBar i { flex-basis: 0; min-width: 1px; }
+.workspaceContextUsageBar { height: 4px; margin: 5px 0 12px; border-radius: 3px; overflow: hidden; background: color-mix(in srgb, var(--on-surface) 14%, transparent); }
+.workspaceContextUsageBar i { display: block; height: 100%; background: var(--primary-color); }
 .workspaceContextUsageRows { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto minmax(46px, auto); column-gap: 10px; }
 .workspaceContextUsageRows > div { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; min-height: 24px; }
 .workspaceContextUsageRows i { width: 10px; height: 10px; border-radius: 2px; }
@@ -919,10 +919,6 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 .workspaceContextUsagePanel .is-system-tools { background: #e46625; }
 .workspaceContextUsagePanel .is-mcp-tools { background: #00a388; }
 .workspaceContextUsagePanel .is-system-prompt { background: #d69c09; }
-.workspaceContextUsagePanel .is-skills { background: #969696; }
-.workspaceContextUsagePanel .is-buffer { background: color-mix(in srgb, var(--on-surface) 32%, transparent); }
-.workspaceContextUsagePanel .is-free { background: color-mix(in srgb, var(--on-surface) 14%, transparent); }
-.workspaceContextUsageRows div:has(.is-buffer) { margin-top: 24px; }
 .workspaceContextMcpTools { margin-top: 8px; }
 .workspaceContextMcpTools summary { cursor: pointer; min-height: 24px; list-style: none; }
 .workspaceContextMcpTools summary span { margin-left: auto; }
@@ -933,7 +929,6 @@ button.agent-operation-summary:focus-visible { outline: 1px solid var(--outline)
 .workspaceContextMcpTools p > span { overflow-wrap: anywhere; color: var(--on-surface); }
 .workspaceContextMcpTools p span span { color: var(--on-surface-variant); }
 .workspaceContextMcpTools p strong { flex: none; }
-.workspaceContextUpdate { margin: 12px 0 0; line-height: 17px; }
 .workspaceSessionOutputs > button {
   display: flex; align-items: center; gap: 10px; width: calc(100% + 12px); min-height: 32px;
   margin-inline: -6px; padding-inline: 6px; border-radius: 6px;

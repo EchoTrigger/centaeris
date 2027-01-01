@@ -14,7 +14,7 @@ from .models import (
     DerivedRepresentation, DerivedResource, KnowledgeSegment, KnowledgeSegmentTerms,
     ProcessingSpecification, Source, SourceObject, Workspace,
 )
-from .test_platform_mcp import processing_specification
+from .material_test_support import processing_specification
 from .trash_retention import trash_cutoff
 
 

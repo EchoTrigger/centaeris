@@ -25,7 +25,7 @@ class ApiRunAdmissionTests(test_hosted_operations.OperationFixture, TransactionT
         for status in ('running','completed'):
             models.AgentRun.objects.filter(pk=run.pk).update(status=status,startedAt=timezone.now(),
                 completedAt=timezone.now() if status=='completed' else None)
-            self.profile.side_effect=AssertionError('accepted replay must not contact Runtime')
+            self.before_admission.side_effect=AssertionError('accepted replay must not repeat admission')
             replay=self.post()
             self.assertEqual(replay.status_code,202,replay.content)
             self.assertEqual(replay.json(),first.json())

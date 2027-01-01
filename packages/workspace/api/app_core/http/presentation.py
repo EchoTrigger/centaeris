@@ -1,4 +1,4 @@
-"""Authenticated, bounded Web delivery adapter for Runtime transcript reads."""
+"""Authenticated, bounded Web delivery from the committed Session log."""
 import asyncio
 import copy
 import hashlib
@@ -6,25 +6,21 @@ import json
 from contextlib import aclosing, contextmanager
 from time import monotonic
 
-import redis
-from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Exists, OuterRef, QuerySet
 from django.http import JsonResponse, QueryDict
 from ninja import Router
 
-from app_core.agent_run_stream import LiveTextRead, load_live_text_update, _capture_signal_tail, _redis_stream_client, agent_run_signal_key
+from app_core.agent_run_stream import LiveTextRead
 from app_core.app_delegations import session_authority_is_current
 from app_core.models import AgentRun, Session, SessionEvent, WorkspaceMembership
 from app_core.operation_presentation import operation_details
 from app_core.presentation_activity import presentation_activity, presentation_question
 from app_core.presentation_stream import PresentationScope, PROJECTION_VERSION, stream_presentation
 from app_core.presentation_service import create_presentation_hub
-from app_core.runtime_client import request_transcript_page, request_transcript_patches
 from app_core.session_event import committed_session_terminal_state, project_committed_agent_run
-from app_core.transcript_content_relay import stream_transcript_content
-from app_core.workspace_transcript import read_transcript_page, read_transcript_patches
+from app_core.workspace_transcript import read_transcript_page, read_transcript_patches, stream_transcript_content
 from app_core.workspace_access import WORKSPACE_ROLES, workspace_membership_for
 
 from .query import valid_query_fields
@@ -125,18 +121,18 @@ class PresentationLoader:
     def page(self, water, generation=None):
         return read_transcript_page({"schema": "runtime.transcript.page.read.v1",
             "sessionId": self.scope.session_id, "projectionVersion": PROJECTION_VERSION,
-            "projectionGeneration": generation, "sourceHighWater": water, "olderCursor": None}, request_transcript_page)
+            "projectionGeneration": generation, "sourceHighWater": water, "olderCursor": None})
 
     @stream_database_call
     def patches(self, generation, after, through):
         return read_transcript_patches({"schema": "runtime.transcript.patch.read.v1",
             "sessionId": self.scope.session_id, "projectionVersion": PROJECTION_VERSION,
-            "projectionGeneration": generation, "afterSourceHighWater": after, "throughSourceHighWater": through}, request_transcript_patches)
+            "projectionGeneration": generation, "afterSourceHighWater": after, "throughSourceHighWater": through})
 
     def content_stream(self, generation, references, max_display_bytes):
-        return stream_transcript_content(
+        reader = getattr(self.request, "scope", {}).get("centaeris.transcriptContentReader", stream_transcript_content)
+        return reader(
             self.scope.session_id, PROJECTION_VERSION, generation, references, max_display_bytes,
-            client=getattr(self.request, "scope", {}).get("centaeris.transcriptContentClient"),
         )
 
     @stream_database_call
@@ -148,27 +144,11 @@ class PresentationLoader:
             return operation_details(records, preview=True)
 
     async def live_signal_tail(self, run_id):
-        if settings.WORKSPACE_EXECUTOR == "worker":
-            # Progress is part of the Postgres log, with no transient overlay.
-            return None
-        async with asyncio.timeout(5):
-            return await _capture_signal_tail(run_id)
-
-    async def wait_live_signal(self, run_id, cursor):
-        async with asyncio.timeout(35):
-            batches = await _redis_stream_client.xread({agent_run_signal_key(run_id): cursor}, count=100, block=30000)
-        return batches[-1][1][-1][0] if batches else cursor
+        # Progress is already part of the Postgres log.
+        return None
 
     async def live(self, run_id, cursor=None):
-        if settings.WORKSPACE_EXECUTOR == "worker":
-            return LiveTextRead("live", None, None)
-        try:
-            # Ephemeral Redis loss must never prevent the next authoritative
-            # Postgres observation. A hung read is treated as unavailable too.
-            async with asyncio.timeout(.5):
-                return await load_live_text_update(run_id, cursor)
-        except (redis.RedisError, TimeoutError):
-            return LiveTextRead("live", None, None)
+        return LiveTextRead("live", None, None)
 
 
 @router.get("/workspaces/{workspace_id}/presentation/events", auth=usage_auth("sessions:read"),

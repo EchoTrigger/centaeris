@@ -1,5 +1,8 @@
 # Upgrade to complete Workspace versions
 
+> Historical migration procedure for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/packages/workspace/api/WORKSPACE_SNAPSHOT_UPGRADE.md).
+> For current installation and upgrade steps, follow [Self-hosted Workspace](../../../docs/workspace/operations/SelfHosting.md).
+
 This upgrade converts released per-file snapshots to standalone tar.zst archives. Existing frame and tar.zst snapshots continue to use their original bytes. An empty version still has no stored object.
 
 1. Pause admission of new Runs. Use the old release to complete or cancel active Runs on Sessions that still have a legacy head. Finish pending cleanup for allocations bound to a legacy preservation receipt.

@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -11,6 +12,36 @@ spec.loader.exec_module(ci)
 
 
 class PortableGateTests(unittest.TestCase):
+    def test_worker_sdk_gate_requires_locked_install_and_propagates_test_failure(self):
+        for platform in ("win32", "linux", "darwin"):
+            calls = []
+            def run(args, **kwargs):
+                calls.append(args)
+                if "--json" in args:
+                    return self.tree()
+                if args[-1] == "test":
+                    raise RuntimeError("worker suite failed")
+            with self.assertRaisesRegex(RuntimeError, "worker suite failed"):
+                ci.run_gate("Worker", run, platform=platform)
+            pnpm = "pnpm.cmd" if platform == "win32" else "pnpm"
+            commands = [call[3:] for call in calls if call[0] == pnpm]
+            self.assertEqual(commands, [["install", "--frozen-lockfile"],
+                ["list", "--prod", "--depth", "Infinity", "--json"],
+                ["run", "typecheck"], ["run", "test"]])
+
+    @staticmethod
+    def tree(**extras):
+        deps = {"@openai/agents": {}, "@anthropic-ai/sandbox-runtime": {}, "zod": {}, **extras}
+        return json.dumps([{"name": "@centaeris/agent-worker", "dependencies": deps}])
+
+    def test_worker_rejects_direct_and_transitive_retired_runtime_dependencies(self):
+        for dep in ({"@centaeris/sdk": {}}, {"bridge": {"dependencies": {"@centaeris/core": {}}}}):
+            with self.assertRaisesRegex(RuntimeError, "Retired execution dependency"):
+                ci.check_worker_dependencies(self.tree(**dep))
+        for invalid in ("[]", '[{"name":"@centaeris/agent-worker","dependencies":{}}]'):
+            with self.assertRaises(RuntimeError):
+                ci.check_worker_dependencies(invalid)
+
     def test_license_metadata_checks_work_without_cargo_or_cached_dependencies(self):
         with tempfile.TemporaryDirectory(dir=ci.ROOT) as cargo_home:
             result = subprocess.run(
@@ -21,40 +52,23 @@ class PortableGateTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_crate_payload_checks_run_only_after_rust_dependencies_are_prepared(self):
-        payload_check = [ci.sys.executable, "-B", "scripts/test_product_licensing.py", "--crate-payloads"]
-        for stage in ("Node", "Rust", "Source"):
-            calls = []
-            ci.run_gate(stage, lambda args, **kw: calls.append(args) or "")
-            if stage == "Node":
-                self.assertNotIn(payload_check, calls)
-            else:
-                prepare = ["cargo", "check", "--locked", *ci.package_flags()]
-                self.assertIn(payload_check, calls)
-                self.assertLess(calls.index(prepare), calls.index(payload_check))
-
-    def test_rust_gate_keeps_focused_and_full_behavioral_gates_on_each_platform(self):
-        for platform in ("win32", "darwin", "linux"):
-            calls = []
-            ci.run_gate("Rust", lambda args, **kw: calls.append(args) or "", platform=platform)
-            self.assertIn([ci.sys.executable, "-B", "scripts/check_core_dependencies.py"], calls)
-            self.assertIn([ci.sys.executable, "-B", "scripts/test_core_dependencies.py"], calls)
-            self.assertIn(["cargo", "test", "--locked", "-p", "centaeris-core", "query_loop"], calls)
-            self.assertIn([ci.sys.executable, "-B", "-m", "unittest", "discover", "-s",
-                           "scripts/harbor", "-p", "test_runner.py"], calls)
-            self.assertIn(["cargo", "test", "--locked", "-p", "centaeris-runtime-sqlite", "--test", "core_runtime"], calls)
-            self.assertIn(["cargo", "run", "--locked", "-p", "centaeris-cli-runtime", "--bin", "centaeris-runtime-protocol-docs", "--", "--check"], calls)
-            self.assertEqual(calls[-1], ["cargo", "test", "--locked", *ci.package_flags()])
-            self.assertFalse(any("pwsh" in c for c in calls))
-            self.assertFalse(any("runtime_server" in c or "hosted_execution" in c for c in calls))
+    def test_source_includes_installer_licenses_and_worker_behavior(self):
+        calls = []
+        def record(args, **kwargs):
+            calls.append(args)
+            return self.tree() if "--json" in args else ""
+        ci.run_gate("Source", record, platform="linux")
+        for script in ("scripts/test_product_licensing.py", "scripts/test_product_version.py",
+                       "scripts/test_products.py"):
+            self.assertTrue(any(script in cmd for cmd in calls), script)
+        self.assertIn(["pnpm", "--filter", "@centaeris/agent-worker", "run", "test"], calls)
+        self.assertIn(["node", "scripts/visualization-contract.mjs", "--check"], calls)
 
     def test_node_source_gate_checks_lint_and_licenses(self):
         calls = []
         ci.run_gate("Node", lambda args, **kw: calls.append(args) or "", platform="linux")
         self.assertIn(["pnpm", "run", "lint:ui"], calls)
         self.assertIn(["node", "--test", "scripts/system-skills.test.mjs", "scripts/product-licenses.test.mjs"], calls)
-        self.assertIn(["pnpm", "--filter", "@centaeris/sdk", "run", "typecheck"], calls)
-        self.assertIn(["pnpm", "--filter", "@centaeris/sdk", "run", "test"], calls)
         self.assertFalse(any("smoke:window" in c for c in calls))
         self.assertNotIn([ci.sys.executable, "-B", "scripts/check_core_dependencies.py"], calls)
         self.assertNotIn([ci.sys.executable, "-B", "scripts/test_core_dependencies.py"], calls)
@@ -82,22 +96,8 @@ class PortableGateTests(unittest.TestCase):
             calls.append(args)
             raise RuntimeError("failed child")
         with self.assertRaisesRegex(RuntimeError, "failed child"):
-            ci.run_gate("Rust", fail)
+            ci.run_gate("Worker", fail)
         self.assertEqual(len(calls), 1)
-
-    def test_dependency_boundary_rejects_actual_direct_and_transitive_adapters(self):
-        for tree in (
-            "centaeris-core v0.1.0\n└── rusqlite v0.32.1",
-            "centaeris-core v0.1.0\n└── wrapper v0.1.0\n    └── centaeris-runtime-sqlite v0.1.0",
-        ):
-            with self.subTest(tree=tree):
-                calls = []
-                def run(args, **kwargs):
-                    calls.append(args)
-                    return tree if args[:2] == ["cargo", "tree"] else ""
-                with self.assertRaisesRegex(RuntimeError, "SQLite"):
-                    ci.run_gate("Rust", run)
-                self.assertEqual(calls[-1], ["cargo", "tree", "--locked", "-p", "centaeris-core", "--edges", "normal,build,dev"])
 
     def test_unknown_stage_fails_before_running_commands(self):
         with self.assertRaises(ValueError):

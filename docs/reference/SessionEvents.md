@@ -1,5 +1,8 @@
 # Session events
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/reference/SessionEvents.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 This document defines the clean-slate v1 Session document, its durable records,
 and the projections delivered to Desktop and TUI. Core owns these semantics.
 Hosts may choose a storage engine and transport, but they must preserve the

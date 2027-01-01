@@ -1,5 +1,8 @@
 # Local execution
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/architecture/LocalExecution.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 The native Windows CLI runs the Runtime directly on Windows
 and executes host commands through verified Git for Windows Bash. Linux and macOS
 run the same Runtime natively with the system Bash. The local Host claims no OS

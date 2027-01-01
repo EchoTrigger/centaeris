@@ -14,7 +14,7 @@ from django.db import connection
 
 from .credentials import CredentialDecryptionError, decrypt_credential_secret
 from .model_adapter.common import (
-    ModelProviderError, credential_for_model, release_model_connection,
+    ModelProviderError, credential_for_model, model_database_operation, release_model_connection,
     provider_client_options, resolve_model_route,
 )
 
@@ -160,10 +160,12 @@ def _route(model, session_id=None):
 
 
 def diagnose(model):
+    @model_database_operation
+    def prepare():
+        return dict(_route(model), maxOutputTokens=min(model.maxOutputTokens, 32))
+
     try:
-        return _call("diagnostic", min(settings.MODEL_PROVIDER_TIMEOUT_SECONDS, 12), lambda: dict(
-            _route(model), maxOutputTokens=min(model.maxOutputTokens, 32),
-        ))["status"]
+        return _call("diagnostic", min(settings.MODEL_PROVIDER_TIMEOUT_SECONDS, 12), prepare)["status"]
     except TimeoutError:
         raise ModelProviderError("provider_timeout") from None
 

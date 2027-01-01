@@ -6,12 +6,10 @@ Each published Artifact records the exact stored version.
 
 ## Hosted publication
 
-Runtime checks the existing publication receipt using the Run and tool-call
-identity. When a new extraction is needed, the Guest reads the source in bounded
-chunks and emits a versioned header, the bytes and a SHA-256 trailer. Runtime
-verifies the successful Host result into a private temporary file and streams
-that same file to Django. An uncertain upload response triggers a lookup under
-the original publication identity before any retransmission.
+Check for a publication receipt under the original Run and tool-call
+identity before sending bytes. The worker can publish an authorized
+attachment or transfer a generated output from an enabled local tool.
+An uncertain result must be looked up under the original identity.
 
 Django reserves publication metadata before writing bytes. The interactive
 Library copy uses the verified source and has an independent storage key and
@@ -143,6 +141,6 @@ Vendor compatibility claims do not replace the pinned-image experiment.
 
 The initial installation uses a fresh database and versioned bucket. The
 forward migration detects earlier local Artifact records before adding version
-constraints. Validate the target XFS mount and capacity, outage recovery, and
+constraints. Validate the target volume and capacity, outage recovery, and
 restoration of a matching PostgreSQL backup and versioned object store. Other
 file types retain their own lifecycle and retention requirements.

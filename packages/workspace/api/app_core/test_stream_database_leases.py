@@ -14,7 +14,7 @@ from unittest.mock import patch
 import weakref
 
 from asgiref.sync import ThreadSensitiveContext, sync_to_async
-from django.db import connection, connections
+from django.db import connections
 from django.db.backends.postgresql.base import DatabaseWrapper
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -27,11 +27,10 @@ import uvicorn
 from api.urls import urlpatterns as application_patterns
 from . import agent_run_stream, tests as fixtures
 from .http.security import ProductSessionAuth
-from .http import internal, streaming
+from .http import streaming
 from .models import AgentRun, ModelConfig, Workspace
 from .test_model_database_leases import database_probe
-from .agent_run_authorization_factory import create_agent_run_authorization
-from .test_execution_publication_fencing import ExecutionPublicationFixture
+from . import supplement_inputs
 
 from .agent_run_stream import _load_terminal_sequence
 from .http.streaming import _prepare_agent_run_stream
@@ -294,7 +293,7 @@ class HttpDatabaseLeaseFixture:
             owner._record("cursor", wrapper=id(wrapper), pool=id(wrapper.pool),
                 connection=id(wrapper.connection))
             state = owner.requests.get(_lease_request.get())
-            if state and state["mode"] == "workspace-snapshot-open-disconnect" and not state.get("pauseInstalled"):
+            if state and state["mode"] == "library-open-disconnect" and not state.get("pauseInstalled"):
                 state["pauseInstalled"] = True
 
                 def pause(execute, sql, params, many, context):
@@ -567,38 +566,29 @@ class PublicStreamHttpDatabaseLeaseTests(HttpDatabaseLeaseFixture, TransactionTe
 
 
 @override_settings(ROOT_URLCONF=__name__, ALLOWED_HOSTS=["127.0.0.1", "testserver"])
-class WorkspaceSnapshotHttpDatabaseLeaseTests(HttpDatabaseLeaseFixture, ExecutionPublicationFixture, TransactionTestCase):
+class LibraryDownloadHttpDatabaseLeaseTests(HttpDatabaseLeaseFixture, TransactionTestCase):
     """Authorized file opening must not strand a different thread's database lease."""
 
     full_lifespan = True
 
     def _prepare_http_fixtures(self):
-        content = hashlib.shake_128(b"snapshot-lease-download").digest(4 * 1024 * 1024)
-        body, self.download_content = self._body(content)
-        committed = self._post(body)
-        self.assertEqual(committed.status_code, 201, committed.content)
-        AgentRun.objects.filter(pk=self.run.pk).update(status="completed")
-        self.session.refresh_from_db()
-        reader = AgentRun.objects.create(workspace=self.workspace, session=self.session, user=self.user,
-            modelConfig=self.model, prompt="download the complete workspace", status="running")
-        grant = create_agent_run_authorization(reader, image_digest="sha256:" + "a" * 64)
-        job = f"agent_run.lifecycle:{reader.pk}"
-        owner = "worker:download-pool-lease"
-        with connection.cursor() as cursor:
-            cursor.execute("INSERT INTO runtime.runtime_jobs(job_id,job_kind,status,lease_owner,lease_expires_at_ms,"
-                "idempotency_key,session_id,payload_ref) VALUES(%s,'agent_run.lifecycle','running',%s,"
-                "(EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint+60000,%s,%s,%s)",
-                [job, owner, f"{job}:{grant.digest}", self.session.pk, f"record:agent_run:{reader.pk}"])
+        from tempfile import TemporaryDirectory
+        from .assets import store_bytes
+        from .models import UserLibraryObject
 
-        def delete_reader_job():
-            with connection.cursor() as cursor:
-                cursor.execute("DELETE FROM runtime.runtime_jobs WHERE job_id=%s", [job])
-
-        self.addCleanup(delete_reader_job)
-        self.download_body = {"schema": "runtime.session_workspace.download.v1",
-            "jobId": job, "leaseOwner": owner, "agentRunId": reader.pk, "authorizationDigest": grant.digest}
+        self.enterContext(override_settings(MEDIA_ROOT=self.enterContext(TemporaryDirectory())))
+        user = get_user_model().objects.create_user(username="file-stream-lease")
+        workspace = Workspace.objects.create(name="Download leases", createdBy=user)
+        workspace.members.add(user)
+        self.client.force_login(user)
+        self.cookie = f"{settings.SESSION_COOKIE_NAME}={self.client.cookies[settings.SESSION_COOKIE_NAME].value}"
+        self.download_content = hashlib.shake_128(b"file-lease-download").digest(4 * 1024 * 1024)
+        stored = store_bytes(self.download_content, "library", "test.bin", "application/octet-stream")
+        stored.pop("safeFilename")
+        item = UserLibraryObject.objects.create(owner=user, objectKind="file", status="ready", **stored)
+        self.download_path = f"/api/library/{item.pk}/download"
         self.file_read_state = None
-        original_open = internal._open_workspace_snapshot_handle
+        verified_copy = supplement_inputs.verified_copy
         test = self
 
         class ObservedDownload:
@@ -621,27 +611,25 @@ class WorkspaceSnapshotHttpDatabaseLeaseTests(HttpDatabaseLeaseFixture, Executio
                             raise TimeoutError("HTTP disconnect did not release the file-read test barrier")
                 return value
 
-        self.enterContext(patch.object(internal, "_open_workspace_snapshot_handle",
-            side_effect=lambda key: ObservedDownload(original_open(key))))
+        self.enterContext(patch.object(supplement_inputs, "verified_copy",
+            side_effect=lambda *args: ObservedDownload(verified_copy(*args))))
 
-    def test_internal_workspace_snapshot_download_returns_the_single_pool_lease(self):
+    def test_library_download_returns_the_single_pool_lease(self):
         self.assertEqual(self.pool.max_size, 1)
         self._probe()
         self._assert_pool_idle()
         for number in range(5):
-            request_id = f"workspace-snapshot-download:{number}"
+            request_id = f"library-download:{number}"
             state = {name: threading.Event() for name in (
                 "disconnected", "finished", "terminalSent", "ormEntered", "ormRelease",
             )}
-            state["mode"] = "workspace-snapshot-download"
+            state["mode"] = "library-download"
             self.requests[request_id] = state
             client = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
             response = None
             try:
-                client.request("POST", "/internal/agent-runs/session-workspace/download",
-                    body=json.dumps(self.download_body).encode(), headers={
-                        "Content-Type": "application/json",
-                        "X-Internal-Token": settings.INTERNAL_API_TOKEN,
+                client.request("GET", self.download_path, headers={
+                    "Cookie": self.cookie,
                         "X-Lease-Test-Request": request_id, "Connection": "close",
                     })
                 response = client.getresponse()
@@ -663,25 +651,23 @@ class WorkspaceSnapshotHttpDatabaseLeaseTests(HttpDatabaseLeaseFixture, Executio
             self.assertTrue(queries, "download did not execute its real authorization ORM")
             self.assertEqual({event["pool"] for event in queries}, {id(self.pool)})
 
-    def test_internal_workspace_snapshot_open_disconnect_returns_the_single_pool_lease(self):
+    def test_library_open_disconnect_returns_the_single_pool_lease(self):
         self._probe()
         self._assert_pool_idle()
         for number in range(5):
-            request_id = f"workspace-snapshot-open-disconnect:{number}"
+            request_id = f"library-open-disconnect:{number}"
             state = {name: threading.Event() for name in (
                 "disconnected", "finished", "terminalSent", "ormEntered", "ormRelease",
             )}
-            state["mode"] = "workspace-snapshot-open-disconnect"
+            state["mode"] = "library-open-disconnect"
             self.requests[request_id] = state
             client = socket.create_connection(("127.0.0.1", self.port), timeout=5)
-            body = json.dumps(self.download_body).encode()
             try:
                 client.sendall((
-                    "POST /internal/agent-runs/session-workspace/download HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{self.port}\r\nContent-Type: application/json\r\n"
-                    f"X-Internal-Token: {settings.INTERNAL_API_TOKEN}\r\n"
-                    f"X-Lease-Test-Request: {request_id}\r\nContent-Length: {len(body)}\r\n\r\n"
-                ).encode() + body)
+                    f"GET {self.download_path} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.port}\r\nCookie: {self.cookie}\r\n"
+                    f"X-Lease-Test-Request: {request_id}\r\n\r\n"
+                ).encode())
                 self.assertTrue(state["ormEntered"].wait(5), "authorized file opening SQL was not reached")
                 self._record("clientTransportClose", target=request_id)
                 client.shutdown(socket.SHUT_RDWR)
@@ -695,25 +681,24 @@ class WorkspaceSnapshotHttpDatabaseLeaseTests(HttpDatabaseLeaseFixture, Executio
             self._probe()
             self._assert_pool_idle()
 
-    def test_internal_workspace_snapshot_body_disconnect_returns_the_single_pool_lease(self):
+    def test_library_body_disconnect_returns_the_single_pool_lease(self):
         self._probe()
         self._assert_pool_idle()
         for boundary in ("partial", "content-length"):
             for number in range(5):
-                request_id = f"workspace-snapshot-body-disconnect:{boundary}:{number}"
+                request_id = f"library-body-disconnect:{boundary}:{number}"
                 state = {name: threading.Event() for name in (
                     "disconnected", "finished", "terminalSent", "ormEntered", "ormRelease",
                     "readEntered", "readRelease",
                 )}
-                state.update(mode="workspace-snapshot-body-disconnect", boundary=boundary, reads=0)
+                state.update(mode="library-body-disconnect", boundary=boundary, reads=0)
                 self.requests[request_id] = state
                 self.file_read_state = state
                 client = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
                 response = None
                 try:
-                    client.request("POST", "/internal/agent-runs/session-workspace/download",
-                        body=json.dumps(self.download_body).encode(), headers={
-                            "Content-Type": "application/json", "X-Internal-Token": settings.INTERNAL_API_TOKEN,
+                    client.request("GET", self.download_path, headers={
+                        "Cookie": self.cookie,
                             "X-Lease-Test-Request": request_id,
                         })
                     transport = client.sock
@@ -738,24 +723,23 @@ class WorkspaceSnapshotHttpDatabaseLeaseTests(HttpDatabaseLeaseFixture, Executio
                 self._probe()
                 self._assert_pool_idle()
 
-    def test_internal_workspace_snapshot_read_wait_releases_the_single_pool_lease(self):
+    def test_library_read_wait_releases_the_single_pool_lease(self):
         self._probe()
         self._assert_pool_idle()
-        request_id = "workspace-snapshot-read-wait"
+        request_id = "library-read-wait"
         state = {name: threading.Event() for name in (
             "disconnected", "finished", "terminalSent", "ormEntered", "ormRelease",
             "readEntered", "readRelease",
         )}
-        state.update(mode="workspace-snapshot-read-wait", boundary="partial", reads=0)
+        state.update(mode="library-read-wait", boundary="partial", reads=0)
         self.requests[request_id] = state
         self.file_read_state = state
         client = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         response = None
         transport = None
         try:
-            client.request("POST", "/internal/agent-runs/session-workspace/download",
-                body=json.dumps(self.download_body).encode(), headers={
-                    "Content-Type": "application/json", "X-Internal-Token": settings.INTERNAL_API_TOKEN,
+            client.request("GET", self.download_path, headers={
+                "Cookie": self.cookie,
                     "X-Lease-Test-Request": request_id,
                 })
             transport = client.sock

@@ -29,6 +29,19 @@ PLUGIN_LIFECYCLE_LOCK_ID = 0x43656E7461657269
 MAX_PLUGIN_METADATA_BYTES = 4 * 1024 * 1024
 
 
+def plugin_document(data):
+    def unique_fields(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate plugin field")
+        return result
+
+    def invalid_number(_value):
+        raise ValueError("invalid plugin number")
+
+    return json.loads(data.decode(), object_pairs_hook=unique_fields, parse_constant=invalid_number)
+
+
 def _read_plugin_metadata(path: Path, limit: int) -> bytes:
     with path.open("rb") as source:
         content = source.read(limit + 1)
@@ -58,7 +71,7 @@ def load_plugin_catalog(*, require_packages: bool = True) -> dict:
 def load_plugin_catalog_at(root: Path, *, require_packages: bool = True) -> dict:
     path = root / "catalog.snapshot.json"
     try:
-        payload = json.loads(_read_plugin_metadata(path, MAX_PLUGIN_METADATA_BYTES).decode("utf-8"))
+        payload = plugin_document(_read_plugin_metadata(path, MAX_PLUGIN_METADATA_BYTES))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError(f"plugin_catalog_unavailable:{path}") from error
     validate_plugin_activation(payload)
@@ -86,48 +99,52 @@ def plugin_package_root(package, root=None):
     return candidate
 
 
+def plugin_interface(manifest, package):
+    if (
+        not isinstance(manifest, dict)
+        or set(manifest) - MANIFEST_FIELDS
+        or manifest.get("name") != package["name"]
+        or manifest.get("version") != package["version"]
+    ):
+        raise ValueError(f"plugin_manifest_mismatch:{package['name']}")
+    raw_interface = manifest.get("interface")
+    interface = {} if raw_interface is None else raw_interface
+    if (
+        not isinstance(interface, dict)
+        or set(interface) - INTERFACE_FIELDS
+        or not isinstance(interface.get("displayName", package["name"]), str)
+        or not isinstance(interface.get("shortDescription", ""), str)
+        or not isinstance(interface.get("capabilities", []), list)
+        or any(
+            not isinstance(capability, str)
+            for capability in interface.get("capabilities", [])
+        )
+    ):
+        raise ValueError(f"plugin_interface_invalid:{package['name']}")
+    return {
+        "displayName": interface.get("displayName") or package["name"],
+        "shortDescription": interface.get("shortDescription") or "",
+        "capabilities": interface.get("capabilities", []),
+    }
+
+
 def load_plugin_interfaces(catalog: dict, root: Path | None = None) -> dict[str, dict]:
     catalog_root = Path(settings.PLUGIN_CATALOG_ROOT) if root is None else root
     interfaces = {}
     for package in catalog["packages"]:
         path = plugin_package_root(package, catalog_root) / ".centaeris-plugin" / "plugin.json"
         try:
-            manifest = json.loads(_read_plugin_metadata(path, MAX_PLUGIN_METADATA_BYTES).decode("utf-8"))
+            manifest = plugin_document(_read_plugin_metadata(path, MAX_PLUGIN_METADATA_BYTES))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise ValueError(f"plugin_manifest_unavailable:{package['name']}") from error
-        if (
-            not isinstance(manifest, dict)
-            or set(manifest) - MANIFEST_FIELDS
-            or manifest.get("name") != package["name"]
-            or manifest.get("version") != package["version"]
-        ):
-            raise ValueError(f"plugin_manifest_mismatch:{package['name']}")
-        raw_interface = manifest.get("interface")
-        interface = {} if raw_interface is None else raw_interface
-        if (
-            not isinstance(interface, dict)
-            or set(interface) - INTERFACE_FIELDS
-            or not isinstance(interface.get("displayName", package["name"]), str)
-            or not isinstance(interface.get("shortDescription", ""), str)
-            or not isinstance(interface.get("capabilities", []), list)
-            or any(
-                not isinstance(capability, str)
-                for capability in interface.get("capabilities", [])
-            )
-        ):
-            raise ValueError(f"plugin_interface_invalid:{package['name']}")
-        interfaces[package["name"]] = {
-            "displayName": interface.get("displayName") or package["name"],
-            "shortDescription": interface.get("shortDescription") or "",
-            "capabilities": interface.get("capabilities", []),
-        }
+        interfaces[package["name"]] = plugin_interface(manifest, package)
     return interfaces
 
 
-def _verified_mcp_documents(package: dict) -> list[tuple[dict, dict]]:
+def _verified_mcp_documents(package: dict, *, package_root=None) -> list[tuple[dict, dict]]:
     """Read integrity-checked declarations. Consumers validate executable tool contracts."""
-    root = Path(settings.PLUGIN_CATALOG_ROOT).resolve(strict=True)
-    package_root = plugin_package_root(package, root)
+    if package_root is None:
+        package_root = plugin_package_root(package)
     documents = []
     remaining_bytes = MAX_PLUGIN_METADATA_BYTES
     for resource in package["mcpServers"]:
@@ -145,7 +162,7 @@ def _verified_mcp_documents(package: dict) -> list[tuple[dict, dict]]:
             digest.update(data)
         if f"sha256:{digest.hexdigest()}" != resource["digest"]:
             raise ValueError("plugin credential resource digest mismatch")
-        payload = json.loads(content.decode("utf-8"))
+        payload = plugin_document(content)
         _require_exact_fields(payload, {"schema", "servers"}, "MCP credential document")
         if payload["schema"] != "mcp_servers_v1" or not isinstance(payload["servers"], list):
             raise ValueError("MCP credential document schema mismatch")
@@ -178,7 +195,7 @@ def load_plugin_bearer_credential_refs(package: dict) -> list[str]:
 
 
 def load_plugin_connector_resources(package: dict) -> list[dict]:
-    """Management identities from integrity-checked declarations; Core owns tool semantics."""
+    """Management identities from integrity-checked declarations."""
     resources = []
     identities = set()
     for resource, document in _verified_mcp_documents(package):

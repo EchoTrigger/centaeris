@@ -11,6 +11,7 @@ from unittest.mock import patch
 from django.contrib.auth.models import User
 from django.test import SimpleTestCase, TestCase, override_settings
 
+from .chat_mcp import _contract_digest, catalog_servers
 from app_core.credentials import decrypt_credential_secret
 from app_core.models import McpBearerCredential, Workspace, WorkspaceMembership, WorkspacePluginEnablement, WorkspacePluginInstallation
 from app_core.plugin_catalog import (
@@ -76,7 +77,7 @@ class PluginIsolationTests(TestCase):
         # SQLite gate replaces only the PostgreSQL lock, not authorization or mutations.
         for module in ("plugin_catalog", "http.workspaces"):
             self.enterContext(patch(f"app_core.{module}.plugin_lifecycle_lock", side_effect=nullcontext))
-        self.mcp = self.enterContext(patch("app_core.http.workspaces.request_workspace_mcp_catalog"))
+        self.mcp = self.enterContext(patch("app_core.chat_mcp.catalog_servers"))
         self.hooks = self.enterContext(patch("app_core.http.workspaces.request_workspace_hook_catalog"))
         self.logs = self.enterContext(patch("app_core.http.workspaces.logger"))
         self.mcp.side_effect = lambda activation: self.projection(activation, "servers")
@@ -108,6 +109,8 @@ class PluginIsolationTests(TestCase):
         name = activation["packages"][0]["name"]
         if name == "kiwi":
             raise RuntimeError("synthetic invalid declaration")
+        if field == "servers":
+            return {name: []}
         return {"plugins": [{"pluginName": name, field: []}]}
 
     def write_mcp(self, payload, *, name="kiwi"):
@@ -263,7 +266,7 @@ class PluginIsolationTests(TestCase):
         self.assertEqual(self.toggle("banana", True).status_code, 200)
         self.assertEqual(list(self.workspace.pluginEnablements.values_list("pluginName", flat=True)), ["banana"])
 
-    def test_empty_mcp_and_hook_contributions_skip_runtime_inspection(self):
+    def test_empty_mcp_and_hook_contributions_skip_package_inspection(self):
         self.packages[0]["mcpServers"] = []
         self.packages[0]["hooks"] = []
         self.write_catalog()
@@ -276,9 +279,9 @@ class PluginIsolationTests(TestCase):
         self.mcp.assert_not_called()
         self.hooks.assert_not_called()
 
-    def test_disabled_and_enabled_bad_plugins_remain_visible_and_disable_never_calls_runtime(self):
+    def test_disabled_and_enabled_bad_plugins_remain_visible_and_disable_never_calls_inspection(self):
         WorkspacePluginEnablement.objects.create(workspace=self.workspace, pluginName="kiwi")
-        self.mcp.side_effect = self.hooks.side_effect = RuntimeError("Runtime offline")
+        self.mcp.side_effect = self.hooks.side_effect = RuntimeError("Inspection unavailable")
         self.assertEqual(self.client.get(self.url).status_code, 200)
         response = self.toggle("kiwi", False)
         self.assertEqual(response.status_code, 200, response.content)
@@ -297,7 +300,7 @@ class PluginIsolationTests(TestCase):
         self.assertEqual(plugin["errors"], ["workspace_hook_catalog_unavailable"])
         self.assertEqual(self.toggle("banana", True).status_code, 409)
 
-    def test_runtime_timeout_preserves_inventory_and_blocks_only_enablement(self):
+    def test_inspection_timeout_preserves_inventory_and_blocks_only_enablement(self):
         self.mcp.side_effect = self.hooks.side_effect = TimeoutError("synthetic timeout")
         self.assertEqual(self.client.get(self.url).status_code, 200)
         detail = self.client.get(f"{self.url}/banana")
@@ -317,18 +320,18 @@ class PluginIsolationTests(TestCase):
         self.assertEqual(response.json()["error"], "workspace_plugin_package_changed")
         self.assertFalse(WorkspacePluginEnablement.objects.exists())
 
-    def test_malformed_runtime_result_cannot_enable_or_break_another_plugin(self):
+    def test_malformed_mcp_manifest_cannot_enable_or_break_another_plugin(self):
+        self.mcp.side_effect = catalog_servers
         for result in (
             {"plugins": [{"pluginName": "wrong", "servers": []}]},
             {"plugins": [{"pluginName": "banana", "servers": [{"id": "missing-fields"}]}]},
             {"plugins": [{"pluginName": "banana", "servers": [], "oldAlias": True}]},
         ):
             with self.subTest(result=result):
-                self.mcp.side_effect = None
-                self.mcp.return_value = result
+                self.write_mcp(result, name="banana")
                 response = self.client.get(f"{self.url}/banana")
                 self.assertEqual(response.status_code, 200, response.content)
-                self.assertEqual(response.json()["plugin"]["errors"], ["workspace_mcp_catalog_unavailable"])
+                self.assertEqual(response.json()["plugin"]["errors"], ["plugin_credentials_unavailable", "workspace_mcp_catalog_unavailable"])
                 self.assertEqual(self.toggle("banana", True).status_code, 409)
 
     def test_broken_or_missing_manifest_is_local_and_can_be_disabled(self):
@@ -360,7 +363,7 @@ class PluginIsolationTests(TestCase):
 
     def test_credentials_can_be_created_rotated_and_deleted_for_a_bad_plugin(self):
         self.declare_tokens("kiwi", "kiwi-token")
-        self.mcp.side_effect = self.hooks.side_effect = RuntimeError("Runtime offline")
+        self.mcp.side_effect = self.hooks.side_effect = RuntimeError("Inspection unavailable")
         url = self.credentials_url
         response = self.client.post(url, data=json.dumps({
             "pluginName": "kiwi", "credentialRef": "kiwi-token", "displayName": "Kiwi",
@@ -379,17 +382,16 @@ class PluginIsolationTests(TestCase):
         self.hooks.assert_not_called()
 
     def test_valid_mcp_metadata_retains_exact_contract_without_exposing_secrets(self):
-        self.declare_tokens("banana", "banana-token")
-        self.mcp.side_effect = None
-        self.mcp.return_value = {"plugins": [{"pluginName": "banana", "servers": [{
-            "id": "banana-source", "modelContractDigest": "sha256:" + "c" * 64,
-            "transport": {"type": "streamableHttp", "endpoint": "https://banana.invalid/mcp"},
-            "auth": {"type": "bearer", "credentialRef": "banana-token"},
-            "startupTimeoutMs": 1000, "toolTimeoutMs": 1000,
-            "tools": [{"sourceName": "search", "name": "banana_search", "description": "Search bananas.",
-                       "inputSchema": {"type": "object"},
-                       "concurrencySafe": True, "scopes": []}],
-        }]}]}
+        tools = [{"sourceName": "search", "name": "banana_search", "description": "Search bananas.",
+                  "inputSchema": {"type": "object"}, "concurrencySafe": True, "scopes": []}]
+        self.write_mcp({"schema": "mcp_servers_v1", "servers": [{
+            "id": "banana-source", "lifecycle": "initialize",
+            "modelContractDigest": _contract_digest("banana-source", tools),
+            "transport": {"type": "streamableHttp", "url": "https://banana.invalid/mcp",
+                          "bearerCredentialRef": "banana-token"},
+            "startupTimeoutMs": 1000, "toolTimeoutMs": 1000, "tools": tools,
+        }]}, name="banana")
+        self.mcp.side_effect = catalog_servers
         self.client.post(self.credentials_url, data=json.dumps({
             "pluginName": "banana", "credentialRef": "banana-token", "displayName": "Banana",
             "secret": "synthetic-private-token",
@@ -398,7 +400,7 @@ class PluginIsolationTests(TestCase):
         self.assertEqual(response.status_code, 200, response.content)
         plugin = response.json()["plugin"]
         self.assertEqual(plugin["errors"], [])
-        self.assertEqual(plugin["mcpServers"][0]["tools"], self.mcp.return_value["plugins"][0]["servers"][0]["tools"])
+        self.assertEqual(plugin["mcpServers"][0]["tools"], tools)
         self.assertTrue(plugin["mcpServers"][0]["auth"]["credentialConfigured"])
         self.assertNotIn("synthetic-private-token", response.content.decode())
 
@@ -413,13 +415,7 @@ class PluginIsolationTests(TestCase):
             }, "lifecycle": "initialize", "startupTimeoutMs": 1000,
             "toolTimeoutMs": 1000, "toolDiscovery": discovery,
         }]}, name="banana")
-        self.mcp.side_effect = None
-        self.mcp.return_value = {"plugins": [{"pluginName": "banana", "servers": [{
-            "id": "banana-source", "modelContractDigest": None, "toolDiscovery": discovery,
-            "transport": {"type": "streamableHttp", "endpoint": "https://banana.invalid/mcp"},
-            "auth": {"type": "bearer", "credentialRef": "banana-token"},
-            "startupTimeoutMs": 1000, "toolTimeoutMs": 1000, "tools": [],
-        }]}]}
+        self.mcp.side_effect = catalog_servers
         created = self.client.post(self.credentials_url, data=json.dumps({
             "pluginName": "banana", "credentialRef": "banana-token", "displayName": "Banana",
             "secret": "synthetic-private-token",

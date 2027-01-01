@@ -1,9 +1,8 @@
 """Opt-in live model acceptance, inside the isolated MCP E2E API container.
 
 Input is one stdin JSON object containing a temporary secret. Never log it.
-Uses production message admission, Worker, Runtime, model adapter and session
-commits. Only synthetic originals are seeded; the material Worker must produce
-the representation through the real isolated Docker processor.
+Use the Workspace upload and message APIs, chat worker and material processor.
+Verify the browser's run and transcript citation projections after completion.
 """
 import json
 import os
@@ -13,14 +12,47 @@ import time
 import uuid
 
 
-def history_exposes_citation(history, run_id, citation_id):
-    """Match the actual current browser projection input, not arbitrary text."""
-    return any(
-        citation.get("citationId") == citation_id
-        and citation.get("sourceUrl") == f"/api/citations/{citation_id}"
-        for run in history.get("agentRuns", []) if run.get("id") == run_id
-        for citation in run.get("citations", [])
-    )
+def cited_sources(snapshot, transcript, session_id, run_id, calls):
+    """Accept only answer references backed by the same run, tool result and browser source."""
+    if (snapshot.get("schema") != "workspace.citations.v3" or snapshot.get("agentRunId") != run_id
+            or snapshot.get("sessionId") != session_id or transcript.get("sessionId") != session_id):
+        return set()
+    answer = snapshot.get("answer") or {}
+    references = answer.get("references", [])
+    matched = set()
+    for binding in transcript.get("bindings", []):
+        source = binding.get("snapshot", {})
+        call_id = binding.get("sourceToolCallId")
+        selected = source.get("answer") or {}
+        if (not call_id or calls.get(binding.get("sourceSequence")) != call_id
+                or source.get("agentRunId") != run_id or source.get("sessionId") != session_id
+                or source.get("schema") != snapshot["schema"]
+                or not answer.get("sourceSequence") or selected.get("sourceSequence") != answer["sourceSequence"]):
+            continue
+        for citation in source.get("citations", []):
+            identity = citation.get("citationId")
+            if (identity and citation in snapshot.get("citations", [])
+                    and citation.get("sourceToolCallId") == call_id
+                    and citation.get("sourceUrl") == f"/api/citations/{identity}"
+                    and any(ref.get("citationId") == identity and ref.get("ref") and ref in references
+                            for ref in selected.get("references", []))):
+                matched.add(identity)
+    return matched
+
+
+def browser_citations(browser, run):
+    calls = {str(sequence): call for sequence, call in run.events.filter(
+        payload__type="tool_result", payload__payload__resultState="successWithOutput",
+        payload__payload__toolName__in=["search_materials", "read_material"],
+    ).values_list("sequence", "payload__payload__callId")}
+    if not calls:
+        return set()
+    base = f"/api/sessions/{run.session_id}"
+    snapshot = browser.get(f"{base}/agent-runs/{run.pk}/citations")
+    transcript = browser.get(f"{base}/transcript/citations", {"sequence": list(calls)})
+    if snapshot.status_code != 200 or transcript.status_code != 200:
+        return set()
+    return cited_sources(snapshot.json(), transcript.json(), run.session_id, run.pk, calls)
 
 
 def verify_persistence(run_id, *, revoke=False):
@@ -37,7 +69,10 @@ def verify_persistence(run_id, *, revoke=False):
     from app_core.material_contract import sha256_bytes
     from app_core.tests import streaming_response_bytes
 
-    run = AgentRun.objects.get(pk=run_id)
+    run = AgentRun.objects.get(pk=run_id, user__username__startswith="mcp-live-",
+                               workspace__name="Isolated material acceptance", allocation_state="neverAllocated")
+    if run.modelConfig.provider.workspace_id != run.workspace_id or run.workspace.createdBy_id != run.user_id:
+        raise RuntimeError("Unexpected acceptance workspace or provider scope")
     before = set(SessionCitationProjection.objects.filter(agent_run=run).values_list("citationId", flat=True))
     after = rebuild_agent_run_citation_projection(run)
     browser = Client(HTTP_HOST="localhost")
@@ -48,12 +83,12 @@ def verify_persistence(run_id, *, revoke=False):
         representation = DerivedRepresentation.objects.get(pk=citation.representationId)
         expected_hash = representation.previewPdfSha256 or representation.canonicalTextSha256
         previews.append(response.status_code == 200 and sha256_bytes(streaming_response_bytes(response)) == expected_hash)
-    history = browser.get(f"/api/sessions/{run.session_id}/history").json()
+    cited = browser_citations(browser, run)
     checks = {"completed": run.status == "completed", "stableCitationIds": bool(before) and before == {c.citationId for c in after},
         "receiptPersisted": MaterialEvidenceReceipt.objects.filter(call__agent_run=run).exists(),
         "previewMatches": bool(previews) and all(previews),
         "temporaryCredentialRemoved": not ProviderCredential.objects.filter(provider_id=run.modelConfig.provider_id).exists(),
-        "historyExposesCitation": any(history_exposes_citation(history, run.id, c.citationId) for c in after)}
+        "historyExposesCitation": any(c.citationId in cited for c in after)}
     print(json.dumps({"stage": "persistence", "runId": run.id, "checks": checks}), flush=True)
     if revoke:
         from app_core.models import WorkspaceMembership
@@ -76,56 +111,56 @@ def main():
     import django
     django.setup()
     from django.contrib.auth.models import User
-    from django.core.files.base import ContentFile
-    from django.core.files.storage import default_storage
+    from django.core.files.uploadedfile import SimpleUploadedFile
     from django.test import Client
     from app_core.models import (Workspace, WorkspaceMembership, ModelConfig, ModelProvider,
-        ProviderCredential, AgentRun, UserLibraryObject, SessionAssetLink,
-        ProcessingSpecification, DerivedRepresentation, MaterialEvidenceReceipt,
+        ProviderCredential, AgentRun, SessionAssetLink,
+        MaterialProcessingTask, DerivedRepresentation, MaterialEvidenceReceipt,
         SessionCitationProjection, SessionEvent, ModelRunLog)
+    from app_core.answer_citations import answer_refs
     from app_core.credentials import encrypt_credential_secret
-    from app_core.testing import create_session
-    from app_core.assets import captured_input_fields
     from app_core.material_contract import sha256_bytes
-    from app_core.material_identity import processing_spec_digest, representation_id
 
     user = User.objects.create_user(username="mcp-live-" + uuid.uuid4().hex)
     workspace = Workspace.objects.create(name="Isolated material acceptance", createdBy=user)
     WorkspaceMembership.objects.create(workspace=workspace, user=user, role="owner")
-    session = create_session(workspace=workspace, owner=user)
-    provider = ModelProvider.objects.create(displayName="Isolated DeepSeek", api="openai-completions",
+    provider = ModelProvider.objects.create(workspace=workspace, displayName="Isolated DeepSeek", api="openai-completions",
                                            apiBase="https://api.deepseek.com")
     credential = ProviderCredential.objects.create(provider=provider, displayName="Temporary",
         encryptedSecret=encrypt_credential_secret(configuration.pop("secret")), createdBy=user, updatedBy=user)
     run = None
-    browser = Client(HTTP_HOST="localhost")
-    browser.force_login(user)
     try:
+        browser = Client(HTTP_HOST="localhost")
+        browser.force_login(user)
         model = ModelConfig.objects.create(provider=provider, modelName="deepseek-v4-flash",
             displayName="Live material probe", resolvedApi=provider.api, resolvedApiBase=provider.apiBase,
             contextTokens=131072, maxOutputTokens=2048)
         nonce = uuid.uuid4().hex
         content = f"The acceptance code is {nonce}.\n".encode()
-        key = default_storage.save("mcp-e2e/material.txt", ContentFile(content))
-        item = UserLibraryObject.objects.create(owner=user, displayName="acceptance.txt", objectKind="file",
-            contentType="text/plain", sizeBytes=len(content), sha256=sha256_bytes(content), storageKey=key,
-            contentGeneration=1, status="ready")
-        link = SessionAssetLink.objects.create(workspace=workspace, session=session, userLibraryObject=item,
-            attachedBy=user, capturedDisplayName=item.displayName, capturedContentType=item.contentType,
-            **captured_input_fields(item))
-        # Seed only the original. MCP admission must trigger real platform processing.
-        from app_core.models import MaterialProcessingTask
-        assert not DerivedRepresentation.objects.filter(ownerId=item.pk).exists()
-        response = browser.post(f"/api/workspaces/{workspace.id}/sessions/{session.id}/messages",
+        sessions = f"/api/workspaces/{workspace.pk}/sessions"
+        created = browser.post(sessions, data={"operationId": uuid.uuid4().hex}, content_type="application/json")
+        if created.status_code != 201:
+            raise RuntimeError(f"Session creation failed: {created.status_code}")
+        session_id = created.json()["sessionId"]
+        uploaded = browser.post(f"/api/sessions/{session_id}/uploads", {
+            "files": SimpleUploadedFile("acceptance.txt", content, content_type="text/plain"),
+        })
+        if uploaded.status_code != 201:
+            raise RuntimeError(f"Material upload failed: {uploaded.status_code}")
+        link = SessionAssetLink.objects.get(pk=uploaded.json()["assets"][0]["id"],
+                                            session_id=session_id, workspace=workspace, attachedBy=user)
+        item = link.userLibraryObject
+        if item.sha256 != sha256_bytes(content):
+            raise RuntimeError("Uploaded material identity mismatch")
+        response = browser.post(f"{sessions}/{session_id}/messages",
             data=json.dumps({"operationId": uuid.uuid4().hex,
-                "text": "Use list_materials and read_material to read the attached acceptance file. "
-                "Report its acceptance code and include the exact citationId returned by read_material in your final answer. "
-                "If processing is pending, use get_operation and then read_material again when completed. "
-                "Do not use filesystem or legacy knowledge tools. Finish after reading it.",
+                "text": "Use search_materials with query 'acceptance code' and scope 'attached'. "
+                "Continue with processing_cursor from preparation.nextCursor if needed. "
+                "Use read_material on the matching hit and report the code with its [[cite:S...]] reference.",
                 "attachmentRefs": [link.id], "modelConfigRef": model.id}), content_type="application/json")
-        if response.status_code not in {200, 201, 202}:
-            raise RuntimeError(f"Message admission failed: {response.status_code} {response.content[:300]!r}")
-        run = AgentRun.objects.get(pk=response.json()["agentRunId"])
+        if response.status_code != 202:
+            raise RuntimeError(f"Message admission failed: {response.status_code}")
+        run = AgentRun.objects.get(pk=response.json()["agentRunId"], session_id=session_id, workspace=workspace, user=user)
         print(json.dumps({"stage": "admitted", "runId": run.id}), flush=True)
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
@@ -135,19 +170,22 @@ def main():
             if ModelRunLog.objects.filter(agentRunId=run.id).count() >= 6:
                 raise RuntimeError("Model request budget reached")
             time.sleep(1)
-        events = list(SessionEvent.objects.filter(agent_run=run).order_by("agent_run_sequence").values_list("payload", flat=True))
+        records = list(SessionEvent.objects.filter(agent_run=run).order_by("sequence"))
+        events = [r.payload for r in records]
         receipts = list(MaterialEvidenceReceipt.objects.filter(call__agent_run=run))
         citations = list(SessionCitationProjection.objects.filter(agent_run=run))
-        history = browser.get(f"/api/sessions/{session.id}/history").json()
-        answers = [e["payload"]["modelMarkdown"] for e in events
-                   if e.get("type") == "assistant_message" and e.get("payload", {}).get("status") == "done"]
-        answer = "\n".join(answers)
+        cited = browser_citations(browser, run)
+        final = next((r for r in reversed(records) if r.projects_to_agent_run_stream
+                      and r.payload["type"] == "assistant_message"), None)
+        selected = set(answer_refs(final))
+        answer = final.payload["payload"]["modelMarkdown"] if final and final.payload["payload"].get("status") == "done" else ""
         checks = {"completed": run.status == "completed", "receiptPersisted": bool(receipts),
             "realProcessingCompleted": MaterialProcessingTask.objects.filter(payload__inputIdentity__ownerId=item.pk, executionBackend="platform", status="completed", attemptCount__gte=1).exists(),
             "citationProjected": bool(citations), "answerContainsUnknownCode": nonce in answer,
-            "answerReferencesCitation": any(c.citationId in answer for c in citations),
-            "historyExposesCitation": any(history_exposes_citation(history, run.id, c.citationId) for c in citations),
-            "hasToolSuccess": any(e.get("type") == "tool_result" and e.get("payload", {}).get("resultState") == "successWithOutput" for e in events)}
+            "answerReferencesCitation": any(c.citationId in cited and c.citationRef in selected for c in citations),
+            "historyExposesCitation": any(c.citationId in cited for c in citations),
+            "hasToolSuccess": {"search_materials", "read_material"} <= {e["payload"]["toolName"] for e in events
+                if e["type"] == "tool_result" and e["payload"]["resultState"] == "successWithOutput"}}
         previews = []
         for citation in citations:
             preview = browser.get(f"/api/citations/{citation.citationId}/preview")
@@ -161,7 +199,7 @@ def main():
         checks["previewMatches"] = bool(previews) and all(previews)
         print(json.dumps({"stage": "result", "status": run.status, "checks": checks,
             "events": [{"type": e.get("type"), "tool": e.get("payload", {}).get("toolName")} for e in events],
-            "usage": list(ModelRunLog.objects.filter(agentRunId=run.id).values("status", "promptTokens", "completionTokens", "error"))}), flush=True)
+            "usage": list(ModelRunLog.objects.filter(agentRunId=run.id).values("status", "promptTokens", "completionTokens", "totalTokens"))}), flush=True)
         if not all(checks.values()):
             raise RuntimeError("Live material acceptance failed")
     finally:
@@ -171,7 +209,7 @@ def main():
         if run is not None:
             run.refresh_from_db()
             if run.status not in {"completed", "failed", "cancelled", "interrupted"}:
-                browser.post(f"/api/sessions/{session.id}/agent-runs/{run.id}/cancel")
+                browser.post(f"/api/sessions/{session_id}/agent-runs/{run.id}/cancel", data={}, content_type="application/json")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,8 @@
 # Public API index
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/reference/API.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 This page maps public contracts to their implementation and focused reference.
 It does not duplicate every schema. The clean-slate release supports one v1
 shape; unknown schemas, identities, and fields fail loudly.

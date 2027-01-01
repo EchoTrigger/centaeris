@@ -1,10 +1,9 @@
 # Release process
 
-Hosted Workspace and Windows TUI have separate manual release workflows.
-Each calls [the shared workflow](../../.github/workflows/release-product.yml)
-with a fixed product. Both default to `publish=false`. An Actions artifact
-is a candidate for review. Only an explicit publication from `main` with
-passing CI on the same commit may create a public GitHub pre-release.
+The [Workspace workflow](../../.github/workflows/release-workspace.yml)
+calls [the release workflow](../../.github/workflows/release-product.yml)
+with `publish=false` by default. Publication requires explicit approval
+and passing CI on the exact `main` commit.
 
 ## Hosted Workspace
 
@@ -12,7 +11,7 @@ passing CI on the same commit may create a public GitHub pre-release.
 
 Dispatch [Workspace Release](../../.github/workflows/release-workspace.yml)
 with `publish=false` and leave both promotion inputs empty. This stages
-six GHCR images without creating a Git tag or GitHub Release. For a candidate intended
+four GHCR images (API, Web, PostgreSQL and document processor) without creating a Git tag or GitHub Release. For a candidate intended
 for publication, select `main`. Record the run ID and full commit SHA.
 
 The workflow builds and exercises the candidate. Cosign signs `release.json`
@@ -39,16 +38,18 @@ of Cosign, Bash, jq and sha256sum. Leave the installation bundle compressed.
 
 ```sh
 set -euo pipefail
+read -rp "Reviewed main commit SHA: " REVISION
+[[ $REVISION =~ ^[a-f0-9]{40}$ ]]
 cosign verify-blob --bundle release.sigstore.json \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity https://github.com/EchoTrigger/centaeris/.github/workflows/release-product.yml@refs/heads/main \
-  release.json
+  --certificate-github-workflow-sha "$REVISION" release.json
 jq -r '.sha256 | to_entries[] | "\(.value)  \(.key)"' release.json | sha256sum -c -
 ```
 
 Stop on any error or mismatch. Confirm the installation
-bundle contains the matching Compose definition, installer, native host
-components, license and notices. The [self-hosting guide](../workspace/operations/SelfHosting.md)
+bundle contains the matching Compose definition, installer, local tool overlay,
+RustFS CLI, license and notices. The [self-hosting guide](../workspace/operations/SelfHosting.md)
 describes the host checks and installation flow.
 
 ### Publish the reviewed candidate
@@ -66,7 +67,7 @@ invalidates the earlier acceptance even at the same commit.
 
 Publication verifies the signed manifest and promotes the original image
 bytes from GHCR by digest to the product tag without rebuilding. Before
-approved publication, arrange public read access for all six packages.
+approved publication, arrange public read access for all four packages.
 Anonymous digest verification must succeed before release creation.
 The GitHub pre-release uses the title `Centaeris Workspace v<version>`.
 The [bilingual release notes](../../scripts/workspace/distribution/workspace-release.md)
@@ -84,26 +85,3 @@ PDF retrieval and citation checks, isolated execution, access control,
 cleanup, restart and upgrade recovery. Record the host version, image
 digests, source SHA and results. Source-based CI and candidate checks alone
 do not establish platform support.
-
-## Windows TUI
-
-Run the local gate from a clean Windows x64 checkout:
-
-```powershell
-.\scripts\ci.ps1
-```
-
-The archive at `packages/cli/dist/centaeris-windows-x64.zip` contains
-`cet.exe`, System Skills, third-party notices and a file manifest.
-Dispatch [TUI Release](../../.github/workflows/release-tui.yml) with
-`publish=false` to check the Windows archive and `centaeris-source.zip`
-for one revision. Follow the [Windows checks](../getting-started/Windows.md)
-and [release gate](../eval/ReleaseGate.md).
-
-To publish an approved Preview, select `main` and explicitly set
-`publish=true`. TUI builds its own archives in that run. Verify the published
-tag, target SHA, ZIPs and exact-tag installation on Windows x64 before
-linking the download.
-
-See [versioning](../reference/Versioning.md) for product tags and protocol
-compatibility.

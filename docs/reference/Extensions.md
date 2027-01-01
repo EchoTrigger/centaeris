@@ -1,5 +1,9 @@
 # Extensions
 
+> Use [Workspace architecture](../workspace/architecture/Architecture.md) for current service ownership.
+> References to retired terminal clients and the former runtime describe
+> [the earlier implementation](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/reference/Extensions.md).
+
 Centaeris extends an AgentRun through versioned Plugin directories. Core owns
 the manifest, catalog, composition, Activation, tool, and Hook semantics. A
 Host owns how package bytes arrive, where they are retained, how credential

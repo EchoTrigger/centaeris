@@ -17,7 +17,6 @@ from .upload_capacity import UploadCapacityError, mark_cleanup_unknown, release_
 from .upload_temp import UploadTempTracker, initialize_upload_temp_root
 
 CURRENT_TRACKER = ContextVar("upload_temp_tracker", default=None)
-SNAPSHOT_PATHS = {"/internal/agent-runs/session-workspace/commit", "/internal/agent-runs/execution-workspace/stage"}
 
 
 @sync_to_async(thread_sensitive=True)
@@ -86,10 +85,7 @@ class StorageIngressApplication:
         # order and other repeated headers while normalizing names consistently.
         scope = {**scope, "headers": normalized_headers}
         content_type = headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower()
-        # MCP bypasses Django and multipart requests reserve capacity before middleware.
-        if settings.INSTALL_MODE == "web" and (
-            scope.get("path") == "/internal/mcp" or content_type == b"multipart/form-data"
-        ):
+        if settings.INSTALL_MODE == "web" and content_type == b"multipart/form-data":
             from .installation import installation_state
 
             try:
@@ -98,7 +94,7 @@ class StorageIngressApplication:
                 return await reject(send, 503, "installation_unavailable")
             if state.status != "complete":
                 return await reject(send, 403, "installation_required")
-        if scope.get("path") in SNAPSHOT_PATHS or content_type != b"multipart/form-data":
+        if content_type != b"multipart/form-data":
             return await self.application(scope, receive, send)
         maximum = settings.UPLOAD_BODY_MAX_BYTES
         declared = headers.get(b"content-length")
@@ -216,7 +212,7 @@ class UploadLimitMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
-        if request.content_type == "multipart/form-data" and request.path_info not in SNAPSHOT_PATHS:
+        if request.content_type == "multipart/form-data":
             handlers = [ActualBytesUploadHandler(request)]
             tracker = getattr(request, "scope", {}).get("upload_temp_tracker")
             if tracker is not None:

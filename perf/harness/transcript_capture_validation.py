@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 import uuid
 
 import control
-from pool_workload import Client, durable_runs
+from pool_workload import Client, durable_runs, setup
 
 
 class CaptureNotReady(RuntimeError):
@@ -83,23 +83,10 @@ def main(output):
     (output / "manifest.json").write_text(json.dumps(stack.manifest(), indent=2))
     client = Client(report["requests"])
     try:
-        client.csrf = client.call("GET", "/api/csrf")["csrfToken"]
-        client.call("POST", "/api/login", {
-            "email": stack.values["BOOTSTRAP_SUPERADMIN_EMAIL"],
-            "password": stack.values["BOOTSTRAP_SUPERADMIN_PASSWORD"]})
-        client.csrf = client.call("GET", "/api/csrf")["csrfToken"]
-        provider = client.call("POST", "/api/admin/model-providers", {
-            "displayName": "capture-" + uuid.uuid4().hex,
-            "api": "openai-responses", "apiBase": "https://mock-model:9999/v1",
-            "secret": "synthetic-capture"}, expected=(200, 201))["provider"]["id"]
-        model = client.call("POST", "/api/admin/models", {
-            "providerId": provider, "modelName": "perf-transcript-capture",
-            "displayName": "Transcript capture validation", "contextTokens": 200000,
-            "maxOutputTokens": 8192, "enabled": True}, expected=(200, 201))
-        workspace = client.call("GET", "/api/workspaces")["workspaces"][0]["id"]
+        workspace, model_id = setup(stack, client, "perf-transcript-capture")
         accepted = client.call("POST", f"/api/workspaces/{workspace}/sessions/new/messages", {
             "operationId": uuid.uuid4().hex,
-            "modelConfigRef": (model.get("model") or model)["id"],
+            "modelConfigRef": model_id,
             "text": "Validate fixed historical text after source replacement and deletion.",
             "attachmentRefs": []}, expected=(202,))
         report["accepted"] = accepted

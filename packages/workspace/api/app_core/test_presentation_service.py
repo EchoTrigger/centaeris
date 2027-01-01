@@ -2,15 +2,14 @@ from contextlib import nullcontext
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-import httpx
 from django.test import SimpleTestCase
 
 
 class PresentationApplicationTests(SimpleTestCase):
-    async def test_http_requests_share_one_app_owner_and_internal_mcp_keeps_its_route(self):
+    async def test_http_requests_share_one_app_owner(self):
         module = import_module("api.asgi")
-        hub, django_app, mcp = SimpleNamespace(aclose=AsyncMock()), AsyncMock(), AsyncMock()
-        with patch.object(module, "create_presentation_hub", return_value=hub) as create, patch.object(module, "create_mcp_app", return_value=mcp), patch.object(module, "django_application", django_app):
+        hub, django_app = SimpleNamespace(aclose=AsyncMock()), AsyncMock()
+        with patch.object(module, "create_presentation_hub", return_value=hub) as create, patch.object(module, "django_application", django_app):
             owner = module.WorkspaceApplication()
             first, second = {"type": "http", "path": "/api/example"}, {"type": "http", "path": "/api/other"}
             receive, send = AsyncMock(), AsyncMock()
@@ -21,48 +20,36 @@ class PresentationApplicationTests(SimpleTestCase):
             for call in django_app.await_args_list:
                 self.assertIs(call.args[0]["centaeris.presentationHub"], hub)
             create.assert_called_once()
-            await owner({"type": "http", "path": "/internal/mcp"}, receive, send)
-            mcp.assert_awaited_once()
             self.assertEqual(django_app.await_count, 2)
 
-    async def test_shutdown_closes_observers_before_existing_mcp_lifecycle(self):
+    async def test_lifespan_owns_http_observers_until_shutdown(self):
         module = import_module("api.asgi")
-        order = []
-        hub = SimpleNamespace(aclose=AsyncMock(side_effect=lambda: order.append("observer-close")))
-        client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: httpx.Response(200)))
+        hub = SimpleNamespace(aclose=AsyncMock())
         django_app = AsyncMock()
-        messages = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
-        async def receive():
-            return next(messages)
-        async def mcp(scope, read, send):
-            self.assertEqual((await read())["type"], "lifespan.startup")
-            order.append("mcp-startup")
-            await send({"type": "lifespan.startup.complete"})
-            sample_task = owner.memory_observations._task
-            self.assertIsNotNone(sample_task)
-            self.assertFalse(sample_task.done())
-            await owner({"type": "http", "path": "/api/first"}, AsyncMock(), AsyncMock())
-            await owner({"type": "http", "path": "/api/second"}, AsyncMock(), AsyncMock())
-            self.assertEqual(django_app.await_count, 2)
-            for call in django_app.await_args_list:
-                self.assertIs(call.args[0]["centaeris.transcriptContentClient"], client)
-            self.assertFalse(client.is_closed)
-            self.assertEqual((await read())["type"], "lifespan.shutdown")
-            self.assertTrue(sample_task.done())
-            self.assertIsNone(owner.memory_observations._task)
-            self.assertTrue(client.is_closed)
-            order.append("mcp-shutdown")
-            await send({"type": "lifespan.shutdown.complete"})
         with (patch.object(module, "create_presentation_hub", return_value=hub),
-              patch.object(module, "create_mcp_app", return_value=mcp),
-              patch.object(module, "create_transcript_content_client", return_value=client) as create,
               patch.object(module, "django_application", django_app)):
             owner = module.WorkspaceApplication()
-            send = AsyncMock()
+            messages = iter(["lifespan.startup", "lifespan.shutdown"])
+            events = []
+
+            async def receive():
+                return {"type": next(messages)}
+
+            async def send(event):
+                events.append(event["type"])
+                if event["type"] == "lifespan.startup.complete":
+                    self.assertFalse(owner.memory_observations._task.done())
+                    for path in ("/api/first", "/api/second"):
+                        await owner({"type": "http", "path": path}, AsyncMock(), AsyncMock())
+                    self.assertEqual(django_app.await_count, 2)
+                    for call in django_app.await_args_list:
+                        self.assertIs(call.args[0]["centaeris.transcriptContentReader"], module.stream_transcript_content)
+                else:
+                    hub.aclose.assert_awaited_once()
+                    self.assertIsNone(owner.memory_observations._task)
+
             await owner({"type": "lifespan"}, receive, send)
-            create.assert_called_once_with()
-        self.assertEqual(order, ["mcp-startup", "observer-close", "mcp-shutdown"])
-        self.assertEqual([call.args[0]["type"] for call in send.await_args_list], ["lifespan.startup.complete", "lifespan.shutdown.complete"])
+        self.assertEqual(events, ["lifespan.startup.complete", "lifespan.shutdown.complete"])
 
 
 class PresentationServiceTests(SimpleTestCase):

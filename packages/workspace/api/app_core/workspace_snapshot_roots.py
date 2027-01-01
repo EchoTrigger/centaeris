@@ -1,15 +1,11 @@
-"""Consume Runtime-owned recovery roots with a shared relational witness."""
+"""Validate historical root manifests against their relational witness."""
 import hashlib
-import json
 from pathlib import Path
 import re
-import urllib.error
 
-from django.conf import settings
 from django.db import connection
 
 from .runtime_contract import require_opaque_ref, require_sha256, validate_session_workspace
-from .runtime_http import request_json
 
 
 ROOT_FIELDS = {"agentRunId", "authorizationDigest", "checkpointId", "objectRef", "snapshotSha256",
@@ -67,19 +63,43 @@ def validate_roots(session, manifest):
     return manifest
 
 
-def request_workspace_snapshot_roots(session):
-    try:
-        manifest = request_json("/internal/workspace-snapshots/roots",
-            {"schema": "runtime.workspace_snapshot.roots.get.v1", "sessionId": session.pk},
-            timeout=settings.RUNTIME_CONTROL_TIMEOUT_SECONDS)
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
-        if isinstance(error, urllib.error.HTTPError):
-            error.close()
-        raise WorkspaceRootsUnavailable("workspace_snapshot_roots_unavailable") from error
-    return validate_roots(session, manifest)
-
-
 def require_current_roots(session, manifest):
     if (manifest["sessionId"] != session.pk or current_witness(session.pk)
             != (manifest["sessionSequence"], manifest["authorityFingerprint"])):
         raise WorkspaceRootsUnavailable("workspace_snapshot_roots_changed")
+
+
+def archived_snapshot_identity(session, snapshot):
+    """Resolve archived bytes without changing the immutable checkpoint identity."""
+    from . import workspace_directory
+    from .models import WorkspaceSnapshotMigration, WorkspaceSnapshotObject
+
+    key = snapshot["objectRef"]
+    migration = WorkspaceSnapshotMigration.objects.select_related("archive").filter(
+        source__session=session, source__storageKey=key, source__kind="snapshot",
+        source__snapshotEncoding="fileManifestV1",
+    ).first()
+    if migration is None:
+        encoding = WorkspaceSnapshotObject.objects.filter(session=session, storageKey=key,
+            kind="snapshot", state="live").values_list("snapshotEncoding", flat=True).first()
+        if encoding not in {"frameV1", "tarZstdV1", workspace_directory.ENCODING}:
+            raise WorkspaceRootsUnavailable("execution_workspace_encoding_unavailable")
+        return {"snapshotEncoding": encoding}
+
+    archive = migration.archive
+    directory, _, filename = archive.storageKey.rpartition("/")
+    if (archive.session_id != session.pk or archive.kind != "snapshot"
+            or archive.snapshotEncoding != "tarZstdV1" or archive.state != "live" or not archive.registered
+            or directory != key.rsplit("/", 1)[0] or not re.fullmatch(r"[0-9a-f]{64}\.snapshot", filename)
+            or migration.sourceSizeBytes != snapshot["snapshotSizeBytes"]
+            or migration.expandedSizeBytes != snapshot["expandedSizeBytes"]
+            or migration.fileCount != snapshot["fileCount"] or not migration.archiveSizeBytes):
+        raise WorkspaceRootsUnavailable("execution_workspace_migration_unavailable")
+    return {
+        "objectRef": archive.storageKey,
+        "snapshotEncoding": archive.snapshotEncoding,
+        "snapshotSha256": "sha256:" + filename.removesuffix(".snapshot"),
+        "snapshotSizeBytes": migration.archiveSizeBytes,
+        "originalSnapshotSha256": snapshot["snapshotSha256"],
+        "originalSnapshotSizeBytes": snapshot["snapshotSizeBytes"],
+    }

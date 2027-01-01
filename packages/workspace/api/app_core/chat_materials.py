@@ -34,11 +34,11 @@ def _material_calls(run):
 
 
 def _history_after(run):
-    # Each committed response carries the last clean boundary, including
-    # tool-only responses from a turn later cancelled or interrupted.
+    # Both main and private summary receipts retain the clean boundary,
+    # including turns that are subsequently interrupted.
     events = SessionEvent.objects.filter(session_id=run.session_id)
     after = events.filter(
-        payload__type="model_response", payload__payload__has_key="historyAfter",
+        payload__type__in=("model_response", "workspace_compaction"), payload__payload__has_key="historyAfter",
     ).order_by("-sequence").values_list("payload__payload__historyAfter", flat=True).first() or 0
     calls = _material_calls(run).filter(
         sequence__gt=after, agent_run__status="completed",

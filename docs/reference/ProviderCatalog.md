@@ -2,22 +2,14 @@
 
 `packages/model-catalog/centaeris_model_catalog/catalog.json` owns built-in
 provider routes, model identities, context limits, and reasoning modes. The
-model-catalog crate validates this data and embeds the shared provider logos.
-Logo licenses and attribution live beside the assets.
+API reads this catalog when presenting provider templates. Administrators
+can discover models through a saved connection. A workspace model retains
+its saved identity and limits until an authorized change. Grant access to
+members or groups before use.
 
-Desktop displays providers by catalog tier and obtains models from Runtime.
-Credentials determine availability. Each model's selected reasoning mode is
-persisted independently. Saved selections and preferences are read as stored;
-model availability and supported modes are checked when selected or used.
-
-Core protocol adapters own provider request and response semantics. Anthropic
-continuations preserve content blocks and thinking signatures. Gemini's
-OpenAI-compatible adapter preserves opaque tool-call thought signatures.
-Provider-specific cache parameters are emitted only for supported endpoints.
-
-The CLI and Workspace Runtime embed the same catalog. Workspace imports chat
-models when an administrator connects a provider template. Updating the catalog
-does not change model revisions or credentials in an existing workspace.
+The TypeScript Worker owns provider request and response conversion. Use
+[model admission](../workspace/architecture/HostedModelAdmission.md) for
+the boundary between configured access and upstream discovery.
 
 Catalog data changes use catalog validation and directly affected checks.
 Adapter changes also run their focused protocol tests. Tests cover model identity

@@ -5,7 +5,7 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[3]
-ROLES = ("postgres", "runtime", "workspace-general", "api", "web", "document-processor")
+ROLES = ("postgres", "api", "web", "document-processor")
 DEFAULTS = {
     "DJANGO_DEBUG": "0", "API_BASE_URL": "/", "WEB_ORIGIN": "http://localhost:6767",
     "WEB_HOST_PORT": "6767", "UPLOAD_BODY_MAX_BYTES": str(68 << 20),
@@ -33,7 +33,7 @@ def source():
 
 def generate(config, images, revision):
     if set(images) != set(ROLES) or not re.fullmatch("[0-9a-f]{40}", revision):
-        raise ValueError("Release requires six images and a source commit")
+        raise ValueError("Release requires four images and a source commit")
     services = config["services"]
     for name in ("postgres-test", "redis-test"):
         del services[name]
@@ -59,18 +59,11 @@ def generate(config, images, revision):
                 env["CENTAERIS_SOURCE_REVISION"] = revision
             elif name == "api-init":
                 del env["BOOTSTRAP_SUPERADMIN_PASSWORD"], env["BOOTSTRAP_SUPERADMIN_EMAIL"]
-            elif name == "platform-reconciler":
-                # This client has no database credentials. Wait on the internal API.
-                service["entrypoint"] = ["python", "/app/scripts/workspace/distribution/wait_api.py", *service["entrypoint"]]
             else:
                 service["entrypoint"] = ["python", "manage.py", "wait_for_installation", "--", *service["entrypoint"]]
     ports = services["web"]["ports"]
     if len(ports) != 1 or ports[0]["host_ip"] != "127.0.0.1" or str(ports[0]["published"]) != "6767":
         raise ValueError("Expected only the production loopback port")
-    for mount in services["runtime"]["volumes"]:
-        if mount["type"] == "bind":
-            mount.setdefault("bind", {})["create_host_path"] = False
-    services["runtime"]["environment"]["WORKSPACE_GENERAL_IMAGE"] = images["workspace-general"]
     services["material-worker"]["environment"]["MATERIAL_PROCESSOR_IMAGE"] = images["document-processor"]
     # Same pinned image, sandbox options and Docker authority as the worker.
     # Only the probe runs before installation. Queue consumers still wait for administrator creation.
@@ -103,4 +96,5 @@ def write(folder, images, revision):
         raise ValueError("Local build inputs leaked into release")
     (folder / "compose.yaml").write_text(output)
     (folder / ".env.example").write_text(template())
+    (folder / "docker-compose.local.yml").write_bytes((ROOT / "docker-compose.local.yml").read_bytes())
     return config

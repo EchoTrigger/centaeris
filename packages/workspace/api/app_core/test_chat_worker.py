@@ -1,6 +1,8 @@
 """Exercise local pipe pressure independently of upstream response timing."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
+from threading import Event
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
@@ -12,16 +14,51 @@ class ChatWorkerTests(IsolatedAsyncioTestCase):
     async def test_worker_receives_only_configured_toolchain_and_no_host_secrets(self):
         process = SimpleNamespace(returncode=0, wait=AsyncMock())
         ambient = {"WORKSPACE_LOCAL_ROOT": "/untrusted", "DATABASE_URL": "private", "OPENAI_API_KEY": "private"}
-        for root in ("", "/opt/centaeris/local"):
-            with (self.subTest(root=root), patch.dict(worker.os.environ, ambient, clear=True),
+        for root, socket in (("", ""), ("/opt/centaeris/local", ""), ("", "/run/centaeris-local/worker.sock")):
+            with (self.subTest(root=root, socket=socket), patch.dict(worker.os.environ, ambient, clear=True),
                   patch.object(worker.settings, "WORKSPACE_LOCAL_ROOT", root),
+                  patch.object(worker.settings, "WORKSPACE_LOCAL_SOCKET", socket),
                   patch.object(worker.asyncio, "create_subprocess_exec", return_value=process) as spawn,
                   patch.object(worker.Supervisor, "serve", new_callable=AsyncMock)):
                 await worker.run("node", True)
                 env = spawn.await_args.kwargs["env"]
                 self.assertEqual(env.get("WORKSPACE_LOCAL_ROOT"), root or None)
+                self.assertEqual(env.get("WORKSPACE_LOCAL_SOCKET"), socket or None)
                 self.assertNotIn("DATABASE_URL", env)
                 self.assertNotIn("OPENAI_API_KEY", env)
+
+    async def test_parent_and_child_renew_while_ordinary_work_is_blocked(self):
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        waiting = asyncio.Event()
+        release = Event()
+
+        def wait_for_tool():
+            loop.call_soon_threadsafe(waiting.set)
+            release.wait(timeout=10)
+
+        tool = asyncio.create_task(worker.database(wait_for_tool))
+        await waiting.wait()
+        supervisor = worker.Supervisor(None, tools=True)
+        self.addCleanup(supervisor.renewals.shutdown)
+        supervisor.send = AsyncMock()
+        renewals = asyncio.Queue()
+
+        def renew(lease):
+            loop.call_soon_threadsafe(renewals.put_nowait, lease.token)
+
+        tasks = [asyncio.create_task(supervisor.heartbeat(SimpleNamespace(token=token), renew))
+                 for token in ("parent", "child")]
+        try:
+            async with asyncio.timeout(5):
+                self.assertEqual({await renewals.get(), await renewals.get()}, {"parent", "child"})
+            self.assertFalse(tool.done())
+            supervisor.send.assert_not_awaited()
+        finally:
+            release.set()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(tool, *tasks, return_exceptions=True)
 
     async def test_lease_loss_during_retrieval_discards_the_late_result(self):
         lease = SimpleNamespace(token="held")
@@ -37,12 +74,13 @@ class ChatWorkerTests(IsolatedAsyncioTestCase):
         async def send(job, **message):
             requests.append(message)
             if message["op"] == "abort":
+                self.assertTrue(blocked.is_set())
                 revoked.set()
 
+        def renew(lease):
+            raise worker.WorkspaceLeaseLost()
+
         async def database(operation, *args):
-            if operation == worker.renew_workspace_run:
-                await blocked.wait()
-                raise worker.WorkspaceLeaseLost()
             if operation == dispatch.receive:
                 blocked.set()
                 await revoked.wait()
@@ -53,8 +91,9 @@ class ChatWorkerTests(IsolatedAsyncioTestCase):
 
         supervisor = worker.Supervisor(None, tools=True)
         supervisor.send = send
+        self.addCleanup(supervisor.renewals.shutdown)
         supervisor.inboxes["held"] = inbox
-        with patch.multiple(worker, ChatDispatch=lambda _: dispatch, database=database):
+        with patch.multiple(worker, ChatDispatch=lambda _: dispatch, database=database, renew_workspace_run=renew):
             async with asyncio.timeout(6):
                 await supervisor.execute(lease, inbox, started)
         self.assertEqual(requests, [{"op": "run"}, {"op": "abort"}, {"op": "reply", "ok": False}])

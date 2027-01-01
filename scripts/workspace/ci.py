@@ -8,13 +8,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-BACKEND_STAGES = ("Contracts", "RuntimePostgres", "ApiPostgres", "Support")
+BACKEND_STAGES = ("Contracts", "ApiPostgres", "Support")
 STAGES = ("All", "Rust", "Web", *BACKEND_STAGES)
-sys.path.insert(0, str(ROOT / "scripts"))
-try:
-    from products import rust_packages
-finally:
-    sys.path.pop(0)
 
 
 def run(label, args, capture=False):
@@ -27,7 +22,6 @@ def run(label, args, capture=False):
         env.setdefault("UPLOAD_TEMP_MAX_BYTES", "4194304")
         env.setdefault("UPLOAD_MAX_CONCURRENT", "2")
         env.setdefault("WORK_RETURN_AUDIT_INTERVAL_SECONDS", "3600")
-        env.setdefault("ENVIRONMENT_EXECUTION_HELPER", "/opt/centaeris/host/execution_agent")
     if os.name == "nt":
         bash = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/bin/bash.exe"
         if not bash.is_file():
@@ -53,31 +47,23 @@ def main(skip_frontend_tests=False, stage="All", api_part=None):
         django.extend(["--api-part", api_part])
     gates = [
         ("Portable CI behavior", [py, "-B", "scripts/workspace/test_ci.py"]),
-        ("Workspace Harbor adapter regressions", ["uv", "run", "--no-project", "--with", "harbor==0.21.0", "python", "-B",
-            "-m", "unittest", "discover", "-s", "scripts/harbor", "-p", "test_workspace*.py"]),
         ("Product version parity", [py, "-B", "scripts/workspace/test_product_version.py"]),
-        ("Core source resolution", ["node", "--test", "scripts/workspace/core-source.test.mjs"]),
-        ("Monorepo Core source", ["node", "--test", "scripts/workspace/source-revision.test.mjs"]),
+        ("Workspace source revision", ["node", "--test", "scripts/workspace/source-revision.test.mjs"]),
         ("Rust toolchain consistency", ["node", "--test", "scripts/workspace/rust-toolchain.test.mjs"]),
         ("Transcript exporter cache isolation", [py, "-B", "scripts/workspace/test_transcript_schema.py"]),
         ("Transcript generated contract", [py, "scripts/workspace/transcript-schema.py", "--check"]),
-        ("Outbox gate isolation and discovery guards", [py, "scripts/workspace/test_runtime_outbox_gate.py"]),
-        ("Outbox PostgreSQL regressions", [*api, "scripts/workspace/runtime_outbox_gate.py"]),
-        ("Authorization gate guards", [py, "scripts/workspace/test_authorization_gate.py"]),
-        ("AgentRun authorization parity", [py, "scripts/workspace/agent-run-authorization-gate.py"]),
         ("Retired Workspace routes", [*api, "packages/workspace/api/manage.py", "test",
             "app_core.test_http_modernization.RetiredRouteTests", "--noinput",
             "--settings=api.migration_test_settings"]),
         ("Deployment identity contracts", [*api, "scripts/workspace/deployment-contract.test.py"]),
         ("Python discovery gate regressions", [py, "scripts/workspace/python_test_gate.py", "gate"]),
-        ("Retained acceptance fixture guards", [py, "-m", "unittest", "discover", "-s", "scripts/workspace/retained_acceptance", "-p", "test_*.py"]),
+        ("Historical workload evidence", [py, "-m", "unittest", "discover", "-s", "scripts/workspace/retained_acceptance", "-p", "test_*.py"]),
         ("Performance harness isolation", [py, "-m", "unittest", "discover", "-s", "perf/tests", "-v"]),
         ("Performance workload metrics", ["node", "--test", "perf/tests/k6-metrics.test.mjs"]),
         ("Presentation delivery scenario", ["node", "--test", "perf/tests/presentation-delivery.test.mjs"]),
         ("Document processor tests", ["uv", "run", "--frozen", "--package", "centaeris-document-processor", "python", "scripts/workspace/python_test_gate.py", "document_processor"]),
         ("Django migration drift", [*api, "packages/workspace/api/manage.py", "makemigrations", "--check", "--dry-run", "--settings=api.migration_test_settings", "--skip-checks"]),
         ("Django PostgreSQL suite", django),
-        ("First-party MCP Rust/Python client", [*api, "scripts/workspace/platform-mcp-client-gate.py"]),
         ("Node install", [pnpm, "install", "--frozen-lockfile"]),
         ("Performance artifact validation", ["node", "--test", "scripts/workspace/performance-eval-artifact.test.mjs"]),
         ("Chat worker unit tests", [pnpm, "--filter", "@centaeris/agent-worker", "run", "test"]),
@@ -85,32 +71,27 @@ def main(skip_frontend_tests=False, stage="All", api_part=None):
         ("Web production validation", [pnpm, "--filter", "web", "run", "build"]),
     ]
     if not skip_frontend_tests:
-        # Node runs fixture readers in separate processes. Prepare the shared
-        # Rust toolchain and registry before those readers invoke Cargo together.
-        gates.append(("Web fixture toolchain", ["rustup", "show", "active-toolchain"]))
-        gates.append(("Web fixture source", ["node", "scripts/workspace/core-source.mjs"]))
         gates.append(("Web unit tests", [pnpm, "--filter", "web", "run", "test:unit"]))
         gates.append(("Web component interactions", [pnpm, "--filter", "web", "run", "test:components"]))
-    rust_gates = []
-    for name in rust_packages(hosted=True):
-        rust_gates.extend([(f"Rust check {name}", ["cargo", "check", "--locked", "-p", name]),
-                           (f"Rust tests {name}", ["cargo", "test", "--locked", "-p", name])])
-    rust_labels = {"Core source resolution", "Monorepo Core source", "Rust toolchain consistency",
+    manifest = ["--locked", "--manifest-path", "packages/workspace/installer/Cargo.toml"]
+    rust_gates = [
+        ("Installer check", ["cargo", "check", *manifest]),
+        ("Installer lint", ["cargo", "clippy", *manifest, "--all-targets", "--", "-D", "warnings"]),
+        ("Installer tests", ["cargo", "test", *manifest]),
+    ]
+    rust_labels = {"Workspace source revision", "Rust toolchain consistency",
                    "Transcript exporter cache isolation", "Transcript generated contract"}
-    web_labels = {"Node install", "Chat worker unit tests", "Shared frontend types", "Web production validation", "Web fixture toolchain", "Web fixture source", "Web unit tests", "Web component interactions"}
+    web_labels = {"Node install", "Chat worker unit tests", "Shared frontend types", "Web production validation",
+                  "Web unit tests", "Web component interactions"}
     backend_labels = {
-        "Contracts": {"Portable CI behavior", "Product version parity", "Outbox gate isolation and discovery guards",
-                      "Authorization gate guards", "AgentRun authorization parity", "Deployment identity contracts",
+        "Contracts": {"Portable CI behavior", "Product version parity", "Deployment identity contracts",
                       "Django migration drift", "Retired Workspace routes"},
-        "RuntimePostgres": {"Outbox PostgreSQL regressions"},
-        "ApiPostgres": {"Django PostgreSQL suite", "First-party MCP Rust/Python client"},
-        "Support": {"Workspace Harbor adapter regressions", "Python discovery gate regressions", "Worker tests",
-                    "Retained acceptance fixture guards", "Performance harness isolation", "Performance workload metrics",
+        "ApiPostgres": {"Django PostgreSQL suite"},
+        "Support": {"Python discovery gate regressions",
+                    "Historical workload evidence", "Performance harness isolation", "Performance workload metrics",
                     "Presentation delivery scenario",
                     "Document processor tests", "Performance artifact validation"},
     }
-    if api_part == "migrations":
-        backend_labels["ApiPostgres"].remove("First-party MCP Rust/Python client")
     if stage == "Rust":
         gates = [gate for gate in gates if gate[0] in rust_labels] + rust_gates
     elif stage == "Web":
@@ -118,7 +99,7 @@ def main(skip_frontend_tests=False, stage="All", api_part=None):
     elif stage in BACKEND_STAGES:
         gates = [gate for gate in gates if gate[0] in backend_labels[stage]]
     else:
-        gates = gates[:5] + rust_gates + gates[5:]
+        gates = gates[:4] + rust_gates + gates[4:]
     failures = []
     for label, args in gates:
         started = time.monotonic()
@@ -133,9 +114,11 @@ def main(skip_frontend_tests=False, stage="All", api_part=None):
             print(f"<== {label}: {time.monotonic() - started:.3f}s", flush=True)
     if stage in ("All", "Contracts"):
         config = json.loads(run("Compose structure", ["docker", "compose", "--env-file", ".env.example", "config", "--format", "json"], capture=True))
-        for name, consumer in (("document-processor", "material-worker"), ("workspace-general", "runtime")):
+        for name, consumer in (("document-processor", "material-worker"), ("api-init", "chat-worker")):
             if name not in config["services"] or config["services"][name].get("profiles") or not config["services"][consumer]["depends_on"].get(name):
                 raise RuntimeError(f"Required execution image is not enabled: {name}")
+        if {"runtime", "platform-reconciler", "workspace-general"} & config["services"].keys():
+            raise RuntimeError("Retired execution service in Workspace deployment")
     if failures:
         raise RuntimeError("Workspace checks failed: " + ", ".join(failures))
 

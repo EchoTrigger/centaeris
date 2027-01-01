@@ -1,16 +1,12 @@
 """Gateway calls need credentials, not an application-owned supplier quota."""
-import json
-import threading
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-import httpx
 from django.contrib.auth import get_user_model
 from django.test import TestCase
-from openai import OpenAI
 
 from .credentials import encrypt_credential_secret
 from .models import ModelConfig, ModelProvider, ProviderCredential
-from .model_adapter import call_model, test_model_config as probe_model
+from . import model_background
 from .model_adapter.common import ModelProviderError
 
 
@@ -31,59 +27,65 @@ def configure_gateway(test):
 class ModelGatewayTests(TestCase):
     setUp = configure_gateway
 
-    def sdk_client(self, handler):
-        transport = httpx.MockTransport(handler)
-        def create(**options):
-            return OpenAI(**options, http_client=httpx.Client(transport=transport))
-        return patch("app_core.model_adapter.openai_completions.OpenAI", side_effect=create)
+    def test_credential_without_quota_configuration_reaches_worker(self):
+        def dispatch(operation, timeout, prepare):
+            self.assertEqual(operation, "diagnostic")
+            self.assertLessEqual(timeout, 12)
+            self.assertEqual(prepare(), {
+                "api": "openai-completions", "baseUrl": self.provider.apiBase,
+                "apiKey": "test-secret", "model": "test", "headers": {},
+                "maxOutputTokens": min(self.model.maxOutputTokens, 32),
+            })
+            return {"status": 200}
 
-    def success(self):
-        return httpx.Response(200, json={
-            "id": "test", "object": "chat.completion", "created": 1, "model": "test",
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
+        with patch.object(model_background, "_call", side_effect=dispatch) as worker:
+            self.assertEqual(model_background.diagnose(self.model), 200)
+        worker.assert_called_once()
 
-    def test_credential_without_quota_configuration_reaches_gateway(self):
-        requests = []
-        class UnreadBody(httpx.SyncByteStream):
-            def __iter__(self):
-                raise AssertionError("probe waited for the provider body")
-
-        def handle(request):
-            requests.append(request)
-            return httpx.Response(200, stream=UnreadBody())
-
-        with self.sdk_client(handle):
-            self.assertEqual(probe_model(self.model), 200)
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0].url.path, "/v1/chat/completions")
-        self.assertLessEqual(requests[0].extensions["timeout"]["read"], 12)
-        payload = json.loads(requests[0].content)
-        self.assertEqual(payload["messages"], [{"role": "user", "content": "Reply OK."}])
-        self.assertTrue(payload["stream"])
-        self.assertNotIn("reasoning_effort", payload)
-
-    def test_gateway_failure_preserves_retry_after_without_local_retry_or_cooldown(self):
-        for status in (429, 503):
-            requests = []
-            def handle(request):
-                requests.append(request)
-                if len(requests) == 1:
-                    return httpx.Response(status, headers={"Retry-After": "3600"},
-                                          json={"error": {"message": "busy", "type": "busy"}})
-                return self.success()
-            with self.subTest(status=status), self.sdk_client(handle):
+    def test_worker_failure_preserves_category_and_status_without_local_retry_or_cooldown(self):
+        for status, reason in ((429, "provider_rate_limited"), (503, "provider_unavailable")):
+            child = Mock()
+            child.stdout.readline.side_effect = [
+                (f'{{"status":{status},"error":"{reason}"}}\n').encode(), b'{"status":200}\n',
+            ]
+            with (
+                self.subTest(status=status),
+                patch.object(model_background, "_client", return_value=(child, False)),
+                patch.object(model_background, "_idle"),
+            ):
                 with self.assertRaises(ModelProviderError) as caught:
-                    probe_model(self.model)
-                self.assertEqual((caught.exception.httpStatus, caught.exception.retryAfter), (status, "3600"))
-                self.assertEqual(len(requests), 1)
-                self.assertEqual(probe_model(self.model), 200)
-                self.assertEqual(len(requests), 2)
+                    model_background.diagnose(self.model)
+                self.assertEqual((caught.exception.httpStatus, caught.exception.reasonType), (status, reason))
+                child.stdin.write.assert_called_once()
+                self.assertEqual(model_background.diagnose(self.model), 200)
+                self.assertEqual(child.stdin.write.call_count, 2)
 
-    def test_cancelled_request_does_not_start_provider(self):
-        cancelled = threading.Event()
-        cancelled.set()
-        with self.sdk_client(lambda request: self.fail("cancelled call reached provider")):
-            with self.assertRaisesRegex(ModelProviderError, "model_run_cancelled"):
-                call_model(self.model, {}, cancelled)
+    def test_expired_request_cannot_start_provider(self):
+        child = Mock()
+        with (
+            patch.object(model_background, "_client", return_value=(child, False)),
+            patch.object(model_background, "monotonic", side_effect=[0, 0, 13]),
+            self.assertRaisesRegex(ModelProviderError, "provider_timeout"),
+        ):
+            model_background.diagnose(self.model)
+        child.stdin.write.assert_not_called()
+
+    def test_disabled_provider_rechecked_after_worker_startup(self):
+        def start():
+            ModelProvider.objects.filter(pk=self.provider.pk).update(enabled=False)
+            return child, False
+
+        child = Mock()
+        with patch.object(model_background, "_client", side_effect=start):
+            with self.assertRaisesRegex(ModelProviderError, "provider_unavailable"):
+                model_background.diagnose(self.model)
+        child.stdin.write.assert_not_called()
+
+    def test_malformed_worker_error_does_not_leak_payload_or_secret(self):
+        child = Mock()
+        child.stdout.readline.return_value = b'private upstream detail\n'
+        with patch.object(model_background, "_client", return_value=(child, False)):
+            with self.assertRaisesRegex(ModelProviderError, "^provider_unavailable$") as caught:
+                model_background.diagnose(self.model)
+        self.assertNotIn("test-secret", str(caught.exception))
+        child.kill.assert_called_once()

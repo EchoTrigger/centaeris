@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
@@ -46,8 +45,6 @@ def _admitted(*, cancelling=False):
 
 
 def _locked(run_id, *, claiming=False, cancelling=False):
-    if settings.WORKSPACE_EXECUTOR != "worker":
-        raise WorkspaceLeaseLost("workspace_executor_inactive")
     # Match submission's workspace, membership, session, run lock order. Re-read
     # the signed snapshot under lock instead of trusting a worker's cached run.
     try:
@@ -83,7 +80,7 @@ def _validate(run):
             app_delegation__isnull=True,
         ).exists():
             raise WorkspaceLeaseLost("workspace_operation_missing")
-        validate_workspace_admission(run)
+        validate_workspace_admission(run, authorization=run.authorization)
     except (ObjectDoesNotExist, ValueError) as exc:
         raise WorkspaceLeaseLost("workspace_admission_invalid") from exc
 
@@ -100,8 +97,6 @@ def _revoked():
 
 def cancel_revoked_workspace_runs(session: Session) -> None:
     """Platform cleanup under the caller's Session lock, never a transfer to a new member."""
-    if settings.WORKSPACE_EXECUTOR != "worker":
-        return
     revoked = _admitted(cancelling=True).filter(
         _revoked(), session_id=session.pk, status__in=("queued", "running"),
     ).select_for_update(of=("self", "authorization"), no_key=True).select_related(
@@ -126,8 +121,6 @@ def _lease(run):
 
 def claim_workspace_run(run_id: str | None = None) -> WorkspaceRunLease | None:
     """Claim the requested run, or the oldest eligible run across workspaces."""
-    if settings.WORKSPACE_EXECUTOR != "worker":
-        return None
     candidates = _eligible()
     if run_id is not None:
         candidates = candidates.filter(pk=run_id)

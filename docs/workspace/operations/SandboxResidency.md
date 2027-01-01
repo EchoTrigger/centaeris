@@ -1,5 +1,8 @@
 # Sandbox residency admission
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/workspace/operations/SandboxResidency.md).
+> For current setup and contracts, use the [Workspace documentation](../../README.md).
+
 Execution leases limit active work, but waiting containers can retain processes,
 memory and workspaces after releasing those leases. Resident admission separately
 charges every managed sandbox, including lawful waits, against finite global,

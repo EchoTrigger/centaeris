@@ -40,6 +40,9 @@ def smoke(folder):
         return subprocess.check_output(["docker", "compose", "-p", project, *args], cwd=folder,
                                        text=True, timeout=360).strip()
 
+    def check_chat_worker():
+        compose("exec", "-T", "chat-worker", "python", "/app/scripts/workspace/distribution/check_chat_worker.py")
+
     cookies = str(folder / "cookies")
     origin = "http://localhost:6767"
 
@@ -56,15 +59,16 @@ def smoke(folder):
         return json.loads(body)
 
     try:
+        probe = ("run", "--rm", "-T", "--no-deps", "material-init")
+        assert compose(*probe, "--check-isolation") == "verified"
         compose("up", "-d", "--wait", "postgres", "redis", "material-broker", "rustfs")
         for _ in range(2):
             compose("run", "--rm", "-T", "--no-deps", "artifact-init")
         compose("up", "--no-deps", "--exit-code-from", "api-init", "api-init")
-        probe = ("run", "--rm", "-T", "--no-deps", "material-init")
         digest = compose(*probe)
         assert re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
         assert compose(*probe) == digest
-        compose("up", "-d", "--wait", "api", "web")
+        compose("up", "-d", "--wait", "api", "web", "chat-worker")
         assert request("install/status") == {"pending": True}
         account = {"email": "admin@example.test", "password": secrets.token_hex(24)}
         request("login", account, 403)
@@ -72,10 +76,12 @@ def smoke(folder):
         assert request("install", account) == {"pending": False}
         request("install", account, 409)
         request("login", account)
-        compose("up", "-d", "--force-recreate", "--wait", "api-init", "api", "web")
+        check_chat_worker()
+        compose("up", "-d", "--force-recreate", "--wait", "api-init", "api", "web", "chat-worker")
         assert request("install/status") == {"pending": False}
         request("login", account)
-        print("Workspace installation, login, repeat installation rejection and recreation passed.")
+        check_chat_worker()
+        print("Workspace installation, login, repeat installation rejection, chat worker and recreation passed.")
     finally:
         compose("down", "--volumes")
 

@@ -1,5 +1,8 @@
 # Local configuration
 
+> Historical reference for [revision c306564a](https://github.com/EchoTrigger/centaeris/blob/c306564ab97a3f02417230ab156855dc10220f73/docs/getting-started/Configuration.md).
+> For current setup and contracts, use the [Workspace documentation](../README.md).
+
 ## User data
 
 The Local Runtime resolves its data root from `CENTAERIS_DESKTOP_DATA_DIR` when

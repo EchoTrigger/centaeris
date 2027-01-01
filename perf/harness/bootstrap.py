@@ -1,62 +1,20 @@
-"""单Run引导脚本：从零登录到一次 mock 支撑的完整 AgentRun。
-
-流程：CSRF → 登录 → 建 provider(mock) → 建模型(perf-instant) →
-     找 workspace/agent → 发消息(sessionId=new) → 订阅 SSE 到终态。
-
-用法：python bootstrap.py
-环境变量：API_BASE（默认 http://localhost:18000）
-每步失败即打印响应体并退出 1。
-"""
+"""Log in to the isolated workspace and wait for one mock-backed run."""
 
 import json
 import os
-import sys
 import subprocess
-import urllib.error
-import urllib.request
+import sys
 import uuid
+
+if __package__:
+    from .pool_workload import Client, setup_model
+else:
+    from pool_workload import Client, setup_model
+
 
 API = os.environ.get("API_BASE", "http://localhost:18000")
 EMAIL = os.environ.get("PERF_ADMIN_EMAIL", "perf-admin@localhost.invalid")
 PASSWORD = os.environ.get("PERF_ADMIN_PASSWORD")
-MOCK_API_BASE = "https://mock-model:9999/v1"
-
-# 手动 cookie 管理：Django 下发的 Secure cookie，urllib 的 cookiejar
-# 拒绝在 http 上回发（浏览器对 localhost 有豁免，cookiejar 没有）。
-cookies: dict[str, str] = {}
-
-
-def cookie_header() -> str:
-    return "; ".join(f"{name}={value}" for name, value in cookies.items())
-
-
-def call(method: str, path: str, payload=None, csrf: str | None = None, timeout: int = 30):
-    body = json.dumps(payload).encode() if payload is not None else None
-    request = urllib.request.Request(API + path, data=body, method=method)
-    if body:
-        request.add_header("content-type", "application/json")
-    if cookies:
-        request.add_header("Cookie", cookie_header())
-    if csrf:
-        request.add_header("X-CSRFToken", csrf)
-    try:
-        response = urllib.request.urlopen(request, timeout=timeout)
-    except urllib.error.HTTPError as error:
-        response = error
-    for header in response.headers.get_all("Set-Cookie") or []:
-        pair = header.split(";", 1)[0]
-        if "=" in pair:
-            name, value = pair.split("=", 1)
-            cookies[name.strip()] = value.strip()
-    return response.status, json.loads(response.read() or b"{}")
-
-
-def step(name: str, status: int, body, ok=(200, 201, 202)):
-    if status not in ok:
-        print(f"FAIL {name}: {status} {json.dumps(body)[:400]}")
-        sys.exit(1)
-    print(f"ok   {name}: {status}")
-    return body
 
 
 def read_terminal(stream):
@@ -81,75 +39,22 @@ def main():
         print("需要 PERF_ADMIN_PASSWORD（与 .env 的 BOOTSTRAP_SUPERADMIN_PASSWORD 一致）")
         sys.exit(1)
 
-    status, body = call("GET", "/api/csrf")
-    csrf = step("csrf", status, body)["csrfToken"]
-
-    status, body = call("POST", "/api/login", {"email": EMAIL, "password": PASSWORD}, csrf)
-    user = step("login", status, body)["user"]
-    print(f"     user: {user['id']}")
-
-    # 登录会轮换 CSRF token（rotate_token），后续写操作必须用新 token
-    status, body = call("GET", "/api/csrf")
-    csrf = step("csrf-post-login", status, body)["csrfToken"]
-
-    status, body = call(
-        "POST",
-        "/api/admin/model-providers",
-        {
-            "displayName": "perf-mock",
-            "api": "openai-responses",
-            "apiBase": MOCK_API_BASE,
-            "secret": "sk-perf-dummy",
-        },
-        csrf,
-    )
-    body = step("provider", status, body, ok=(200, 201))
-    provider_id = body["provider"]["id"]
-
-    status, body = call(
-        "POST",
-        "/api/admin/models",
-        {
-            "providerId": provider_id,
-            "modelName": "perf-instant",
-            "displayName": "Perf Instant Mock",
-            "contextTokens": 200000,
-            "maxOutputTokens": 8192,
-            "enabled": True,
-        },
-        csrf,
-    )
-    body = step("model", status, body, ok=(200, 201))
-    model_id = (body.get("model") or body)["id"]
-
-    status, body = call("GET", "/api/workspaces")
-    body = step("workspaces", status, body, ok=(200,))
-    workspaces = body["workspaces"] if isinstance(body, dict) else body
-    workspace = workspaces[0]
-    print(f"     workspace: {workspace['id']}")
-
-    status, body = call(
-        "POST",
-        f"/api/workspaces/{workspace['id']}/sessions/new/messages",
-        {
-            "operationId": uuid.uuid4().hex,
-            "text": "Run the perf smoke: call your tool once, then finish.",
-            "attachmentRefs": [],
-            "modelConfigRef": model_id,
-        },
-        csrf,
-    )
-    body = step("message", status, body)
+    client = Client([], api_base=API)
+    workspace_id, model_id = setup_model(client, EMAIL, PASSWORD, "perf-instant")
+    print(f"     workspace: {workspace_id}")
+    body = client.call("POST", f"/api/workspaces/{workspace_id}/sessions/new/messages", {
+        "operationId": uuid.uuid4().hex,
+        "text": "Run the perf smoke: call your tool once, then finish.",
+        "attachmentRefs": [],
+        "modelConfigRef": model_id,
+    }, expected=(202,))
     session_id = body["sessionId"]
     agent_run_id = body["agentRunId"]
     print(f"     session: {session_id}  run: {agent_run_id}")
 
-    with urllib.request.urlopen(
-        urllib.request.Request(
-            f"{API}/api/sessions/{session_id}/agent-runs/{agent_run_id}/events",
-            headers={"Cookie": cookie_header(), "Accept": "text/event-stream"},
-        ), timeout=60,
-    ) as stream:
+    request = client.request("GET", f"/api/sessions/{session_id}/agent-runs/{agent_run_id}/events")
+    request.add_header("Accept", "text/event-stream")
+    with client.opener.open(request, timeout=60) as stream:
         terminal = read_terminal(stream)
 
     if terminal == "agent_run_completed":

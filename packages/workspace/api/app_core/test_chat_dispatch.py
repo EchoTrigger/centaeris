@@ -23,7 +23,6 @@ from .workspace_run_lease import (
 )
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class ChatDispatchTests(WebRunFixture, TransactionTestCase):
     serialized_rollback = True
 
@@ -146,6 +145,56 @@ class ChatDispatchTests(WebRunFixture, TransactionTestCase):
         self.assertEqual(ModelRunLog.objects.get(status="pending").estimatedTokens, self.model.contextTokens)
         with self.assertRaises(WorkspaceLeaseLost):
             self.dispatch.reserve("f" * 64)
+
+    def test_confirmed_429_takeover_admits_one_identical_request(self):
+        limited = {"op": "settle", "status": "unmetered_rejection", "usage": None, "error": "rate_limited"}
+        self.dispatch.reserve("a" * 64)
+        self.dispatch.receive(limited)
+        other = self.takeover()
+        self.assertEqual(other.start(True)["replay"], [])
+        with self.assertRaisesRegex(ValueError, "chat_retry_denied"):
+            other.reserve("b" * 64)
+        other.reserve("a" * 64)
+        other.receive(limited)
+        with self.assertRaisesRegex(ValueError, "chat_retry_denied"):
+            other.reserve("a" * 64)
+        with self.assertRaisesRegex(ValueError, "chat_retry_denied"):
+            self.takeover().start(True)
+        self.assertEqual(ModelRunLog.objects.filter(estimatedTokens=0).count(), 2)
+
+    def test_historical_429_without_retry_after_evidence_is_not_reissued(self):
+        self.dispatch.reserve("a" * 64)
+        with model_settlement(self.dispatch.pending.attempt, status="unmetered_rejection", error="rate_limited"):
+            pass
+        with self.assertRaisesRegex(ValueError, "chat_retry_denied"):
+            self.takeover().start(True)
+        self.assertEqual(ModelRunLog.objects.count(), 1)
+
+    def test_retry_after_does_not_allow_a_new_admission_even_on_takeover(self):
+        self.dispatch.reserve("a" * 64)
+        self.dispatch.receive({
+            "op": "settle", "status": "unmetered_rejection", "usage": None, "error": "rate_limited_retry_after",
+        })
+        with self.assertRaisesRegex(ValueError, "chat_retry_denied"):
+            self.dispatch.reserve("a" * 64)
+        with self.assertRaisesRegex(ValueError, "chat_retry_denied"):
+            self.takeover().start(True)
+        self.assertEqual(ModelRunLog.objects.get().estimatedTokens, 0)
+
+    def test_zero_charge_is_not_proof_of_an_unmetered_release(self):
+        self.dispatch.reserve("a" * 64)
+        self.dispatch.receive({"op": "settle", "status": "error", "usage": None,
+                               "error": "rate_limited_without_retry_after"})
+        ModelRunLog.objects.update(estimatedTokens=0)
+        with self.assertRaisesRegex(ValueError, "provider_outcome_unknown"):
+            self.takeover().start(True)
+
+    def test_missing_receipt_digest_blocks_unsent_takeover(self):
+        self.dispatch.reserve("a" * 64)
+        self.dispatch.receive({"op": "settle", "status": "not_sent", "usage": None, "error": "provider_unavailable"})
+        ModelRunLog.objects.update(receiptDigest=None)
+        with self.assertRaisesRegex(ValueError, "chat_retry_denied"):
+            self.takeover().start(True)
 
     def test_completed_retry_survives_takeover_without_restarting_the_retry_loop(self):
         self.dispatch.reserve("a" * 64)

@@ -44,14 +44,12 @@ class InputPublicationFixture(WebRunFixture):
             "files": SimpleUploadedFile("data.bin", DATA, content_type="application/octet-stream"),
         })
         self.assertEqual(response.status_code, 202, response.content)
-        self.profile.assert_not_called()
-        self.schedule.assert_not_called()
+        self.assertFalse(AgentRun.objects.exclude(allocation_state="neverAllocated").exists())
         self.lease = claim_workspace_run(response.json()["agentRunId"])
         self.run_row = AgentRun.objects.get(pk=self.lease.run_id)
         self.ref, = self.run_row.authorization.payload["messageAssetRefs"]
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker")
 class InputPublicationTests(SharedMaterialFixture, InputPublicationFixture, TransactionTestCase):
     serialized_rollback = True
 

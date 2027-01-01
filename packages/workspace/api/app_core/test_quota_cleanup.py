@@ -3,7 +3,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from io import StringIO
 import time
-from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
@@ -15,9 +14,12 @@ from .model_quota_dispatch import settle_model_attempt
 from .model_quota_retention import collect_due_quota_receipts
 from .model_quotas import configure_model_quota
 from .model_usage import model_attempt
-from .models import AgentRun, ModelConfig, ModelQuota, ModelRunLog, Session, Workspace, WorkspaceGroup, WorkspaceMembership
+from .models import ModelConfig, ModelQuota, ModelRunLog, Session, Workspace, WorkspaceGroup, WorkspaceMembership
 from .test_quota_admission import QUERY
 from .test_quota_dispatch import create_model, create_run, reserve
+from .test_workspace_run_lease import WebRunFixture
+from .testing import deliver_chat_answer
+from .workspace_run_lease import claim_workspace_run
 
 
 class QuotaCleanupTests(TestCase):
@@ -116,47 +118,37 @@ class QuotaCleanupTests(TestCase):
         self.assertFalse(ModelRunLog.objects.filter(pk=receipt.pk).exists())
 
 
-class QuotaCleanupIntegrationTests(TransactionTestCase):
+class WebQuotaRetentionTests(WebRunFixture, TransactionTestCase):
     serialized_rollback = True
 
     def test_deleting_web_session_does_not_reset_personal_allowance(self):
-        user = get_user_model().objects.create_user(username="quota-member")
-        space = Workspace.objects.create(name="Lab", createdBy=user)
-        WorkspaceMembership.objects.create(workspace=space, user=user, role="owner")
-        model = create_model(space)
+        self.model = create_model(self.workspace)
         ModelQuota.objects.create(
-            workspace=space, user=user, scope="member", limit=150_000, windowKind="rolling", durationSeconds=18_000,
+            workspace=self.workspace, user=self.user, scope="member", limit=150_000,
+            windowKind="rolling", durationSeconds=18_000,
         )
-        run = create_run(model, user)
+        run = self.submit()
+        lease = claim_workspace_run(run.pk)
         attempt = reserve(model_attempt(run))
         settle_model_attempt(attempt, status="success", usage={"total_tokens": 150_000})
-        AgentRun.objects.filter(pk=run.pk).update(
-            status="completed", completedAt=timezone.now(), transitionReason="agent_run_completed",
-        )
-
-        def runtime_commits_purge(path, payload, *, timeout):
-            at = timezone.now()
-            changed = Session.objects.filter(
-                pk=payload["sessionId"], workspace_id=payload["workspaceId"], owner_id=payload["ownerId"],
-                purgeRequestedAt__isnull=False,
-            ).update(status="deleted", deletedAt=at, deletedBy=user, purgedAt=at)
-            self.assertEqual(changed, 1)
-            return {
-                "schema": "runtime.session.purged.v1", "sessionId": run.session_id,
-                "workspaceId": space.pk, "purged": True,
-            }
+        deliver_chat_answer(lease, "completed")
 
         client = Client(enforce_csrf_checks=True)
-        client.force_login(user)
+        client.force_login(self.user)
+        path = f"/api/sessions/{run.session_id}"
+        self.assertEqual(client.delete(path).status_code, 403)
         token = client.get("/api/csrf").json()["csrfToken"]
-        with patch("app_core.session_deletion.request_json", side_effect=runtime_commits_purge):
-            response = client.delete(f"/api/sessions/{run.session_id}", HTTP_X_CSRFTOKEN=token)
+        response = client.delete(path, HTTP_X_CSRFTOKEN=token)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"deleted": True})
-        self.assertTrue(Session.objects.filter(pk=run.session_id, deletedAt__isnull=False).exists())
+        self.assertTrue(Session.objects.filter(pk=run.session_id, deletedAt__isnull=False, purgedAt__isnull=False).exists())
         self.assertEqual(ModelRunLog.objects.get(pk=attempt.id).totalTokens, 150_000)
         with self.assertRaisesRegex(ValueError, "model_quota_exhausted"):
-            reserve(model_attempt(create_run(model, user)))
+            reserve(model_attempt(create_run(self.model, self.user)))
+
+
+class QuotaCleanupIntegrationTests(TransactionTestCase):
+    serialized_rollback = True
 
     def test_cleanup_rechecks_a_longer_window_committed_while_it_waits(self):
         user = get_user_model().objects.create_user(username="quota-owner")

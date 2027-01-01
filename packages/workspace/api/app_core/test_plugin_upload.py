@@ -1,4 +1,3 @@
-import hashlib
 import io
 import json
 import stat
@@ -13,7 +12,8 @@ from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import SimpleTestCase, TestCase, override_settings
 
-from app_core.models import Workspace, WorkspaceMembership
+from app_core.models import Workspace, WorkspaceMembership, WorkspacePluginEnablement
+from app_core.plugin_inspection import request_plugin_inspection
 from app_core.plugin_install_source import (
     PluginInstallSourceError,
     UploadedZip,
@@ -151,7 +151,7 @@ class PluginUploadLifecycleTests(TestCase):
         self.inspect = self.enterContext(
             patch(
                 "app_core.workspace_plugins.request_plugin_inspection",
-                side_effect=self._inspect,
+                wraps=request_plugin_inspection,
             )
         )
         self.admin = User.objects.create_user(
@@ -164,22 +164,97 @@ class PluginUploadLifecycleTests(TestCase):
         self.base = f"/api/workspaces/{self.workspace.id}/plugins"
         self.client.force_login(self.admin)
 
-    def _inspect(self, package_path: str) -> dict:
-        self.assertRegex(package_path, r"^\.upload-[0-9a-f]{32}/package$")
-        package_root = self.root.joinpath(*package_path.split("/"))
-        manifest_bytes = (
-            package_root / ".centaeris-plugin/plugin.json"
-        ).read_bytes()
-        manifest = json.loads(manifest_bytes)
-        return {
-            "name": manifest["name"],
-            "version": manifest["version"],
-            "packageDigest": "sha256:" + hashlib.sha256(manifest_bytes).hexdigest(),
-            "skills": [],
-            "cli": [],
-            "mcpServers": [],
-            "hooks": [],
+    def test_worker_installs_projects_and_rechecks_bytes_without_starting_a_tool(self):
+        manifest = {"name": "banana", "version": "1.0.0", "paths": {
+            "skills": ["skills"], "hooks": ["guard.json"], "mcpServers": ["tools.json"],
+        }}
+        hooks = {"schema": "plugin_hooks_v1", "handlers": [
+            {"id": "gate", "event": "PreToolUse", "matcher": "exec_command",
+             "program": "python3", "args": ["guard.py"]},
+        ]}
+        mcp = {"schema": "mcp_servers_v1", "servers": [{
+            "id": "banana", "transport": {"type": "streamableHttp", "url": "https://banana.invalid/tools"},
+            "startupTimeoutMs": 4000, "toolTimeoutMs": 10000, "lifecycle": "initialize",
+            "toolDiscovery": {"namePrefix": "fruit", "scopes": [], "concurrencySafe": True},
+        }]}
+        content = ("---\nname: peel\ndescription: >\n  Synthetic\n  example.\n"
+                   "allowed-tools:\n - read\n - edit\ndisable-model-invocation: true\n---\n# Peel")
+        files = {
+            ".centaeris-plugin/plugin.json": json.dumps(manifest).encode(),
+            "guard.json": json.dumps(hooks).encode(),
+            "guard.py": b'raise RuntimeError("inspection must not run this")',
+            "tools.json": json.dumps(mcp).encode(),
+            "skills/peel/SKILL.md": content.encode(),
         }
+        archive = _zip_bytes([(name, data, None) for name, data in files.items()])
+        with patch("app_core.model_background._call", side_effect=AssertionError("remote call")):
+            installed = self.upload(archive)
+            self.assertEqual(installed.status_code, 200, installed.content)
+            response = self.client.get(f"{self.base}/banana")
+        self.assertEqual(response.status_code, 200, response.content)
+        plugin = response.json()["plugin"]
+        self.assertEqual(plugin["errors"], [])
+        self.assertEqual(plugin["hooks"], [{"id": "gate", "event": "PreToolUse",
+                                            "matcher": "exec_command", "timeoutMs": 5000}])
+        self.assertEqual(plugin["mcpServers"][0]["id"], "banana")
+        self.assertNotIn(b"guard.py", response.content)
+        from .test_chat_local_plugins import tree
+        self.assertEqual(plugin["packageDigest"], tree(files))
+        self.assertEqual(plugin["skills"][0]["digest"], tree({"skills/peel/SKILL.md": content.encode()}))
+
+        url = f"/api/workspaces/{self.workspace.id}/skills"
+        skill = {"skillId": "plugin-banana-0:peel", "name": "peel", "description": "Synthetic example.",
+                 "enabled": True, "allowImplicitInvocation": False, "allowedTools": ["edit", "read"]}
+        listed = self.client.get(url)
+        self.assertEqual(listed.status_code, 200, listed.content)
+        self.assertIn(skill, listed.json()["skills"])
+        self.assertIn("centaeris-workspace-system-skills:memory",
+                      [item["skillId"] for item in listed.json()["skills"]])
+        detail = f"{url}/{skill['skillId']}"
+        self.assertEqual(self.client.get(detail).json(), {"schema": "workspace.skill.detail.result.v1",
+                                                         "skill": skill, "content": content})
+        WorkspacePluginEnablement.objects.filter(workspace=self.workspace).delete()
+        self.assertEqual(self.client.get(detail).status_code, 404)
+        WorkspacePluginEnablement.objects.create(workspace=self.workspace, pluginName="banana")
+        path = self.root / ".packages" / plugin["packageDigest"][7:] / "banana"
+        (path / "skills/peel/SKILL.md").write_text(content + "\nchanged")
+        with patch("app_core.http.workspaces.logger"):
+            self.assertEqual(self.client.get(detail).status_code, 503)
+            self.assertIn("workspace_hook_catalog_unavailable",
+                          self.client.get(f"{self.base}/banana").json()["plugin"]["errors"])
+        self.assertEqual(self.client.delete(f"{self.base}/banana/installation").status_code, 204)
+        self.assertEqual(self.upload(archive).status_code, 400)
+
+    def test_standalone_skill_installs_only_with_matching_name_and_valid_header(self):
+        for content in (b"no header", b"---\nname: other\ndescription: Wrong name\n---\n"):
+            rejected = self.upload(_zip_bytes([("peel/SKILL.md", content, None)]))
+            self.assertEqual(rejected.status_code, 400, rejected.content)
+        content = b"---\nname: peel\ndescription: Synthetic example.\nallowed-tools: [read, edit]\n---\n"
+        installed = self.upload(_zip_bytes([("peel/SKILL.md", content, None)]))
+        self.assertEqual(installed.status_code, 200, installed.content)
+        detail = self.client.get(f"/api/workspaces/{self.workspace.id}/skills/plugin-peel-0:peel")
+        self.assertEqual(detail.status_code, 200, detail.content)
+        self.assertEqual(detail.json()["content"], content.decode())
+
+    def test_inspection_rejects_invalid_declarations_and_non_staging_paths(self):
+        invalid = _zip_bytes([(".centaeris-plugin/plugin.json",
+                               b'{"name":"a","name":"banana","version":"1.0.0"}', None)])
+        self.assertEqual(self.upload(invalid).status_code, 400)
+        for path in ("../package", ".upload-no/package", ".upload-" + "a" * 32 + "/other"):
+            with self.assertRaises(ValueError):
+                request_plugin_inspection(path)
+        for paths in ({"hooks": ["invalid.json"]}, {"mcpServers": ["invalid.json"]},
+                      {"skills": ["invalid.json"]}, {"skills": ["../outside"]},
+                      {"apps": ["invalid.json"]}, {"unknown": []}):
+            with self.subTest(paths=paths):
+                manifest = {"name": "banana", "version": "1.0.0", "paths": paths}
+                rejected = self.upload(_zip_bytes([
+                    (".centaeris-plugin/plugin.json", json.dumps(manifest).encode(), None),
+                    ("invalid.json", b'{"schema":"unsupported"}', None),
+                ]))
+                self.assertEqual(rejected.status_code, 400, rejected.content)
+                self.assertEqual(rejected.json(), {"error": "plugin_package_invalid"})
+        self.assertEqual(self.client.get(self.base).json(), {"plugins": []})
 
     def upload(self, content: bytes, **extra):
         return self.client.post(
@@ -227,7 +302,7 @@ class PluginUploadLifecycleTests(TestCase):
         self.assertEqual(invalid.json(), {"error": "plugin_archive_invalid"})
         self.inspect.assert_not_called()
 
-    def test_core_inspection_failure_never_mutates_installed_catalog(self):
+    def test_inspection_failure_never_mutates_installed_catalog(self):
         self.inspect.side_effect = ValueError("plugin_package_invalid")
         rejected = self.upload(_plugin_zip())
         self.assertEqual(rejected.status_code, 400, rejected.content)

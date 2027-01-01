@@ -5,15 +5,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-import httpx
 from asgiref.sync import async_to_sync
-from django.conf import settings
 from django.test import SimpleTestCase, TransactionTestCase
 
 from .presentation_stream import CONTENT_DISPLAY_BYTES, PROJECTION_VERSION, PresentationScope, _projection_read, encode_cursor, stream_presentation
 from .agent_run_stream import LiveTextRead
 from .test_hosted_operations import OperationFixture
-from .transcript_content_relay import COMPLETE, MAX_LINE_BYTES, MEDIA_TYPE, REQUEST_SCHEMA, stream_transcript_content
+from .workspace_transcript import stream_transcript_content, worker_generation
 
 
 def data(frame):
@@ -27,21 +25,24 @@ def content_range(reference, start, end, content):
             "hasMore": end < int(reference["byteLength"])}
 
 
-def ndjson(item):
-    return json.dumps(item, ensure_ascii=False).encode("utf-8") + b"\n"
-
-
-class RuntimeContentBody(httpx.AsyncByteStream):
-    def __init__(self, chunks, *, block=False):
+class ContentBatch:
+    def __init__(self, chunks, *, block=False, failure=None):
+        self.failure = failure
         self.chunks = chunks
         self.block = block
         self.waiting = asyncio.Event()
         self.cancelled = asyncio.Event()
         self.closed = False
+        self.iterator = self._ranges()
 
-    async def __aiter__(self):
+    async def __anext__(self):
+        return await anext(self.iterator)
+
+    async def _ranges(self):
         for chunk in self.chunks:
             yield chunk
+        if self.failure:
+            raise self.failure
         if self.block:
             self.waiting.set()
             try:
@@ -50,6 +51,7 @@ class RuntimeContentBody(httpx.AsyncByteStream):
                 self.cancelled.set()
 
     async def aclose(self):
+        await self.iterator.aclose()
         self.closed = True
 
 
@@ -102,19 +104,17 @@ class PresentationStreamTests(SimpleTestCase):
             await asyncio.Event().wait()
         self.loader.wait_for_change = AsyncMock(side_effect=wait_for_change)
 
-    def relay_content(self, body):
-        requests = []
-
-        def respond(request):
-            requests.append(request)
-            return httpx.Response(200, headers={"Content-Type": MEDIA_TYPE}, stream=body)
-
-        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-        self.enterContext(patch("app_core.transcript_content_relay.httpx.AsyncClient", return_value=client))
+    def local_content(self, values):
+        self.enterContext(patch("app_core.http.stream_response.stream_database_call",
+                                side_effect=lambda operation: AsyncMock(side_effect=operation)))
+        self.enterContext(patch("app_core.workspace_transcript.sealed_chat_history", return_value=True))
+        reads = self.enterContext(patch("app_core.workspace_transcript._reference_bytes",
+                                        side_effect=lambda _, ref: values[ref["refId"]]))
+        self.page["projectionGeneration"] = worker_generation(self.scope.session_id)
         self.loader.content_stream.side_effect = lambda generation, refs, cap: stream_transcript_content(
             self.scope.session_id, PROJECTION_VERSION, generation, refs, cap,
         )
-        return requests
+        return reads
 
     async def until(self, source, predicate, max_frames=20):
         frames = []
@@ -306,11 +306,7 @@ class PresentationStreamTests(SimpleTestCase):
             {"body": {"kind": "tool", "callId": "call", "summary": "read", "summaryRef": None,
                        "outputRef": {**ref, "refId": "tool-output:call"}}}]
         chunk = "x" * chunk_size
-        body = RuntimeContentBody([
-            ndjson(content_range(ref, offset, offset + chunk_size, chunk))
-            for offset in range(0, size, chunk_size)
-        ] + [ndjson(content_range(second, 0, 4, "next")) + ndjson(COMPLETE)])
-        requests = self.relay_content(body)
+        reads = self.local_content({ref["refId"]: b"x" * size, second["refId"]: b"next"})
         source = stream_presentation(self.scope, self.loader)
         try:
             frames = await self.until(
@@ -320,14 +316,8 @@ class PresentationStreamTests(SimpleTestCase):
             await source.aclose()
         content = [data(frame)["range"]["content"] for frame in frames if data(frame)["kind"] == "content"]
         self.assertEqual(content, [chunk] * (size // chunk_size) + ["next"])
-        self.assertTrue(body.closed)
-        [request] = requests
-        self.assertEqual((request.method, request.url.path), ("POST", "/internal/transcript/content-stream"))
-        self.assertEqual(request.headers["X-Internal-Token"], settings.INTERNAL_API_TOKEN)
-        self.assertEqual(json.loads(request.content), {
-            "schema": REQUEST_SCHEMA, "sessionId": "session", "projectionVersion": PROJECTION_VERSION,
-            "projectionGeneration": "generation", "references": [ref, second], "maxDisplayBytes": CONTENT_DISPLAY_BYTES,
-        })
+        self.assertEqual([call.args[1] for call in reads.call_args_list], [ref, second])
+        self.loader.content_stream.assert_called_once_with(worker_generation("session"), [ref, second], CONTENT_DISPLAY_BYTES)
 
     async def test_hung_projection_does_not_hide_terminal_and_emits_heartbeat_then_closes(self):
         stopped = asyncio.Event()
@@ -420,7 +410,7 @@ class PresentationStreamTests(SimpleTestCase):
         self.assertTrue(cancelled.is_set())
 
     async def test_projection_rebuild_resets_old_generation_and_replaces_tail(self):
-        from .runtime_client import TranscriptRuntimeError
+        from .transcript_validation import TranscriptRuntimeError
         self.loader.patches.side_effect = TranscriptRuntimeError({"error": "transcript_view_invalidated"})
         cursor = encode_cursor(self.scope, "retired-generation", "1")
         source = stream_presentation(self.scope, self.loader, cursor)
@@ -445,8 +435,9 @@ class PresentationStreamTests(SimpleTestCase):
         ref = {"refId": "session-event:event", "revision": "1", "byteLength": "6"}
         self.page["blocks"] = [{"body": {"kind": "assistantText", "content": {"inlineContent": None,
             "sourceRef": ref}}}]
-        body = RuntimeContentBody([ndjson(content_range(ref, 0, 6, "onetwo"))])
-        self.relay_content(body)
+        body = ContentBatch([content_range(ref, 0, 6, "onetwo")],
+                            failure=RuntimeError("transcript_content_stream_invalid"))
+        self.loader.content_stream.return_value = body
         source = stream_presentation(self.scope, self.loader)
         frames = []
         with self.assertRaisesRegex(RuntimeError, "transcript_content_stream_invalid"):
@@ -460,8 +451,8 @@ class PresentationStreamTests(SimpleTestCase):
     async def test_revocation_cancels_and_closes_pending_content_read_without_ack(self):
         ref = {"refId": "session-event:event", "revision": "1", "byteLength": "6"}
         self.page["blocks"] = [{"body": {"kind": "assistantText", "content": {"inlineContent": None, "sourceRef": ref}}}]
-        body = RuntimeContentBody([ndjson(content_range(ref, 0, 3, "one"))], block=True)
-        self.relay_content(body)
+        body = ContentBatch([content_range(ref, 0, 3, "one")], block=True)
+        self.loader.content_stream.return_value = body
         source = stream_presentation(self.scope, self.loader, heartbeat_seconds=.005, authority_seconds=.005)
 
         async def consume():
@@ -483,8 +474,8 @@ class PresentationStreamTests(SimpleTestCase):
     async def test_disconnect_closes_content_stream_paused_after_a_frame(self):
         ref = {"refId": "session-event:event", "revision": "1", "byteLength": "6"}
         self.page["blocks"] = [{"body": {"kind": "assistantText", "content": {"inlineContent": None, "sourceRef": ref}}}]
-        body = RuntimeContentBody([ndjson(content_range(ref, 0, 3, "one"))], block=True)
-        self.relay_content(body)
+        body = ContentBatch([content_range(ref, 0, 3, "one")], block=True)
+        self.loader.content_stream.return_value = body
         source = stream_presentation(self.scope, self.loader)
         try:
             await self.until(source, lambda item, _frame: item["kind"] == "content")
@@ -494,51 +485,30 @@ class PresentationStreamTests(SimpleTestCase):
             await source.aclose()
         self.assertTrue(body.closed)
 
-    async def test_content_stream_rejects_incomplete_oversized_or_unordered_records(self):
+    async def test_content_source_failure_after_a_range_does_not_acknowledge_or_skip_a_reference(self):
         first = {"refId": "session-event:first", "revision": "1", "byteLength": "3"}
         second = {"refId": "session-event:second", "revision": "1", "byteLength": "3"}
-        line = ndjson(content_range(first, 0, 3, "one"))
-        next_line = ndjson(content_range(second, 0, 3, "two"))
-        marker = ndjson(COMPLETE)
-        for name, chunks in {
-            "missing reference": [line, marker],
-            "truncated marker": [line, next_line, marker[:-1]],
-            "trailing record": [line, next_line, marker, next_line],
-            "unrequested order": [next_line, line, marker],
-            "noncontiguous range": [ndjson(content_range(first, 1, 3, "ne")), next_line, marker],
-            "oversized line": [b"x" * MAX_LINE_BYTES, b"\n"],
-        }.items():
-            with self.subTest(name=name):
-                body = RuntimeContentBody(chunks)
-                client = httpx.AsyncClient(transport=httpx.MockTransport(
-                    lambda _request: httpx.Response(200, headers={"Content-Type": MEDIA_TYPE}, stream=body)
-                ))
-                with patch("app_core.transcript_content_relay.httpx.AsyncClient", return_value=client):
-                    with self.assertRaises(RuntimeError):
-                        async for _ in stream_transcript_content(
-                            "session", PROJECTION_VERSION, "generation", [first, second], 8,
-                        ):
-                            pass
-                self.assertTrue(body.closed)
+        self.page["blocks"] = [{"body": {"kind": "assistantText", "content": {"inlineContent": None,
+                                "sourceRef": ref}}} for ref in (first, second)]
+        reads = self.local_content({})
+        reads.side_effect = [b"one", RuntimeError("missing content")]
+        frames = []
+        with self.assertRaisesRegex(RuntimeError, "missing content"):
+            async for frame in stream_presentation(self.scope, self.loader):
+                frames.append(frame)
+        self.assertEqual(data(frames[-1])["range"]["content"], "one")
+        self.assertFalse(any(frame.startswith("id:") for frame in frames))
+        self.assertEqual([call.args[1] for call in reads.call_args_list], [first, second])
 
-    async def test_cancelled_content_response_leaves_borrowed_client_open_for_the_next_batch(self):
-        reference = {"refId": "session-event:shared", "revision": "1", "byteLength": "3"}
-        frames = [ndjson(content_range(reference, 0, 3, "one")), ndjson(COMPLETE)]
-        first, second = RuntimeContentBody(frames, block=True), RuntimeContentBody(frames)
-        bodies = iter((first, second))
-        transport = httpx.MockTransport(lambda _request: httpx.Response(
-            200, headers={"Content-Type": MEDIA_TYPE}, stream=next(bodies),
-        ))
-        async with httpx.AsyncClient(transport=transport) as client:
-            batches = ("session", PROJECTION_VERSION, "generation", [reference], 8)
-            interrupted = stream_transcript_content(*batches, client=client)
-            self.assertEqual((await anext(interrupted))["content"], "one")
-            await interrupted.aclose()
-            self.assertTrue(first.closed)
-            self.assertFalse(client.is_closed)
-            result = [item["content"] async for item in stream_transcript_content(*batches, client=client)]
-            self.assertEqual(result, ["one"])
-            self.assertTrue(second.closed)
+    async def test_interrupted_local_batch_restarts_at_the_first_requested_byte(self):
+        reference = {"refId": "session-event:shared", "revision": "1", "byteLength": "65537"}
+        self.local_content({reference["refId"]: b"x" * 65537})
+        args = ("session", PROJECTION_VERSION, worker_generation("session"), [reference], 65537)
+        interrupted = stream_transcript_content(*args)
+        self.assertEqual((await anext(interrupted))["endOffset"], "65536")
+        await interrupted.aclose()
+        ranges = [item async for item in stream_transcript_content(*args)]
+        self.assertEqual([(r["startOffset"], r["endOffset"]) for r in ranges], [("0", "65536"), ("65536", "65537")])
 
     async def test_slow_consumer_leaves_only_one_pending_frame_and_does_not_load_ahead(self):
         source = stream_presentation(self.scope, self.loader, heartbeat_seconds=.005)
@@ -551,10 +521,7 @@ class PresentationStreamTests(SimpleTestCase):
     async def test_display_budget_stops_at_a_whole_utf8_prefix_and_acknowledges_without_retrying(self):
         ref = {"refId": "session-event:event", "revision": "1", "byteLength": "9"}
         self.page["blocks"] = [{"body": {"kind": "assistantText", "content": {"inlineContent": None, "sourceRef": ref}}}]
-        raw = ndjson(content_range(ref, 0, 3, "中")) + ndjson(COMPLETE)
-        unicode_offset = raw.index("中".encode())
-        body = RuntimeContentBody([raw[:unicode_offset + 1], raw[unicode_offset + 1:]])
-        requests = self.relay_content(body)
+        reads = self.local_content({ref["refId"]: "中中文".encode()})
         with patch("app_core.presentation_stream.CONTENT_DISPLAY_BYTES", 5):
             source = stream_presentation(self.scope, self.loader)
             try:
@@ -563,8 +530,8 @@ class PresentationStreamTests(SimpleTestCase):
                 await source.aclose()
         ranges = [data(frame)["range"] for frame in frames if data(frame)["kind"] == "content"]
         self.assertEqual([(item["content"], item["endOffset"], item["hasMore"]) for item in ranges], [("中", "3", True)])
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(json.loads(requests[0].content)["maxDisplayBytes"], 5)
+        reads.assert_called_once_with("session", ref)
+        self.loader.content_stream.assert_called_once_with(worker_generation("session"), [ref], 5)
 
     async def test_navigation_chunks_are_contiguous_and_final_frame_commits_one_snapshot(self):
         self.loader.navigation.return_value = [{"id": str(index), "title": "x" * 30} for index in range(5)]
@@ -608,7 +575,7 @@ class PresentationStreamTests(SimpleTestCase):
         self.assertEqual(frames[-1].splitlines()[0], "id: " + fixture["initialCursor"])
 
     async def test_projection_catchup_retries_the_frozen_generation_and_water(self):
-        from .runtime_client import TranscriptRuntimeError
+        from .transcript_validation import TranscriptRuntimeError
         requests = []
         async def page(water, generation=None):
             requests.append((water, generation))
@@ -625,7 +592,7 @@ class PresentationStreamTests(SimpleTestCase):
         self.assertEqual(requests, [("2", None), ("2", "generation")])
 
     async def test_advancing_projection_can_outlive_the_read_timeout_without_polling_delays(self):
-        from .runtime_client import TranscriptRuntimeError
+        from .transcript_validation import TranscriptRuntimeError
         clock = SimpleNamespace(value=0.0)
         calls = []
         delays = []
@@ -652,7 +619,7 @@ class PresentationStreamTests(SimpleTestCase):
         self.assertEqual(delays, [0, 0, 0])
 
     async def test_repeated_projection_water_does_not_extend_the_stall_deadline(self):
-        from .runtime_client import TranscriptRuntimeError
+        from .transcript_validation import TranscriptRuntimeError
         clock = SimpleNamespace(value=0.0)
         calls = 0
         sleep = asyncio.sleep
@@ -739,7 +706,7 @@ class PresentationStreamTests(SimpleTestCase):
         self.assertEqual(data(frames[-1])["live"], following)
 
     async def test_projection_reset_drops_the_live_base_before_reloading_current_text(self):
-        from .runtime_client import TranscriptRuntimeError
+        from .transcript_validation import TranscriptRuntimeError
         self.state["agentRun"]["status"] = "running"
         live = {"afterSequence": 2, "revision": 1, "turnId": "turn", "messageId": "message", "text": "complete"}
         self.loader.live.return_value = LiveTextRead("live", live, {"revision": 1})
@@ -915,8 +882,7 @@ class PresentationHttpTests(OperationFixture, TransactionTestCase):
     def setUp(self):
         super().setUp()
         self.create_url = f"/api/workspaces/{self.workspace.id}/sessions"
-        with patch("app_core.http.workspaces.request_execution_profile", return_value={"schema": "runtime.execution_profile.v1", "imageDigest": "sha256:" + "a" * 64}):
-            response = self.client.post(self.create_url, json.dumps({"operationId": "presentation-session"}), content_type="application/json")
+        response = self.create("presentation-session")
         self.session_id = response.json()["sessionId"]
         self.url = f"/api/workspaces/{self.workspace.id}/presentation/events"
 
@@ -943,7 +909,7 @@ class PresentationHttpTests(OperationFixture, TransactionTestCase):
                 "orderKey": {"sourceSequence": "0", "ordinal": 0}, "body": {"kind": "assistantText",
                     "content": {"inlineContent": "Ready", "sourceRef": None}, "status": "completed"}}],
             "hasOlder": False, "olderCursor": None, "resumeCursors": [{"streamId": "workspace-transcript.v1", "cursor": "0"}]}
-        with patch("app_core.http.presentation.request_transcript_page", return_value=page):
+        with patch("app_core.http.presentation.read_transcript_page", return_value=page):
             response = self.client.get(self.url, {"sessionId": self.session_id})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response["X-Accel-Buffering"], "no")
@@ -973,7 +939,7 @@ class PresentationHttpTests(OperationFixture, TransactionTestCase):
         self.assertEqual(retry.status_code, 404)
 
     def test_navigation_only_connection_has_no_transcript_read(self):
-        with patch("app_core.http.presentation.request_transcript_page") as page:
+        with patch("app_core.http.presentation.read_transcript_page") as page:
             response = self.client.get(self.url, {})
             self.assertEqual(response.status_code, 200)
             async def read_navigation():
@@ -1040,7 +1006,7 @@ class PresentationHttpTests(OperationFixture, TransactionTestCase):
             "projectionVersion": "transcript.projection.v1", "projectionGeneration": "generation",
             "sourceHighWater": "0", "blocks": [], "hasOlder": False, "olderCursor": None,
             "resumeCursors": [{"streamId": "workspace-transcript.v1", "cursor": "0"}]}
-        with patch("app_core.http.presentation.request_transcript_page", return_value=page):
+        with patch("app_core.http.presentation.read_transcript_page", return_value=page):
             response = self.client.get(self.url, {"sessionId": self.session_id})
             self.assertEqual(response.status_code, 200)
             self.consume(response)
@@ -1203,7 +1169,7 @@ class PresentationHttpTests(OperationFixture, TransactionTestCase):
         self.assertEqual(conflicts, ["40001"])
         self.assertEqual(state["sourceHighWater"], "3")
         self.assertEqual(state["agentRun"]["status"], "completed")
-        self.assertEqual(state["activity"], "preserving")
+        self.assertIsNone(state["activity"])
 
     def test_checkpoint_only_retries_serialization_failure_once(self):
         from django.db import DatabaseError
@@ -1226,15 +1192,21 @@ class PresentationHttpTests(OperationFixture, TransactionTestCase):
                 self.assertIsInstance(raised.exception.__cause__, failure)
                 self.assertEqual(question.call_count, attempts)
 
-    def activity_fixture(self):
+    def activity_fixture(self, *, legacy=False):
         from django.db import connection
         from django.test import RequestFactory
         from .http.presentation import PresentationLoader
         from .models import AgentRun
-        accepted = self.post(self.create_url + f"/{self.session_id}/messages").json()
-        run = AgentRun.objects.select_related("authorization").get(pk=accepted["agentRunId"])
-        run.status = "running"
-        run.save(update_fields=["status"])
+        if legacy:
+            from .agent_run_authorization_factory import create_agent_run_authorization
+            run = AgentRun.objects.create(session_id=self.session_id, workspace=self.workspace, user=self.user,
+                                          modelConfig=self.model, prompt="previous", status="running")
+            create_agent_run_authorization(run, image_digest="sha256:" + "a" * 64)
+        else:
+            accepted = self.post(self.create_url + f"/{self.session_id}/messages").json()
+            run = AgentRun.objects.select_related("authorization").get(pk=accepted["agentRunId"])
+            run.status = "running"
+            run.save(update_fields=["status"])
         create_question_authority_tables()
         def clean():
             with connection.cursor() as cursor:
@@ -1309,7 +1281,7 @@ class PresentationHttpTests(OperationFixture, TransactionTestCase):
 
     def test_current_question_checkpoint_restores_wait_and_consumption_restores_model_activity(self):
         from django.db import connection
-        run, loader = self.activity_fixture()
+        run, loader = self.activity_fixture(legacy=True)
         self.activity_event(run, 1, "model_request_started")
         payload = {"schema": "runtime.await_question.v2", "continuationId": "continuation",
             "agentRunId": run.pk, "authorizationDigest": run.authorization.digest,
@@ -1385,7 +1357,7 @@ class PresentationHttpTests(OperationFixture, TransactionTestCase):
     def test_terminal_activity_overrides_still_registered_wait_and_queued_needs_no_runtime_table(self):
         from django.db import connection
         from .models import AgentRun, AgentRunEnvironmentRelease
-        run, loader = self.activity_fixture()
+        run, loader = self.activity_fixture(legacy=True)
         payload = {"schema": "runtime.await_question.v2", "continuationId": "continuation",
             "agentRunId": run.pk, "authorizationDigest": run.authorization.digest,
             "turnId": "later-turn", "questionId": "question", "question": {"question": "Continue?", "options": ["Yes", "No"]},

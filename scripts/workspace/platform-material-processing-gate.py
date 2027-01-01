@@ -23,7 +23,7 @@ from app_core.testing import create_session
 from app_core.assets import captured_input_fields
 from app_core.agent_run_authorization_factory import create_agent_run_authorization
 from app_core.material_access import MaterialAccessContext
-from app_core.platform_mcp_auth import authorize_context
+from app_core.material_access import authorize_context
 from app_core.material_task_source import admit_task
 from app_core.material_identity import representation_id
 from app_core.material_contract import sha256_bytes

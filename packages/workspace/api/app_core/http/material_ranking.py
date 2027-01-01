@@ -208,7 +208,7 @@ def test_material_ranking(request, workspace_id: str, payload: RankingInput):
                     return DispatchGrant(decrypt_credential_secret(encrypted), dispatch_authority(
                         workspace_id=workspace_id, membership_id=member.pk, revision=payload.revision,
                         route=route, credential=credential,
-                    ), via_worker=True)
+                    ))
                 except CredentialDecryptionError:
                     raise RankingError(400, "decision_credential_invalid") from None
 

@@ -15,7 +15,7 @@ from .workspace_run_lease import WorkspaceLeaseLost, cancel_workspace_run, claim
 _ROOT = "/opt/centaeris/local"
 
 
-@override_settings(WORKSPACE_EXECUTOR="worker", WORKSPACE_LOCAL_ROOT=_ROOT)
+@override_settings(WORKSPACE_LOCAL_ROOT=_ROOT)
 class LocalDispatchTests(WebRunFixture, TransactionTestCase):
     serialized_rollback = True
 
