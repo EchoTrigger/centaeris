@@ -299,6 +299,7 @@ export default function WorkspaceMembersRoute({ embedded = false } = {}) {
       <nav className="shWorkspaceSettingsTabs" aria-label={t("workspaceGroupsRoute.permissionSettings")}>
         <span className="isActive" aria-current="page">{t("workspaceGroupsRoute.membersAndInvitations")}</span>
         <Link to={`${base}/settings/groups`}>{t("settingsRoute.groups")}</Link>
+        <Link to={`${base}/settings/groups?tab=rules`}>{t("identityGroups.title")}</Link>
       </nav>
 
       {notice?.kind === "error" ? <p className="shWorkspaceNotice" role="alert">{notice.text}</p> : null}

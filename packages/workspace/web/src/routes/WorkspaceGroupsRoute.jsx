@@ -5,9 +5,9 @@ import { Tabs } from "@centaeris/ui/primitives/tabs";
 import { GroupFeatures } from "../components/GroupFeatures";
 import { GroupChatPolicy } from "../components/GroupChatPolicy";
 import { Plus, Trash2, UsersRound } from "lucide-react";
-import { Link, Navigate, useNavigate, useRouteLoaderData } from "react-router";
+import { Link, Navigate, useNavigate, useRouteLoaderData, useSearchParams } from "react-router";
 import { ApiError, apiJson, jsonOptions } from "../api";
-import { IdentityGroupsDialog } from "./IdentityGroupsDialog";
+import { IdentityGroupRulesPage } from "./IdentityGroupRulesPage";
 import { memberLabel } from "../memberLabel";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ModelPermissionsDialog } from "../components/ModelAudience";
@@ -32,7 +32,15 @@ function roleLabel(role) {
   return { owner: t("workspaceChooserRoute.owner"), admin: t("invitationActivationRoute.administrator"), member: t("invitationActivationRoute.member") }[role] || role;
 }
 
-export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged } = {}) {
+export default function WorkspaceGroupsRoute(props = {}) {
+  const [params] = useSearchParams();
+  const { workspace } = useRouteLoaderData("workspace");
+  if (params.get("tab") !== "rules" || !ADMIN_ROLES.has(workspace.role)) return <GroupsPanel {...props} />;
+  const page = <IdentityGroupRulesPage key={workspace.id} workspace={workspace} />;
+  return props.embedded ? page : <ShellPage>{page}</ShellPage>;
+}
+
+function GroupsPanel({ embedded = false, onModelsChanged }) {
   const { t } = useTranslation();
   const { workspace } = useRouteLoaderData("workspace");
   const navigate = useNavigate();
@@ -56,7 +64,6 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
   const [featureDrafts, setFeatureDrafts] = useState({});
   const [policyDrafts, setPolicyDrafts] = useState({});
   const [permissionRevision, setPermissionRevision] = useState(0);
-  const [editingRules, setEditingRules] = useState(false);
 
   function setBusy(key, busy) {
     setBusyKeys((current) => {
@@ -226,11 +233,9 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
 
   const content = <>
     <div className={`shWorkspaceSettingsPage ${embedded ? "isEmbedded" : ""}`}>
-      <header className="shWorkspaceSettingsHeader identityGroupHeader">
+      <header className="shWorkspaceSettingsHeader modelPermissionsHeader">
         <div><span>{workspace.name}</span></div>
         <h1>{t("settingsRoute.groups")}</h1>
-        <button type="button" className="shPrimaryButton" disabled={loading || Boolean(pageError)}
-          onClick={() => { setNotice(null); setEditingRules(true); }}>{t("identityGroups.title")}</button>
         <button type="button" className="shPrimaryButton" disabled={loading || Boolean(pageError)}
           onClick={() => { setNotice(null); setEditingPermissions(true); }}>
           {t("workspaceGroupsRoute.modelPermissions")}
@@ -239,6 +244,7 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
       <nav className="shWorkspaceSettingsTabs" aria-label={t("workspaceGroupsRoute.permissionSettings")}>
         <Link to={`${base}/settings/members`}>{t("workspaceGroupsRoute.membersAndInvitations")}</Link>
         <span className="isActive" aria-current="page">{t("settingsRoute.groups")}</span>
+        <Link to={`${base}/settings/groups?tab=rules`}>{t("identityGroups.title")}</Link>
       </nav>
 
       {loading ? <div className="shWorkspaceSettingsState" aria-live="polite">{t("workspaceGroupsRoute.loadingGroups")}</div> : null}
@@ -313,13 +319,6 @@ export default function WorkspaceGroupsRoute({ embedded = false, onModelsChanged
         setPermissionRevision(current => current + 1);
         setNotice({ kind: "success", text: t("interface.saved") });
         onModelsChanged?.();
-      }} />}
-    {editingRules && <IdentityGroupsDialog key={workspace.id} workspaceId={workspace.id}
-      onClose={() => setEditingRules(false)} onLostAccess={lostAccess}
-      onSaved={() => {
-        setEditingRules(false);
-        setNotice({ kind: "success", text: t("interface.saved") });
-        void load();
       }} />}
     <ConfirmDialog open={Boolean(deleteTarget)} title={t("workspaceGroupsRoute.deleteGroup", { name: deleteTarget?.name })} message={t("workspaceGroupsRoute.deleteHint")} busy={deleteBusy} onCancel={() => setDeleteTarget(null)} onConfirm={() => void deleteGroup()} />
   </>;

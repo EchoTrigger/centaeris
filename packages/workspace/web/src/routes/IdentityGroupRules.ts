@@ -1,96 +1,11 @@
-type Condition = {
-  attribute: string;
-  operator: "equals" | "in" | "contains" | "exists";
-  values: string[] | number[];
-};
+import { ApiError } from "../api";
+import { AttributeCondition } from "./IdentityGroups.generated";
+import { t } from "../i18n";
+import { conflictGroupId, type RuleCatalog, type RuleCondition } from "./IdentityGroupApi";
 
-type Target = { groupId: string; providerId: string; exclusiveSet: string };
-type Attributes<T> = { match: "all" | "any"; conditions: T[] };
-type Directory = { directoryGroupId: string };
-type Rule = Target & (Attributes<Condition> | Directory);
-type DirectoryGroup = { id: string; name: string };
-
-export type Configuration = {
-  revision: string;
-  providers: { id: string; displayName: string; attributes: string[]; directoryGroups: DirectoryGroup[] }[];
-  groups: { id: string; name: string; manualCount: number }[];
-  rules: Rule[];
-};
-
-const reasons = ["manual_members", "restricted_source", "attribute_unavailable", "exclusive_set", "duplicate_rule"] as const;
-export type Preview = {
-  affectedGroupIds: string[];
-  conflicts: { groupId: string; reason: typeof reasons[number] }[];
-};
-
-function exact(value: unknown, keys: string[]) {
-  return !!value && typeof value === "object" && !Array.isArray(value)
-    && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
-}
-
-const text = (value: unknown) => typeof value === "string" && !!value.trim();
-
-function validCondition(item: Condition) {
-  return exact(item, ["attribute", "operator", "values"]) && text(item.attribute)
-    && Array.isArray(item.values) && (item.values.every(text) || item.values.every(Number.isSafeInteger))
-    && (item.operator === "exists" ? item.values.length === 0
-      : item.operator === "in" ? item.values.length > 0 && item.values.length <= 64
-        : ["contains", "equals"].includes(item.operator) && item.values.length === 1);
-}
-
-const directoryId = (id: unknown) => typeof id === "string"
-  && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id);
-
-function validDirectory(groups: DirectoryGroup[]) {
-  return Array.isArray(groups)
-    && groups.every(g => exact(g, ["id", "name"]) && directoryId(g.id) && text(g.name))
-    && new Set(groups.map(g => g.id)).size === groups.length
-    && new Set(groups.map(g => g.name)).size === groups.length;
-}
-
-function validRule(rule: Rule) {
-  const keys = ["groupId", "providerId", "exclusiveSet"];
-  if (!rule || typeof rule !== "object" || !text(rule.providerId) || typeof rule.exclusiveSet !== "string") return false;
-  if ("directoryGroupId" in rule) return exact(rule, [...keys, "directoryGroupId"]) && directoryId(rule.directoryGroupId);
-  return exact(rule, [...keys, "match", "conditions"]) && ["all", "any"].includes(rule.match)
-    && Array.isArray(rule.conditions) && rule.conditions.length > 0
-    && rule.conditions.length <= 16 && rule.conditions.every(validCondition);
-}
-
-export function configuration(data: Configuration) {
-  if (!exact(data, ["revision", "providers", "groups", "rules"]) || !text(data.revision)
-    || !Array.isArray(data.providers) || !data.providers.every(p => exact(p, ["id", "displayName", "attributes", "directoryGroups"])
-      && text(p.id) && text(p.displayName) && Array.isArray(p.attributes) && p.attributes.every(text)
-      && validDirectory(p.directoryGroups))
-    || new Set(data.providers.map(p => p.id)).size !== data.providers.length
-    || !Array.isArray(data.groups) || !data.groups.every(g => exact(g, ["id", "name", "manualCount"])
-      && text(g.id) && text(g.name) && Number.isSafeInteger(g.manualCount) && g.manualCount >= 0)
-    || !Array.isArray(data.rules) || !data.rules.every(r => validRule(r) && data.groups.some(g => g.id === r.groupId))) {
-    throw new Error("identity_groups_invalid");
-  }
-  return data;
-}
-
-export function preview(data: Preview, groups: Configuration["groups"]) {
-  const known = (id: string) => groups.some(group => group.id === id);
-  if (!exact(data, ["affectedGroupIds", "conflicts"])
-    || !Array.isArray(data.affectedGroupIds) || !data.affectedGroupIds.every(known)
-    || !Array.isArray(data.conflicts) || !data.conflicts.every(c =>
-      exact(c, ["groupId", "reason"]) && known(c.groupId) && reasons.includes(c.reason))) {
-    throw new Error("identity_group_preview_invalid");
-  }
-  return data;
-}
-
-export type Field = Omit<Condition, "values"> & { values: string[]; numeric: boolean };
-export type Draft = Target & (Attributes<Field> | (Directory & { search?: string }));
-
-export function draft(rule: Rule): Draft {
-  if ("directoryGroupId" in rule) return { ...rule };
-  return { ...rule, conditions: rule.conditions.map(c => ({
-    ...c, values: c.values.map(String), numeric: typeof c.values[0] === "number",
-  })) };
-}
+type Basic = Extract<RuleCondition, { kind: "basic" }>;
+export type Field = Omit<Basic["conditions"][number], "values"> & { values: string[]; numeric: boolean };
+export type Provider = RuleCatalog["providers"][number];
 
 export function blankField(): Field {
   return { attribute: "", operator: "equals", values: [""], numeric: false };
@@ -104,23 +19,52 @@ function values(field: Field) {
 
 export function invalid(field: Field) {
   const result = values(field);
-  return result.some(v => typeof v === "number" && !Number.isSafeInteger(v))
+  return !AttributeCondition.shape.values.safeParse(result).success
     || new Set<string | number>(result).size !== result.length;
 }
 
-export function complete(rule: Draft) {
-  if (!rule.groupId || !rule.providerId) return false;
-  if ("directoryGroupId" in rule) return !!rule.directoryGroupId;
-  return rule.conditions.every(c =>
-    c.attribute && c.values.every(text) && !invalid(c));
+export type ConditionDraft = {
+  kind: RuleCondition["kind"]; match: Basic["match"]; fields: Field[]; expression: string; directoryGroupId: string;
+};
+
+export function conditionDraft(condition?: RuleCondition, provider?: Provider): ConditionDraft {
+  return {
+    kind: condition?.kind ?? (provider && !provider.attributes.length ? "directory" : "basic"),
+    match: condition?.kind === "basic" ? condition.match : "all",
+    fields: condition?.kind === "basic" ? condition.conditions.map(c => ({
+      ...c, values: c.values.map(String), numeric: typeof c.values[0] === "number",
+    })) : [blankField()],
+    expression: condition?.kind === "cel" ? condition.expression : "",
+    directoryGroupId: condition?.kind === "directory" ? condition.directoryGroupId : "",
+  };
 }
 
-export function serialize(rule: Draft): Rule {
-  if ("directoryGroupId" in rule) {
-    const { groupId, providerId, exclusiveSet, directoryGroupId } = rule;
-    return { groupId, providerId, exclusiveSet, directoryGroupId };
-  }
-  return { ...rule, conditions: rule.conditions.map(c => ({
+export function selectedCondition(draft: ConditionDraft, provider?: Provider): RuleCondition | null {
+  const { kind, directoryGroupId, expression, match, fields } = draft;
+  if (!provider) return null;
+  if (kind === "directory") return provider.directoryGroups.some(g => g.id === directoryGroupId)
+    ? { kind, directoryGroupId } : null;
+  if (!provider.attributes.length) return null;
+  if (kind === "cel") return expression.trim() && Array.from(expression).length <= 2048 ? { kind, expression } : null;
+  if (fields.some(c => !provider.attributes.includes(c.attribute) || c.values.some(v => !v.trim()) || invalid(c))) return null;
+  return { kind, match, conditions: fields.map(c => ({
     attribute: c.attribute, operator: c.operator, values: values(c),
   })) };
+}
+
+export function ruleError(error: unknown, catalog: RuleCatalog) {
+  const reasons: Record<string, string> = {
+    identity_group_manual_members: "manual_members", identity_group_restricted_source: "restricted_source",
+    identity_group_attribute_unavailable: "attribute_unavailable", identity_group_exclusive_set: "exclusive_set",
+    identity_group_duplicate_rule: "duplicate_rule", identity_group_limit: "limit",
+    identity_group_expression_invalid: "expressionInvalid", identity_group_user_invalid: "userInvalid",
+    identity_group_evaluator_unavailable: "unavailableEvaluator", identity_groups_invalid: "invalid",
+  };
+  const code = error instanceof ApiError ? error.message : "";
+  const refresh = ["identity_groups_changed", "identity_rule_state", "identity_rule_not_found"].includes(code)
+    || !(error instanceof ApiError);
+  const groupId = conflictGroupId(error);
+  const group = catalog.groups.find(g => g.id === groupId);
+  const message = t(`identityGroups.${refresh ? code ? "changed" : "uncertain" : reasons[code] || "saveFailed"}`);
+  return { refresh, code, message: group ? `${group.name} · ${message}` : message };
 }

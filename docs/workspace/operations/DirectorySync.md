@@ -104,10 +104,13 @@ and [group assignment guidance](https://help.okta.com/en-us/content/topics/users
 
 ## Map and verify access
 
-Open **Members** → **Groups** → **Automatic groups** in the workspace.
-Select the local group and sign-in method. Choose **Directory group** if
-the method also offers sign-in fields. Find the directory group by name,
-preview the changes, and save. A rule stores the directory group's ID.
+Open **Rules** beside **Groups** in the workspace settings. Add a rule,
+enter a name and select the identity source. Choose **Directory group**,
+pick the source group and select the local groups to assign. To preview
+the condition, choose a member with a verified directory binding.
+Save the rule, then select **Activate** in its menu.
+
+A rule stores the directory group's ID.
 Renaming a group keeps the rule. Deleting a group and creating another
 with the same name requires a new choice.
 

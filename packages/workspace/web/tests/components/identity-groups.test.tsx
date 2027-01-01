@@ -1,187 +1,217 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router";
+import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { ApiError } from "../../src/api";
+import { ApiError, apiJson, apiResponse } from "../../src/api";
 import { i18n } from "../../src/i18n";
 import WorkspaceGroupsRoute from "../../src/routes/WorkspaceGroupsRoute";
 
-const fixture = vi.hoisted(() => ({
-  request: vi.fn(), navigate: vi.fn(), workspace: { id: "ws", name: "Workspace", role: "admin" },
-}));
-vi.mock("../../src/api", async original => ({ ...await original<object>(), apiJson: fixture.request }));
-vi.mock("react-router", async original => ({
-  ...await original<object>(), useNavigate: () => fixture.navigate, useRouteLoaderData: () => ({ workspace: fixture.workspace }),
+vi.mock("../../src/api", async original => ({
+  ...await original<typeof import("../../src/api")>(), apiJson: vi.fn(), apiResponse: vi.fn(),
 }));
 vi.mock("../../src/shell/ShellPage", () => ({ ShellPage: ({ children }: { children: React.ReactNode }) => children }));
 
 const endpoint = "/api/workspaces/ws/identity-groups";
+const revision = "1".repeat(64);
+const campus = { id: "main", displayName: "Campus", attributes: ["user", "type"], directoryGroups: [] };
 const config = {
-  revision: "1".repeat(64), providers: [{ id: "main", displayName: "Campus", attributes: ["type"], directoryGroups: [] }],
-  groups: [{ id: "g1", name: "Staff", manualCount: 0 }, { id: "g2", name: "Students", manualCount: 1 }], rules: [],
+  revision, providers: [campus],
+  groups: [{ id: "g1", name: "Staff", manualCount: 0 }, { id: "g2", name: "Students", manualCount: 1 },
+    { id: "g3", name: "Teaching", manualCount: 0 }], rules: [],
 };
-const rule = { groupId: "g1", providerId: "main", match: "all", exclusiveSet: "category",
-  conditions: [{ attribute: "type", operator: "equals", values: [4] }] };
-const preview = { affectedGroupIds: ["g1"], conflicts: [] };
+const basic = { kind: "basic", match: "all", conditions: [{ attribute: "type", operator: "equals", values: [4] }] };
+const rule = {
+  id: "r1", name: "Faculty", providerId: "main", condition: basic, excludedUserIds: [],
+  targets: [{ groupId: "g1", exclusiveSet: "category" }], status: "inactive", actions: ["edit", "activate", "delete"],
+};
+const active = { ...rule, status: "active", actions: ["view", "deactivate"] };
+const requests = vi.mocked(apiResponse);
+const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
+const select = (name: string) => screen.getByRole("combobox", { name });
+const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+const noContent = () => new Response(null, { status: 204 });
+const writes = () => requests.mock.calls.filter(([, options]) => options?.method);
 
 beforeEach(async () => {
   await i18n.changeLanguage("zh-CN");
-  fixture.request.mockReset().mockImplementation(async (path: string, options?: RequestInit) => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.mocked(apiJson).mockImplementation(async path => {
     if (path.endsWith("/groups")) return { groups: config.groups.map(g => ({ ...g, kind: "custom", identityManaged: g.id === "g1" })) };
-    if (path.endsWith("/members")) return { members: [{ membershipId: "a", role: "member", displayName: "Lee", email: "" }] };
-    if (path === endpoint && options?.method === "PUT") return { ...config, rules: [rule] };
-    if (path === endpoint) return config;
-    if (path === endpoint + "/preview") return preview;
+    if (path.endsWith("/members")) return { members: [{ membershipId: "a", userId: "1", role: "member", displayName: "Lee", email: "" }] };
     throw new Error(path);
   });
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.resetAllMocks(); });
 
-const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
-const select = (name: string) => screen.getByRole("combobox", { name });
-
-async function open() {
-  const user = userEvent.setup();
-  render(<MemoryRouter><WorkspaceGroupsRoute embedded /></MemoryRouter>);
-  await screen.findByText("Lee");
-  return user;
+async function open(catalog: unknown = config, groups = false) {
+  requests.mockImplementation(async path => {
+    if (path === endpoint) return response(catalog);
+    throw new Error(path);
+  });
+  const workspace = { id: "ws", name: "Workspace", role: "admin" };
+  const url = "/w/ws/settings/groups";
+  const router = createMemoryRouter([
+    { path: url, id: "workspace", loader: () => ({ workspace }), element: <WorkspaceGroupsRoute embedded /> },
+  ], { initialEntries: [groups ? url : url + "?tab=rules"], hydrationData: { loaderData: { workspace: { workspace } } } });
+  render(<RouterProvider router={router} />);
+  if (groups) await screen.findByText("Lee");
+  else await waitFor(() => expect(screen.queryByText("正在加载…")).toBeNull());
+  return userEvent.setup();
 }
 
 test("a managed group has a read-only roster and no delete action, manual groups keep both controls", async () => {
-  const user = await open();
+  const user = await open(config, true);
   expect((screen.getByRole("checkbox") as HTMLInputElement).disabled).toBe(true);
   expect(screen.queryByRole("button", { name: /删除.*Staff/ })).toBeNull();
   await user.click(screen.getByText("Students"));
   expect((await screen.findByRole("checkbox") as HTMLInputElement).disabled).toBe(false);
   expect(button("删除 Students")).toBeTruthy();
+  await user.click(screen.getByRole("link", { name: "规则" }));
+  await screen.findByText("暂无规则");
 });
 
-test("previews typed rules, blocks conflicting edits and saves the latest preview once", async () => {
+test("saves one typed rule with several targets and explicit exceptions, without a preview prerequisite", async () => {
   const user = await open();
-  await user.click(button("自动分组"));
-  await user.click(await screen.findByRole("button", { name: "添加规则" }));
-  await user.selectOptions(select("用户组"), "g1");
-  await user.selectOptions(select("登录方式"), "main");
+  await user.click(button("添加规则"));
+  await user.type(screen.getByLabelText("名称"), "Faculty");
   await user.selectOptions(select("字段"), "type");
   await user.selectOptions(select("值类型"), "integer");
-  await user.type(screen.getByLabelText("互斥集合"), "category");
-  fixture.request.mockResolvedValueOnce({ affectedGroupIds: ["g1"], conflicts: [{ groupId: "g1", reason: "manual_members" }] });
-  await user.type(screen.getByLabelText("值"), "3");
-  expect((await screen.findByRole("alert")).textContent).toContain("已有手动添加");
-  expect(button("保存").disabled).toBe(true);
-  await user.clear(screen.getByLabelText("值"));
   await user.type(screen.getByLabelText("值"), "4");
-  expect(button("保存").disabled).toBe(true);
-  await waitFor(() => expect(button("保存").disabled).toBe(false));
+  await user.click(button("则分配到"));
+  expect((await screen.findByRole<HTMLInputElement>("checkbox", { name: "Students" })).disabled).toBe(true);
+  await user.click(screen.getByRole("checkbox", { name: "Staff" }));
+  await user.click(screen.getByRole("checkbox", { name: "Teaching" }));
+  await user.keyboard("{Escape}");
+  await user.type(screen.getByLabelText("Staff 的互斥集合"), "category");
+  await user.click(button("排除"));
+  await user.click(await screen.findByRole("checkbox", { name: "Lee" }));
+  await user.keyboard("{Escape}");
+  requests.mockResolvedValueOnce(response({ id: "r1" }, 201))
+    .mockResolvedValueOnce(response({ ...config, rules: [rule] }));
   await user.click(button("保存"));
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  const writes = fixture.request.mock.calls.filter(([, options]) => options?.method === "PUT");
-  expect(writes).toHaveLength(1);
-  expect(writes[0][0]).toBe(endpoint);
-  expect(JSON.parse(writes[0][1].body)).toEqual({ revision: config.revision, rules: [rule] });
+  await screen.findByRole("button", { name: "Faculty" });
+  expect(writes()).toHaveLength(1);
+  const [path, options] = writes()[0];
+  expect([path, options?.method]).toEqual([endpoint + "/rules", "POST"]);
+  expect(JSON.parse(String(options?.body))).toEqual({
+    revision, name: "Faculty", providerId: "main", condition: basic, excludedUserIds: ["1"],
+    targets: [...rule.targets, { groupId: "g3", exclusiveSet: "" }],
+  });
 });
 
-test("removing an orphaned rule still requires a preview and a rejected write retains the draft", async () => {
+test("previews a JSON object without a name or target and ignores late responses", async () => {
   const user = await open();
-  fixture.request.mockResolvedValueOnce({ ...config, providers: [], rules: [rule] });
-  await user.click(button("自动分组"));
-  await user.click(await screen.findByRole("button", { name: "移除规则" }));
-  await screen.findByText(/受影响的组.*Staff/);
-  fixture.request.mockRejectedValueOnce(new ApiError("identity_groups_changed", 409));
+  await user.click(button("添加规则"));
+  await user.selectOptions(select("字段"), "user");
+  await user.type(screen.getByLabelText("值"), "00123456");
+  await user.click(screen.getByText("试算", { selector: "summary" }));
+  const sample = screen.getByRole("textbox", { name: "样例 JSON" });
+  const edit = (value: string) => fireEvent.change(sample, { target: { value } });
+  edit("[]");
+  await user.click(button("试算"));
+  await screen.findByText("请检查 JSON 对象及字段类型。");
+  expect(writes()).toHaveLength(0);
+  edit('{"user":"00123456"}');
+  let resolve!: (response: Response) => void;
+  requests.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+  await user.click(button("试算"));
+  const [path, options] = writes()[0];
+  expect(path).toBe(endpoint + "/preview");
+  expect(JSON.parse(String(options?.body))).toEqual({
+    providerId: "main", condition: { kind: "basic", match: "all", conditions: [
+      { attribute: "user", operator: "equals", values: ["00123456"] },
+    ] }, attributes: { user: "00123456" },
+  });
+  edit('{"user":"001234567"}');
+  expect(options?.signal?.aborted).toBe(true);
+  requests.mockResolvedValueOnce(response({ result: "notMatched" }));
+  await user.click(button("试算"));
+  await screen.findByText("条件未命中");
+  await act(async () => { resolve(response({ result: "matched" })); });
+  expect(screen.queryByText("条件命中")).toBeNull();
+  await user.clear(screen.getByLabelText("值"));
+  expect(screen.queryByText("条件未命中")).toBeNull();
+});
+
+test("saving a CEL rule keeps the original expression and leaves a stale edit intact", async () => {
+  const expression = 'size(attributes["user"]) <= 8';
+  const user = await open({ ...config, rules: [{ ...rule, condition: { kind: "cel", expression } }] });
+  await user.type(screen.getByRole("searchbox"), "size");
+  await user.click(button("Faculty"));
+  await screen.findByLabelText("CEL");
+  await user.type(screen.getByLabelText("名称"), " 2");
+  requests.mockRejectedValueOnce(new ApiError("identity_groups_changed", 409));
   await user.click(button("保存"));
   expect((await screen.findByRole("alert")).textContent).toContain("已更改");
   expect(button("保存").disabled).toBe(true);
-  expect(screen.queryByRole("button", { name: "移除规则" })).toBeNull();
-  await user.keyboard("{Escape}");
-  expect(screen.queryByRole("dialog")).toBeNull();
-});
-
-const directoryGroup = { id: "00000000-0000-4000-9000-000000000001", name: "Faculty" };
-const directoryRule = { groupId: "g1", providerId: "main", exclusiveSet: "", directoryGroupId: directoryGroup.id };
-const directory = { ...config.providers[0], attributes: [], directoryGroups: [directoryGroup] };
-
-test("a directory-only source resolves an exact name and saves just the ID after preview", async () => {
-  const user = await open();
-  const editor = { ...config, providers: [directory] };
-  fixture.request.mockResolvedValueOnce(editor);
-  await user.click(button("自动分组"));
-  await user.click(await screen.findByRole("button", { name: "添加规则" }));
-  await user.selectOptions(select("用户组"), "g1");
-  await user.selectOptions(select("登录方式"), "main");
-  expect(screen.queryByLabelText("字段")).toBeNull();
-  expect(screen.queryByLabelText("分组依据")).toBeNull();
-  const field = select("目录组");
-  await user.type(field, "Fac");
-  expect(button("保存").disabled).toBe(true);
-  await user.type(field, "ulty");
-  await waitFor(() => expect(button("保存").disabled).toBe(false));
-  const expected = { revision: config.revision, rules: [directoryRule] };
-  const last = fixture.request.mock.calls.at(-1);
-  expect(last?.[0]).toBe(endpoint + "/preview");
-  expect(JSON.parse(last?.[1].body)).toEqual(expected);
-  fixture.request.mockResolvedValueOnce({ ...editor, rules: [directoryRule] });
-  await user.click(button("保存"));
+  expect(screen.getByDisplayValue("Faculty 2")).toBeTruthy();
+  expect(writes()[0][0]).toBe(endpoint + "/rules/r1");
+  expect(JSON.parse(String(writes()[0][1]?.body)).condition).toEqual({ kind: "cel", expression });
+  await user.click(button("重新加载"));
+  const reload = await screen.findByRole("dialog");
+  await user.click(within(reload).getByRole("button", { name: "取消" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  const writes = fixture.request.mock.calls.filter(([, options]) => options?.method === "PUT");
-  expect(writes).toHaveLength(1);
-  expect(JSON.parse(writes[0][1].body)).toEqual(expected);
+  expect(screen.getByDisplayValue("Faculty 2")).toBeTruthy();
+  await user.click(button("取消"));
+  const dialog = await screen.findByRole("dialog");
+  await user.click(within(dialog).getByRole("button", { name: "确认" }));
+  await screen.findByRole("button", { name: "Faculty" });
 });
 
-test("switching sources or using fields drops the previous directory selection", async () => {
-  const user = await open();
-  const other = { ...directory, id: "other", displayName: "Other", attributes: ["type"],
-    directoryGroups: [{ ...directoryGroup, id: "00000000-0000-4000-9000-000000000002" }] };
-  fixture.request.mockResolvedValueOnce({ ...config, providers: [directory, other], rules: [directoryRule] });
-  await user.click(button("自动分组"));
-  expect((await screen.findByLabelText<HTMLInputElement>("目录组")).value).toBe("Faculty");
-  await user.selectOptions(select("登录方式"), other.id);
-  expect((select("目录组") as HTMLInputElement).value).toBe("");
-  expect(button("保存").disabled).toBe(true);
-  await user.type(select("目录组"), "Faculty");
-  await user.selectOptions(select("分组依据"), "profile");
-  expect(screen.queryByLabelText("目录组")).toBeNull();
-  await user.selectOptions(select("字段"), "type");
-  await user.type(screen.getByLabelText("值"), "admin");
-  await screen.findByText(/受影响的组.*Staff/);
-  const last = fixture.request.mock.calls.at(-1);
-  expect(JSON.parse(last?.[1].body).rules).toEqual([{
-    groupId: "g1", providerId: other.id, exclusiveSet: "", match: "all",
-    conditions: [{ attribute: "type", operator: "equals", values: ["admin"] }],
-  }]);
-  await user.selectOptions(select("分组依据"), "directory");
-  expect(button("保存").disabled).toBe(true);
-  expect((select("目录组") as HTMLInputElement).value).toBe("");
-});
-
-test("deleting and recreating a directory group does not rebind an existing rule by name", async () => {
-  const user = await open();
-  const replacement = { ...directoryGroup, id: "00000000-0000-4000-9000-000000000003" };
-  fixture.request.mockResolvedValueOnce({ ...config, providers: [{ ...directory, directoryGroups: [replacement] }],
-    rules: [directoryRule] });
-  await user.click(button("自动分组"));
-  const field = await screen.findByLabelText<HTMLInputElement>("目录组");
-  expect(field.placeholder).toBe("已不可用");
-  expect(field.value).toBe("");
-  expect(button("保存").disabled).toBe(true);
-  await user.type(field, replacement.name);
-  await screen.findByText(/受影响的组.*Staff/);
-  const last = fixture.request.mock.calls.at(-1);
-  expect(JSON.parse(last?.[1].body).rules).toEqual([{ ...directoryRule, directoryGroupId: replacement.id }]);
-});
-
-test("conflicting directory and profile conditions cannot be edited", async () => {
-  const user = await open();
-  fixture.request.mockResolvedValueOnce({ ...config, rules: [{ ...rule, ...directoryRule }] });
-  await user.click(button("自动分组"));
-  expect((await screen.findByRole("alert")).textContent).toContain("无法加载");
+test("respects the returned actions and uses one confirmation only for deletion", async () => {
+  const user = await open({ ...config, rules: [active] });
+  await user.click(button("Faculty"));
   expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+  await user.click(button("返回"));
+  await user.click(button("Faculty 的操作"));
+  expect(screen.queryByRole("menuitem", { name: "删除" })).toBeNull();
+  requests.mockResolvedValueOnce(noContent()).mockResolvedValueOnce(response({ ...config, rules: [rule] }));
+  await user.click(await screen.findByRole("menuitem", { name: "停用" }));
+  await screen.findByText("已停用");
+  await user.click(button("Faculty 的操作"));
+  await user.click(await screen.findByRole("menuitem", { name: "删除" }));
+  const dialog = await screen.findByRole("dialog");
+  await waitFor(() => expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "取消" })));
+  expect(writes()).toHaveLength(1);
+  requests.mockResolvedValueOnce(noContent()).mockResolvedValueOnce(response(config));
+  await user.click(within(dialog).getByRole("button", { name: "确认" }));
+  await screen.findByText("暂无规则");
+  expect(writes().map(([path, options]) => [path, options?.method])).toEqual([
+    [endpoint + "/rules/r1/deactivate", "POST"], [endpoint + "/rules/r1?revision=" + revision, "DELETE"],
+  ]);
 });
 
-test("an unsupported server response cannot be edited", async () => {
-  const user = await open();
-  fixture.request.mockResolvedValueOnce({ ...config, version: 3 });
-  await user.click(button("自动分组"));
+test("an unavailable directory group does not bind by name, and switching sources clears the selection", async () => {
+  const group = { id: "00000000-0000-4000-9000-000000000001", name: "Faculty" };
+  const directory = { ...campus, attributes: [], directoryGroups: [group] };
+  const other = { ...directory, id: "other", displayName: "Other" };
+  const user = await open({ ...config, providers: [directory, other], rules: [
+    { ...rule, condition: { kind: "directory", directoryGroupId: "00000000-0000-4000-9000-000000000002" } },
+  ] });
+  await user.click(button("Faculty"));
+  expect(button("保存").disabled).toBe(true);
+  await user.selectOptions(select("目录组"), group.id);
+  expect(button("保存").disabled).toBe(false);
+  await user.selectOptions(select("身份源"), "other");
+  expect(button("保存").disabled).toBe(true);
+  expect((select("目录组") as HTMLSelectElement).value).toBe("");
+  await user.selectOptions(select("目录组"), group.id);
+  await user.click(screen.getByText("试算", { selector: "summary" }));
+  await user.selectOptions(select("选择测试成员"), "1");
+  requests.mockResolvedValueOnce(response({ result: "unknown" }));
+  await user.click(button("试算"));
+  await screen.findByText(/缺少有效的目录绑定/);
+  expect(JSON.parse(String(writes()[0][1]?.body))).toEqual({
+    providerId: "other", condition: { kind: "directory", directoryGroupId: group.id }, userId: "1",
+  });
+});
+
+test.each([
+  { ...config, version: 3 },
+  { ...config, rules: [{ ...rule, condition: { ...basic, directoryGroupId: "unexpected" } }] },
+])("malformed catalogs cannot be edited", async data => {
+  await open(data);
   expect((await screen.findByRole("alert")).textContent).toContain("无法加载");
-  expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+  expect(button("添加规则").disabled).toBe(true);
 });
