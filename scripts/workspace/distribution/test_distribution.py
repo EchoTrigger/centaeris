@@ -72,7 +72,6 @@ class CandidateTests(unittest.TestCase):
         images = {role: f"ghcr.io/example/repo-{role}@sha256:{i:064x}" for i, role in enumerate(ROLES)}
         release = root / "centaeris"
         config = write(release, images, sha)
-        (release / "host").mkdir()
         (release / "host/rc").write_bytes(b"storage client")
         (release / "centaeris").write_bytes(b"installer")
         for path in ("host/LICENSE-APACHE", "host/LICENSE-MIT", "LICENSE", "COPYRIGHT", "LICENSING.md",
@@ -123,10 +122,15 @@ class CandidateTests(unittest.TestCase):
 
     @patch("verify.subprocess.run")
     def test_local_overlay_identity_is_checked_in_the_release_archive(self, cosign):
-        self.data["components"]["docker-compose.local.yml"] = "0" * 64
-        self.manifest.write_text(json.dumps(self.data))
-        with self.assertRaisesRegex(ValueError, "Invalid release component"):
-            verify(*self.args, archives=self.folder)
+        components = self.data["components"]
+        for path in ("docker-compose.local.yml", "host/centaeris-local.socket", "host/centaeris-local@.service"):
+            with self.subTest(path=path):
+                original = components[path]
+                components[path] = "0" * 64
+                self.manifest.write_text(json.dumps(self.data))
+                with self.assertRaisesRegex(ValueError, "Invalid release component"):
+                    verify(*self.args, archives=self.folder)
+                components[path] = original
 
     @patch("verify.subprocess.run")
     def test_reject_wrong_identity_assets_and_compose(self, cosign):

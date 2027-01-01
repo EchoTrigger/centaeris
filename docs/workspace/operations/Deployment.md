@@ -19,8 +19,9 @@ processor's image and registration before accepting the first login.
 
 Use `docker compose ps --all` to check one-off tasks and service health.
 The packaged Web endpoint binds to loopback port 6767. Protect access until
-the first administrator signs in. Enable [local commands](../reference/Configuration.md#on-demand-local-commands)
-only after the optional host and toolchain are ready.
+the first administrator signs in. To enable [local commands](SelfHosting.md#optional-local-tools--可选本地工具),
+choose `./centaeris init --local` on first installation. Use the local Compose
+overlay on subsequent starts and run `./centaeris doctor --local` after startup.
 
 ## Material search index
 
@@ -68,7 +69,9 @@ bucket and service identity before opening the API.
 
 ## Update
 
-Use the [upgrade checklist](SelfHosting.md#upgrade-an-existing-installation--升级已有实例).
+Follow the [upgrade checklist](SelfHosting.md#upgrade-an-existing-installation--升级已有实例).
+For [backup](SelfHosting.md#offline-backup--离线备份) or [restore](SelfHosting.md#restore-a-recovery-point--恢复数据),
+drain the deployment and run `docker compose down` without removing volumes.
 Preserve deployment state, credentials, instance records, PostgreSQL, file
 volumes and exact object versions at the same recovery point. Keep old writers
 stopped. Verify restored access and history in isolation.

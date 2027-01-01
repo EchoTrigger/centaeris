@@ -1,6 +1,8 @@
 //! Local single-host installation. Only the verified, root-owned release is executable input.
 mod host;
 mod instance;
+mod local;
+mod offline;
 mod upgrade;
 
 use serde_json::Value;
@@ -87,33 +89,119 @@ fn confirm(plan: &str) -> Result<()> {
     Ok(())
 }
 
+enum Action<'a> {
+    Doctor { local: bool },
+    Init { local: bool },
+    Upgrade,
+    Backup,
+    Restore(&'a Path),
+}
+
+fn parse<'a>(args: &[&'a str]) -> Result<Action<'a>> {
+    match args {
+        ["doctor"] | ["doctor", "--local"] => Ok(Action::Doctor { local: args.len() == 2 }),
+        ["init"] | ["init", "--local"] => Ok(Action::Init { local: args.len() == 2 }),
+        ["upgrade"] => Ok(Action::Upgrade),
+        ["backup"] => Ok(Action::Backup),
+        ["restore", path] if Path::new(*path).is_absolute() => Ok(Action::Restore(Path::new(*path))),
+        _ => Err("usage: centaeris doctor [--local] | init [--local] | upgrade | backup | restore /absolute/backup/path".into()),
+    }
+}
+
 fn install() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let command = args.join(" ");
-    require(
-        matches!(command.as_str(), "doctor" | "init" | "upgrade"),
-        "usage: centaeris doctor | init | upgrade",
-    )?;
+    let action = parse(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
     let info = host::doctor()?;
-    if command == "doctor" {
+    if let Action::Doctor { local } = action {
+        if local {
+            local::doctor()?;
+        }
         return Ok(());
     }
-    let upgrade = command == "upgrade";
-    if upgrade {
-        println!("Confirm a matched backup of PostgreSQL, versioned objects, volumes and installation records. Drain work, disable the legacy supervisor and take the old Compose project down without removing volumes. Upgrade rotates this installation's database password and execution secrets and restarts only its database.");
-    }
-    confirm("Write .env and installation records, pull pinned images, test isolated document conversion, start dependencies, initialize storage, migrate the database and register the document processor.")?;
     let lock = fs::File::open("/etc")?;
     lock.try_lock()
         .map_err(|_| "another installation in progress")?;
-    instance::prepare(&info, upgrade)?;
-    println!("Run docker compose up -d from this directory as root with a clean environment. After startup open http://localhost:6767/install (remote: ssh -L 6767:127.0.0.1:6767 user@host).");
-    println!("For local tools on a prepared host, use docker compose -f compose.yaml -f docker-compose.local.yml up -d instead.");
+    let local = match action {
+        Action::Backup => {
+            confirm("Back up the stopped installation, secrets and offline volumes. Keep the resulting directory private.")?;
+            let path = instance::recovery::snapshot(&info, &std::env::current_dir()?)?;
+            println!("PASS backup {}", path.display());
+            return Ok(());
+        }
+        Action::Restore(path) => {
+            confirm("Restore this recovery point on an empty host or roll the stopped instance back. Later changes will no longer be active. Verify the backup digest and release first.")?;
+            let Some(local) = instance::recovery::restore(&info, path)? else {
+                println!("Restored the earlier release. Run its ./centaeris init in this directory before startup.");
+                return Ok(());
+            };
+            instance::prepare(&info, false, local)?
+        }
+        Action::Init { local } => {
+            if local {
+                println!("Install local tools, a dedicated Linux account and a systemd socket on this host.");
+            }
+            confirm("Initialize this release, pull its pinned images and prepare persistent storage and the database.")?;
+            instance::prepare(&info, false, local)?
+        }
+        Action::Upgrade => {
+            confirm("Upgrade the stopped instance in place. The installer backs up the current release and migrates its data. For a legacy supervisor, first disable it and verify your own complete backup. Legacy upgrades rotate service credentials.")?;
+            instance::prepare(&info, true, false)?
+        }
+        Action::Doctor { .. } => unreachable!(),
+    };
+    let files = if local {
+        "-f compose.yaml -f docker-compose.local.yml "
+    } else {
+        ""
+    };
+    println!(
+        "Run docker compose {files}up -d from this directory as root with a clean environment."
+    );
+    if local {
+        println!("After startup, run ./centaeris doctor --local to test the chat worker.");
+    }
+    println!("Open http://localhost:6767/install for first setup (remote: ssh -L 6767:127.0.0.1:6767 user@host).");
     Ok(())
 }
+
 fn main() {
     if let Err(e) = install() {
         eprintln!("FAIL: {e}. See Workspace deployment instructions. Preserve existing state before retrying.");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_initialization_can_request_local_tools() {
+        assert!(matches!(
+            parse(&["init"]),
+            Ok(Action::Init { local: false })
+        ));
+        assert!(matches!(
+            parse(&["init", "--local"]),
+            Ok(Action::Init { local: true })
+        ));
+        assert!(matches!(
+            parse(&["doctor", "--local"]),
+            Ok(Action::Doctor { local: true })
+        ));
+        for args in [
+            &["upgrade", "--local"],
+            &["backup", "--local"],
+            &["restore", "../archive"],
+        ] {
+            assert!(parse(args).is_err());
+        }
+        assert!(parse(&["init --local"]).is_err());
+        assert!(parse(&["restore"]).is_err());
+        assert!(parse(&["backup"]).is_ok());
+        let path = std::env::current_dir().unwrap();
+        assert!(
+            matches!(parse(&["restore", path.to_str().unwrap()]), Ok(Action::Restore(p)) if p == path)
+        );
     }
 }

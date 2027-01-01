@@ -1,5 +1,6 @@
 //! Validate offline evidence before admitting an existing installation.
 use super::*;
+use crate::instance::Source;
 use std::collections::BTreeMap;
 
 fn variables(env: &str) -> Result<BTreeMap<&str, &str>> {
@@ -43,19 +44,23 @@ pub fn validate_source(
     candidate: &Value,
     env: &str,
     started: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let source = &saved["package"];
     require(
         source == observed && saved["env"] == env && installation_id(env)? == started,
         "restore the matching installation, environment and start record",
     )?;
     require(
-        source["schema"] == 1
-            && source["project"] == PROJECT
-            && source["files"]["host/execution_agent"].is_string()
-            && source["files"]["host/environment_host_supervisor"].is_string(),
-        "expected an installation with the legacy execution service",
+        source["schema"] == 1 && source["project"] == PROJECT,
+        "unsupported installation record",
     )?;
+    if source == candidate
+        && saved["previous"].as_str().is_some_and(|digest| {
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    {
+        return Ok(true);
+    }
     require(
         ["daemon", "dataRoot", "project", "schema"]
             .iter()
@@ -63,7 +68,7 @@ pub fn validate_source(
             && source["directory"] != candidate["directory"],
         "use a separate release directory on the existing Docker host",
     )?;
-    Ok(())
+    Ok(false)
 }
 
 pub fn require_stopped(unit: &str) -> Result<()> {
@@ -75,15 +80,13 @@ pub fn require_stopped(unit: &str) -> Result<()> {
     )
 }
 
-/// Historical authorizations and stored credentials depend on the original signing
-/// and encryption keys. Rotate only the credentials used to connect to services.
-pub fn carry_forward(original: &str, generated: &str) -> Result<String> {
+pub fn carry_forward(original: &str, generated: &str, source: Source) -> Result<String> {
     let saved = variables(original)?;
     let next = variables(generated)?;
     let mut output = String::new();
     for (name, value) in next {
         let value = match name {
-            "POSTGRES_PASSWORD" | "INTERNAL_API_TOKEN" => {
+            "POSTGRES_PASSWORD" | "INTERNAL_API_TOKEN" if source == Source::Legacy => {
                 require(
                     saved.get(name) != Some(&value),
                     "expected new execution credentials",
@@ -104,10 +107,20 @@ pub fn carry_forward(original: &str, generated: &str) -> Result<String> {
     Ok(output)
 }
 
-/// Use only the installation's local database socket. The new secret stays in the
-/// container environment and psql reads it twice from stdin, never from argv.
-pub fn rotate_database_password() -> Result<()> {
-    // Never let the PostgreSQL entrypoint initialize a blank replacement cluster.
+pub fn validate_pending(
+    original: &str,
+    pending: &str,
+    template: &str,
+    source: Source,
+) -> Result<()> {
+    require(
+        variables(template)?.keys().eq(variables(pending)?.keys())
+            && carry_forward(original, pending, source)? == pending,
+        "upgrade configuration mismatch",
+    )
+}
+
+pub fn check_postgres_version() -> Result<()> {
     compose(&[
         "run",
         "--rm",
@@ -120,7 +133,13 @@ pub fn rotate_database_password() -> Result<()> {
         "-c",
         r#"test -s "$PGDATA/PG_VERSION" && test "$(cat "$PGDATA/PG_VERSION")" = "$PG_MAJOR""#,
     ])
-    .map_err(|_| "restore the original PostgreSQL data before upgrading")?;
+    .map_err(|_| "restore the original PostgreSQL data and use the same major version")?;
+    Ok(())
+}
+
+/// Use only the installation's local database socket. The new secret stays in the
+/// container environment and psql reads it twice from stdin, never from argv.
+pub fn rotate_database_password() -> Result<()> {
     compose(&["up", "-d", "--wait", "postgres"])?;
     compose(&[
         "exec",
@@ -165,7 +184,7 @@ mod tests {
         let check = |source: &Value, candidate: &Value, contents: &str, started: &str| {
             validate_source(&saved, source, candidate, contents, started)
         };
-        check(&old, &next, &env, &id).unwrap();
+        assert!(!check(&old, &next, &env, &id).unwrap());
         assert!(check(&old, &next, &env, "wrong instance").is_err());
         assert!(check(&old, &next, &format!("{env}EDITED=1\n"), &id).is_err());
         assert!(check(&old, &old, &env, &id).is_err());
@@ -177,6 +196,10 @@ mod tests {
         let mut changed = old.clone();
         changed["files"]["host/execution_agent"] = "changed".into();
         assert!(check(&changed, &next, &env, &id).is_err());
+        let completed = json!({"package": next, "env": env, "previous": hash("old")});
+        assert!(validate_source(&completed, &next, &next, &env, &id).unwrap());
+        assert!(validate_source(&completed, &changed, &next, &env, &id).is_err());
+        assert!(validate_source(&completed, &next, &next, &env, "wrong instance").is_err());
     }
 
     #[test]
@@ -192,7 +215,7 @@ mod tests {
             .replace("=durable", "=new")
             .replace("=padded=", "=other=")
             .replace(&"a".repeat(64), &"b".repeat(64));
-        let merged = carry_forward(&original, &template).unwrap();
+        let merged = carry_forward(&original, &template, Source::Legacy).unwrap();
         let fields = variables(&merged).unwrap();
         assert_eq!(fields["CREDENTIAL_ENCRYPTION_KEY"], "padded=");
         assert_eq!(fields["ARTIFACT_S3_SECRET_ACCESS_KEY"], "durable");
@@ -205,16 +228,21 @@ mod tests {
             assert_eq!(fields[key], "fresh");
             for invalid in ["old", "", " "] {
                 let stale = template.replace(&format!("{key}=fresh"), &format!("{key}={invalid}"));
-                assert!(carry_forward(&original, &stale).is_err());
+                assert!(carry_forward(&original, &stale, Source::Legacy).is_err());
             }
-            assert!(
-                carry_forward(&original, &template.replace(&format!("{key}=fresh\n"), "")).is_err()
-            );
+            assert!(carry_forward(
+                &original,
+                &template.replace(&format!("{key}=fresh\n"), ""),
+                Source::Legacy
+            )
+            .is_err());
         }
         assert!(!fields.contains_key("RUNTIME_PORT"));
         assert_eq!(fields["CENTAERIS_INSTALLATION_ID"], "a".repeat(64));
-        assert!(carry_forward(&original, &original).is_err());
-        assert!(carry_forward(&original, &format!("{template}UNKNOWN=1\n")).is_err());
+        assert!(carry_forward(&original, &original, Source::Legacy).is_err());
+        assert!(
+            carry_forward(&original, &format!("{template}UNKNOWN=1\n"), Source::Legacy).is_err()
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ runtime files, without user data or credentials.
 | Relative path | Required contents |
 | --- | --- |
 | `deps/usr/bin` | `bwrap`, `socat`, `rg` |
-| `deps/usr/lib/x86_64-linux-gnu` | Runtime libraries for these tools, including libwrap |
+| `deps/usr/lib/x86_64-linux-gnu` | Runtime libraries for these tools, including libwrap and libnsl |
 | `python/bin/python3` and `python/bin/python` | The same CPython interpreter |
 | `python/lib` | Matching shared library, standard library and application packages |
 
@@ -40,25 +40,28 @@ publishes a new version and leaves the earlier download intact.
 
 ## Enable local tools for Compose
 
-Leave the local overlay out for a chat-only deployment. To enable it, create
-a dedicated unprivileged Linux account and group named `centaeris-local`.
-Use `loginctl enable-linger centaeris-local` and verify the user's systemd
-manager has the CPU, memory and PID controllers. Store the toolchain above in
-`/opt/centaeris-local/tools`. Copy `/usr/local/bin/node` and
-`/app/packages/workspace/agent-worker` from the verified API image for this
-release to `/opt/centaeris-local/node` and `/opt/centaeris-local/worker`.
-Keep the installation root-owned and traversable by the service account.
-Preserve the deployed dependency symlinks
-and executable modes.
+For a new installation with local tools, run these commands as root from
+the verified release directory on Debian 13.
 
-Install the adjacent `centaeris-local.socket` and `centaeris-local@.service`
-files in `/etc/systemd/system`. Run `systemctl daemon-reload` and
-`systemctl enable --now centaeris-local.socket`. Add `-f docker-compose.local.yml`
-after the main Compose files. Only the chat worker mounts the socket directory.
-The host starts one process on the first local action in a Run. Closing the
-connection releases the private scope. Drain active Runs before replacing
-the image and host files together. Remove the overlay and stop the socket
-to disable local tools.
+```bash
+./centaeris init --local
+docker compose -f compose.yaml -f docker-compose.local.yml up -d
+./centaeris doctor --local
+```
+
+The installer creates a dedicated `centaeris-local` account, enables its
+systemd user manager and delegates CPU, memory and PID limits. It extracts
+Node, the Worker, CPython, openpyxl and the Linux tools from the same pinned
+API image. The active release lives under `/opt/centaeris-local/current`.
+The socket activates a process only when a client connects.
+
+Only the chat worker mounts the socket directory, read-only. The installation
+probe uses a disposable container. After startup, `doctor --local` uses the
+running chat worker to write and reopen a test workbook in a temporary guest.
+
+Drain active Runs before an upgrade. The installer remembers the local tools
+selection. To start without local tools, omit `--local` on first install and
+use only `compose.yaml`.
 
 ## Reproduce the comparison
 
@@ -84,7 +87,7 @@ export WORKSPACE_LOCAL_ROOT="$root"
 mkdir -p "$root"/{deps,python/{bin,lib}}
 (
   cd "$root"
-  apt-get download bubblewrap socat ripgrep libwrap0
+  apt-get download bubblewrap socat ripgrep libwrap0 libnsl2
   for package in ./*.deb; do dpkg-deb -x "$package" deps; done
   id=$(docker create --runtime=runsc --network=none --read-only --user 1000:1000 --pull=never "$image" /bin/true)
   trap 'docker rm "$id"' EXIT

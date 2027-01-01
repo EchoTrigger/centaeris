@@ -97,4 +97,7 @@ def write(folder, images, revision):
     (folder / "compose.yaml").write_text(output)
     (folder / ".env.example").write_text(template())
     (folder / "docker-compose.local.yml").write_bytes((ROOT / "docker-compose.local.yml").read_bytes())
+    (folder / "host").mkdir()
+    for unit in ("centaeris-local.socket", "centaeris-local@.service"):
+        (folder / "host" / unit).write_bytes((ROOT / "scripts/workspace/local-compute" / unit).read_bytes())
     return config
