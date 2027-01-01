@@ -35,7 +35,7 @@ class MembershipImpactTests(PublicationFixture, TestCase):
         first = self.save(self.basic)
         activation = self.prepare("activate", first)
         impact = preview_change(activation).impact
-        self.assertEqual((impact["added"], impact["pending"]), (0, 1))
+        self.assertEqual((impact["distribution"]["added"], impact["pending"]), (0, 1))
         self.assertFalse(IdentityGroup.objects.exists())
         active = self.confirm(activation)
         self.verify(("user", "00000001"))
@@ -44,7 +44,7 @@ class MembershipImpactTests(PublicationFixture, TestCase):
         activation = self.prepare("activate", edited)
         impact = preview_change(activation).impact
         self.assertEqual((impact["members"], impact["assignments"], impact["pending"]), (1, 1, 1))
-        self.assertEqual((impact["added"], impact["retained"], impact["removed"]), (0, 1, 0))
+        self.assertEqual(impact["distribution"], {"added": 0, "removed": 0, "retained": 1, "reissued": 0})
         self.assertEqual({row["groupId"]: row["pending"] for row in impact["groups"]},
                          {self.group.pk: 0, self.second.pk: 1})
         active = self.confirm(activation)
@@ -55,7 +55,7 @@ class MembershipImpactTests(PublicationFixture, TestCase):
         self.verify(("user", "000000001"))
         activation = self.prepare("activate", frozen)
         impact = preview_change(activation).impact
-        self.assertEqual((impact["removed"], impact["members"], impact["pending"]), (2, 1, 1))
+        self.assertEqual((impact["distribution"]["removed"], impact["members"], impact["pending"]), (2, 1, 1))
         self.assert_groups(self.group.pk, self.second.pk)
         self.confirm(activation)
         self.assert_groups()
@@ -77,16 +77,20 @@ class MembershipImpactTests(PublicationFixture, TestCase):
                 change = self.prepare("activate", draft)
                 impact = preview_change(change).impact
                 self.assertEqual((impact["members"], impact["assignments"]), (1, 1))
-                self.assertEqual((impact["removed"], impact["added"], impact["retained"]), (1, 1, 0))
-                self.assertEqual(impact["groups"], [
-                    {"groupId": self.group.pk, "added": 1, "removed": 1, "retained": 0, "pending": 0},
-                ])
+                self.assertEqual(impact["effectiveMembersChanged"], 0)
+                self.assertEqual(impact["distribution"]["reissued"], 1)
+                self.assertEqual(impact["groups"], [{
+                    "groupId": self.group.pk, "name": self.group.name, "relation": "direct",
+                    "distribution": {"added": 1, "removed": 1, "retained": 0, "reissued": 1},
+                    "effective": {"gained": 0, "lost": 0, "unchanged": 1},
+                    "restrictedCount": 0, "pending": 0, "resolved": 0, "conflicts": 0, "independent": 0,
+                }])
                 published = self.confirm(change)
                 self.assert_groups(self.group.pk)
                 self.assert_groups(issued=issued)
                 paused = self.change(deactivate_rule, published)
                 unchanged = preview_change(self.prepare("activate", paused)).impact
-                self.assertEqual((unchanged["retained"], unchanged["added"], unchanged["removed"]), (1, 0, 0))
+                self.assertEqual(unchanged["distribution"], {"added": 0, "removed": 0, "retained": 1, "reissued": 0})
                 self.confirm(self.prepare("delete", paused, remove_assignments=True))
 
     def test_directory_projections_use_verified_edges_and_do_not_renew_evidence(self):
@@ -97,7 +101,8 @@ class MembershipImpactTests(PublicationFixture, TestCase):
         self.verify()
         deadline = IdentityGroupVerification.objects.get().expires_at
         preview = preview_change(activation)
-        self.assertEqual((preview.impact["added"], preview.impact["members"], preview.impact["pending"]), (2, 1, 0))
+        self.assertEqual(preview.impact["distribution"]["added"], 2)
+        self.assertEqual((preview.impact["members"], preview.impact["pending"]), (1, 0))
         self.assertFalse(IdentityGroupMatch.objects.exists())
         active = self.confirm(activation)
         self.assert_groups(*both)
@@ -108,14 +113,14 @@ class MembershipImpactTests(PublicationFixture, TestCase):
         refresh_directory_groups(self.directory)
         self.assert_groups()
         activation = self.prepare("activate", frozen)
-        self.assertEqual(preview_change(activation).impact["added"], 2)
+        self.assertEqual(preview_change(activation).impact["distribution"]["added"], 2)
         active = self.confirm(activation)
         self.assert_groups(*both)
         self.assertEqual(set(IdentityGroupMatch.objects.values_list("valid_until", flat=True)), {deadline})
         excluded = self.save({**self.directory_draft, "excludedUserIds": [self.member.user_id]},
                              self.change(deactivate_rule, active))
         activation = self.prepare("activate", excluded)
-        self.assertEqual(preview_change(activation).impact["removed"], 2)
+        self.assertEqual(preview_change(activation).impact["distribution"]["removed"], 2)
         self.confirm(activation)
         self.assert_groups()
 
@@ -147,11 +152,11 @@ class MembershipImpactTests(PublicationFixture, TestCase):
             frozen = self.confirm(self.prepare("deactivate", active))
             keep = self.prepare("delete", frozen)
             purge = self.prepare("delete", frozen, remove_assignments=True)
-            self.assertEqual(preview_change(keep).impact["retained"], 1)
-            self.assertEqual(preview_change(purge).impact["removed"], 1)
+            self.assertEqual(preview_change(keep).impact["distribution"]["retained"], 1)
+            self.assertEqual(preview_change(purge).impact["distribution"]["removed"], 1)
             deleted = self.confirm(keep)
             revoke = self.prepare("revoke", deleted)
-            self.assertEqual(preview_change(revoke).impact["removed"], 1)
+            self.assertEqual(preview_change(revoke).impact["distribution"]["removed"], 1)
             revoked = self.confirm(revoke)
             cutoff = IdentityGroupRevocation.objects.get().revoked_at
             self.confirm(self.prepare("revoke", revoked))
@@ -171,7 +176,9 @@ class MembershipImpactTests(PublicationFixture, TestCase):
         self.assert_groups(self.group.pk, self.second.pk)
         join = self.prepare("changeExclusiveSet", group_id=self.second.pk, exclusive_set="cohort")
         before = preview_change(join)
-        self.assertEqual((before.impact["conflicts"], before.impact["removed"]), (1, 2))
+        self.assertEqual((before.impact["conflicts"], before.impact["effectiveMembersChanged"]), (1, 1))
+        self.assertIsNone(before.impact["distribution"])
+        self.assertEqual([row["effective"]["lost"] for row in before.impact["groups"]], [1, 1])
         self.assertCountEqual(before.affected_group_ids, [self.group.pk, self.second.pk])
         pause = IdentityGroupPause.objects.create(workspace=self.workspace, user=self.member.user)
         self.assertEqual(preview_change(join).impact["conflicts"], 0)
@@ -180,13 +187,19 @@ class MembershipImpactTests(PublicationFixture, TestCase):
         self.assert_groups()
         leave = self.prepare("changeExclusiveSet", group_id=self.second.pk, exclusive_set="")
         self.assertEqual(preview_change(leave).impact["resolved"], 1)
-        self.assertEqual(preview_change(leave).impact["added"], 2)
+        self.assertEqual([row["effective"]["gained"] for row in preview_change(leave).impact["groups"]], [1, 1])
         self.confirm(leave)
         self.assert_groups(self.group.pk, self.second.pk)
         self.confirm(join)
         frozen = self.change(deactivate_rule, active)
         revoke = self.prepare("revoke", frozen)
-        self.assertEqual(preview_change(revoke).impact["resolved"], 1)
+        impact = preview_change(revoke).impact
+        self.assertEqual(impact["resolved"], 1)
+        direct, related = impact["groups"]
+        self.assertEqual(direct["effective"]["lost"], 0)
+        self.assertEqual((related["groupId"], related["relation"]), (self.second.pk, "related"))
+        self.assertIsNone(related["distribution"])
+        self.assertEqual((related["effective"]["gained"], related["resolved"]), (1, 1))
         self.confirm(revoke)
         self.assert_groups(self.second.pk)
 
@@ -226,7 +239,10 @@ class MembershipImpactTests(PublicationFixture, TestCase):
         )
         frozen = self.change(deactivate_rule, main)
         revoke = self.prepare("revoke", frozen)
-        self.assertEqual(preview_change(revoke).impact["independent"], 1)
+        impact = preview_change(revoke).impact
+        self.assertEqual(impact["independent"], 1)
+        self.assertEqual(impact["effectiveMembersChanged"], 0)
+        self.assertEqual(impact["groups"][0]["effective"], {"gained": 0, "lost": 0, "unchanged": 1})
         self.confirm(revoke)
         self.assert_groups(self.group.pk)
         self.assertEqual(IdentityGroupRevocation.objects.get().provider_id, "main")
@@ -246,6 +262,73 @@ class MembershipImpactTests(PublicationFixture, TestCase):
         self.assertIsNone(unknown.impact["pending"])
         self.assertIsNone(unknown.impact["groups"][0]["pending"])
         self.assertFalse(IdentityGroupMatch.objects.exists())
+
+    def test_known_but_excluded_or_suspended_members_do_not_make_scope_unknown(self):
+        draft = self.save({**self.basic, "excludedUserIds": [self.member.user_id]})
+        change = self.prepare("activate", draft)
+        preview = preview_change(change)
+        self.assertEqual(preview.impact["pending"], 0)
+        self.assertEqual(preview.impact["groups"][0]["pending"], 0)
+        draft = self.save(self.basic, draft)
+        self.member.suspended_at = timezone.now()
+        self.member.save(update_fields=["suspended_at"])
+        self.assertEqual(preview_change(self.prepare("activate", draft)).impact["pending"], 0)
+
+    def test_crossing_a_deadline_during_commit_rolls_back_revocation_and_audit(self):
+        active = self.change(activate_rule, self.save(self.basic))
+        self.verify(("user", "00000001"))
+        frozen = self.change(deactivate_rule, active)
+        deadline = IdentityGroupMatch.objects.get().valid_until
+        request_id = uuid4()
+        with patch("app_core.identity_group_impact._database_time", side_effect=[timezone.now(), deadline]):
+            with self.assertRaises(SsoRejected) as rejected:
+                apply_change(self.prepare("revoke", frozen), check=lambda _: None, request_id=request_id)
+        self.assertEqual(rejected.exception.status, 409)
+        self.assertFalse(IdentityAuditEvent.objects.filter(request_id=request_id).exists())
+        self.assertFalse(IdentityGroupRevocation.objects.exists())
+        self.assert_groups(self.group.pk)
+
+    def test_shortened_shared_verification_during_commit_invalidates_even_retained_memberships(self):
+        active = self.change(activate_rule, self.save({**self.basic, "groupIds": [self.group.pk, self.second.pk]}))
+        self.verify(("user", "00000001"))
+        proof = IdentityGroupVerification.objects.get()
+        for expires in [proof.expires_at - timedelta(seconds=1), timezone.now() - timedelta(seconds=1)]:
+            with self.subTest(expires=expires):
+                def shorten(_):
+                    IdentityGroupVerification.objects.filter(pk=proof.pk).update(expires_at=expires)
+
+                request_id = uuid4()
+                with self.assertRaises(SsoRejected) as rejected:
+                    apply_change(self.prepare("deactivate", active), check=shorten, request_id=request_id)
+                self.assertEqual(rejected.exception.status, 409)
+                self.assertFalse(IdentityAuditEvent.objects.filter(request_id=request_id).exists())
+                self.assertEqual(IdentityGroupVerification.objects.get().expires_at, proof.expires_at)
+                active.refresh_from_db()
+                self.assertEqual(active.state, "active")
+                self.assert_groups(self.group.pk, self.second.pk)
+
+    def test_revoking_mixed_evidence_preserves_expiry_before_recording_current_cutoffs(self):
+        active = self.change(activate_rule, self.save({**self.basic, "groupIds": [self.group.pk, self.second.pk]}))
+        self.verify(("user", "00000001"))
+        frozen = self.change(deactivate_rule, active)
+        expired = timezone.now() - timedelta(minutes=5)
+        IdentityGroupMatch.objects.filter(rule__target=self.group.pk).update(valid_until=expired)
+        change = self.prepare("revoke", frozen)
+        self.assertEqual(preview_change(change).impact["distribution"]["removed"], 1)
+        started = timezone.now()
+        self.confirm(change)
+        self.assertEqual(IdentityGroupRevocation.objects.get(group_id=self.group.pk).revoked_at, expired)
+        self.assertGreaterEqual(IdentityGroupRevocation.objects.get(group_id=self.second.pk).revoked_at, started)
+        self.assert_groups()
+
+    def test_commit_requires_the_source_cutoff_even_if_the_roster_is_correct(self):
+        active = self.change(activate_rule, self.save(self.basic))
+        self.verify(("user", "00000001"))
+        frozen = self.change(deactivate_rule, active)
+        with patch("app_core.identity_groups._record_cutoffs", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "identity_rule_cutoff_missing"):
+                apply_change(self.prepare("revoke", frozen), check=lambda _: None)
+        self.assert_groups(self.group.pk)
 
     def test_disabled_source_conflicts_without_evaluating_and_foreign_source_is_not_visible(self):
         self.registration.enabled = False

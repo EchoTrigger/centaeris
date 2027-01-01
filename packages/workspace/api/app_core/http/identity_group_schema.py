@@ -180,24 +180,110 @@ class RuleTestResult(StrictSchema):
     verified_at: str | None
 
 
+Count = Annotated[int, Field(ge=0, le=9_007_199_254_740_991)]
+
+
+class AssignmentChanges(StrictSchema):
+    added: Count
+    removed: Count
+    retained: Count
+    reissued: Count
+
+    @model_validator(mode="after")
+    def reissued_subset(self):
+        if self.reissued > min(self.added, self.removed):
+            raise ValueError("invalid_reissued_assignments")
+        return self
+
+
+class EffectiveChanges(StrictSchema):
+    gained: Count
+    lost: Count
+    unchanged: Count
+
+
 class ImpactCounts(StrictSchema):
-    added: int
-    retained: int
-    removed: int
-    pending: int | None
+    distribution: AssignmentChanges | None
+    pending: Count | None
+    conflicts: Count
+    resolved: Count
+    independent: Count
 
 
 class GroupImpact(ImpactCounts):
     group_id: Key
+    name: str = Field(min_length=1, max_length=160)
+    relation: Literal["direct", "related"]
+    restricted_count: Count
+    effective: EffectiveChanges
+
+    @model_validator(mode="after")
+    def valid_subsets(self):
+        if self.resolved > self.effective.gained or self.independent > self.effective.unchanged:
+            raise ValueError("invalid_effective_impact")
+        if self.distribution is None and (self.pending != 0 or self.independent):
+            raise ValueError("invalid_unassigned_impact")
+        return self
 
 
 class RuleImpact(ImpactCounts):
-    members: int
-    assignments: int
-    conflicts: int
-    resolved: int
-    independent: int
+    members: Count
+    assignments: Count
+    effective_members_changed: Count
     groups: list[GroupImpact]
+
+    @model_validator(mode="after")
+    def valid_groups(self):
+        if len({g.group_id for g in self.groups}) != len(self.groups):
+            raise ValueError("duplicate_group_impact")
+        if any((g.distribution is not None) != (self.distribution is not None and g.relation == "direct")
+               for g in self.groups):
+            raise ValueError("invalid_group_distribution")
+        if self.distribution is None:
+            if self.assignments or self.members or sum(g.relation == "direct" for g in self.groups) != 1:
+                raise ValueError("invalid_exclusive_impact")
+        else:
+            totals = self.distribution
+            if self.assignments != totals.added + totals.removed + totals.retained - totals.reissued:
+                raise ValueError("invalid_assignment_count")
+            if self.members > self.assignments or not self.members and self.assignments:
+                raise ValueError("invalid_member_count")
+            for field in AssignmentChanges.model_fields:
+                if sum(getattr(g.distribution, field) for g in self.groups if g.distribution) != getattr(totals, field):
+                    raise ValueError("invalid_distribution_total")
+        if (self.pending is None) != any(g.pending is None for g in self.groups):
+            raise ValueError("invalid_pending_scope")
+        return self
+
+
+# The old envelope has no per-group eligibility deltas. Only persisted receipts may use it.
+class HistoricalCounts(StrictSchema):
+    added: Count
+    retained: Count
+    removed: Count
+    pending: Count | None
+
+
+class HistoricalGroupImpact(HistoricalCounts):
+    group_id: Key
+
+
+class HistoricalImpact(HistoricalCounts):
+    members: Count
+    assignments: Count
+    conflicts: Count
+    resolved: Count
+    independent: Count
+    groups: list[HistoricalGroupImpact]
+
+
+class HistoricalRuleResult(StrictSchema):
+    kind: Literal["historical"]
+    revision: Revision
+    rule_id: Identifier | None
+    action: Literal["create", "update", "activate", "deactivate", "revoke", "delete", "changeExclusiveSet"]
+    request_id: Identifier
+    historical_impact: HistoricalImpact | None
 
 
 class RulePreview(StrictSchema):

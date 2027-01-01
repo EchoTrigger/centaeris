@@ -16,6 +16,7 @@ class RuleReceiptMigrationTests(TransactionTestCase):
     receipts = [("app_core", "0117_identity_group_rule_receipt")]
     retry_rules = [("app_core", "0118_merge_chat_retry_identity_rules")]
     merged = [("app_core", "0119_merge_identity_rule_receipts")]
+    versioned = [("app_core", "0120_identity_rule_result_version")]
 
     def test_preserves_published_rules_and_scopes_receipts_to_actor_and_workspace(self):
         self.check_upgrade(self.publications, self.receipts)
@@ -90,6 +91,18 @@ class RuleReceiptMigrationTests(TransactionTestCase):
             executor = MigrationExecutor(db)
             self.assertEqual(len(executor.loader.graph.leaf_nodes("app_core")), 1)
             self.assertEqual(executor.migration_plan(self.merged), [])
+
+            apps = executor.migrate(self.versioned).apps
+            receipts = records("IdentityGroupRuleReceipt")
+            self.assertEqual(list(receipts.order_by("pk").values()), [{**row, "result_version": 1} for row in saved])
+            self.assertEqual(MigrationExecutor(db).migration_plan(self.versioned), [])
+            new = receipts.create(**{**data, "request_id": uuid4()})
+            self.assertEqual(new.result_version, 2)
+            with self.assertRaises(IntegrityError), transaction.atomic(using=db.alias):
+                receipts.filter(pk=new.pk).update(result_version=3)
+            with self.assertRaises(IrreversibleError):
+                MigrationExecutor(db).migrate(self.merged)
+            self.assertEqual(receipts.count(), 4)
         with connection.cursor() as cursor:
             cursor.execute("SELECT 1 FROM pg_database WHERE datname = %s", [db.alias])
             self.assertIsNone(cursor.fetchone())

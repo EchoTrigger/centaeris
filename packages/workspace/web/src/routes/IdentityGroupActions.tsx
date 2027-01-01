@@ -1,3 +1,4 @@
+import { ChevronRight } from "lucide-react";
 import { useState } from "react";
 import { WorkspaceDialog } from "../components/WorkspaceDialog";
 import { useTranslation } from "../i18n";
@@ -18,33 +19,62 @@ export function actions(item: Item) {
   return choices;
 }
 
-function Impact({ catalog, impact }: { catalog: Catalog; impact: NonNullable<Preview["impact"]> }) {
+type MembershipImpact = NonNullable<Preview["impact"]>;
+
+function Impact({ impact, intent, unpublished }: {
+  impact: MembershipImpact; intent: Action["intent"]; unpublished: { id: string; name: string }[];
+}) {
   const { t } = useTranslation();
-  const changes = ["added", "retained", "removed", "pending"] as const;
-  const totals = ["members", "assignments", "conflicts", "resolved", "independent"] as const;
+  const { distribution, effectiveMembersChanged, groups, pending } = impact;
+  const changes = groups.filter(row => row.effective.lost || row.effective.gained || row.conflicts || row.pending !== 0);
+  const reasons = groups.map(row => {
+    const details = [];
+    const d = row.distribution;
+    if (d && intent !== "revoke") {
+      for (const key of ["added", "removed", "retained"] as const) {
+        if (d[key]) details.push(t("identityGroups." + key, { total: d[key] }));
+      }
+    }
+    if (row.independent) details.push(t("identityGroups.independent", { total: row.independent }));
+    if (row.resolved) details.push(t("identityGroups.resolved", { total: row.resolved }));
+    if (row.restrictedCount) details.push(t("identityGroups.restrictedCount", { total: row.restrictedCount }));
+    return { id: row.groupId, name: row.name, details };
+  }).filter(row => row.details.length);
   return <>
-    <dl className="igTotals">{totals.map(key => <div key={key}>
-      <dt>{t("identityGroups." + key)}</dt><dd>{impact[key]}</dd>
-    </div>)}</dl>
-    <div className="igTable"><table>
-      <thead><tr><th scope="col">{t("identityGroups.group")}</th>
-        {changes.map(key => <th key={key} scope="col">{t("identityGroups." + key)}</th>)}
-      </tr></thead>
-      <tbody>{impact.groups.map(row => {
-        const restricted = catalog.groups.find(group => group.id === row.groupId)?.restrictedCount;
-        return <tr key={row.groupId}>
-          <th scope="row">{groupName(catalog, row.groupId)}
-            {Boolean(restricted) && <small>{t("identityGroups.restricted", { total: restricted })}</small>}
-          </th>
-          {changes.map(key => <td key={key}>{row[key] ?? t("identityGroups.unknown")}</td>)}
-        </tr>;
-      })}</tbody>
-      <tfoot><tr><th scope="row">{t("identityGroups.total")}</th>
-        {changes.map(key => <td key={key}>{impact[key] ?? t("identityGroups.unknown")}</td>)}
-      </tr></tfoot>
-    </table></div>
-    {impact.added + impact.retained + impact.removed > impact.assignments && <p>{t("identityGroups.reassigned")}</p>}
-    {impact.pending === null && <p>{t("identityGroups.limited")}</p>}
+    {!effectiveMembersChanged && <div className="igNoChange">{t("identityGroups.noChange")}</div>}
+    {!!changes.length && <dl className="igDeltas">{changes.map(row => {
+      const { lost, gained } = row.effective;
+      return <div key={row.groupId}>
+        <dt>{row.name}</dt>
+        <dd>
+          {!!lost && <span className="igLoss">{t("identityGroups.lost", { total: lost })}</span>}
+          {!!gained && <span className="igGain">{t(row.resolved === gained ? "identityGroups.restored" : "identityGroups.gained", { total: gained })}</span>}
+          {!!row.conflicts && <span className="igLoss">{t("identityGroups.conflicts", { total: row.conflicts })}</span>}
+          {row.pending !== 0 && <span>{row.pending === null ? t("identityGroups.pendingUnknown")
+            : t("identityGroups.pending", { total: row.pending })}</span>}
+        </dd>
+      </div>;
+    })}</dl>}
+    <details className="igImpact">
+      <summary><ChevronRight aria-hidden="true" />{t("identityGroups.details")}</summary>
+      <div>
+        {distribution
+          ? t(intent === "revoke" ? "identityGroups.revokedTotals" : "identityGroups.assignmentTotals",
+            { assignments: impact.assignments, members: effectiveMembersChanged })
+          : t("identityGroups.membersChanged", { members: effectiveMembersChanged })}
+        {intent === "activate" && pending !== null && (groups.length > 1 || !pending) &&
+          <p>{t("identityGroups.pending", { total: pending })}</p>}
+        {!!distribution?.reissued && <p>{t("identityGroups.reassigned", { total: distribution.reissued })}</p>}
+        <dl>
+          {reasons.map(({ id, name, details }) => <div key={id}>
+            <dt>{name}</dt><dd>{details.join(t("identityGroups.separator"))}</dd>
+          </div>)}
+          {unpublished.map(({ id, name }) => <div key={id}>
+            <dt>{name}</dt><dd>{t("identityGroups.unpublished")}</dd>
+          </div>)}
+        </dl>
+      </div>
+    </details>
   </>;
 }
 
@@ -58,8 +88,8 @@ export function ActionDialog({ context, catalog, action, name, onClose, onDone, 
   const revision = catalog.revision;
   const option = intent === "delete" ? { removeAssignments } : {};
   const preview = usePreview(context, { ...action, ...option, revision });
-  const item = intent === "activate" ? catalog.rules.find(r => r.ruleId === action.ruleId) : undefined;
-  const detail = useRequest(item?.version && item.hasChanges ? base(context.workspaceId) + "/rules/" + item.ruleId : null,
+  const item = "ruleId" in action ? catalog.rules.find(r => r.ruleId === action.ruleId) : undefined;
+  const detail = useRequest(intent === "activate" && item?.version && item.hasChanges ? base(context.workspaceId) + "/rules/" + item.ruleId : null,
     detailSchema, context.onLostAccess);
   const exclusions = detail.data?.item.rule.excludedUserIds.length || detail.data?.published?.excludedUserIds.length;
   const members = useRequest(exclusions ? "/api/workspaces/" + encodeURIComponent(context.workspaceId) + "/members" : null,
@@ -67,18 +97,21 @@ export function ActionDialog({ context, catalog, action, name, onClose, onDone, 
   const write = useWrite(context);
   const stale = detail.data && (detail.data.revision !== revision || detail.data.item.ruleId !== item?.ruleId);
   const error = write.error ?? preview.error ?? detail.error ?? members.error ?? (stale ? { message: t("identityGroups.changed"), stale: true } : undefined);
-  const otherGroups = preview.data?.affectedGroupIds.filter(id =>
-    !preview.data?.impact?.groups.some(group => group.groupId === id)) ?? [];
+  const impact = preview.data?.impact;
+  const unpublished = intent === "revoke" && item?.hasChanges && impact
+    ? item.rule.targets.filter(target => !impact.groups.some(row => row.groupId === target.groupId))
+      .map(({ groupId }) => ({ id: groupId, name: groupName(catalog, groupId) })) : [];
   const confirmation = preview.data?.confirmation;
-  const ready = confirmation && preview.data?.impact && !preview.data.conflicts.length && !detail.loading && !detail.error &&
+  const ready = confirmation && impact && preview.data?.conflicts.length === 0 && !detail.loading && !detail.error &&
     !members.loading && !members.error && !error?.stale;
   async function apply() {
     if (!ready || write.busy) return;
     const common = { revision, confirmation };
+    const expected = { intent, impact };
     const result = action.intent === "changeExclusiveSet"
       ? await write.submit("/groups/" + encodeURIComponent(action.groupId) + "/exclusive-set", "PUT",
-        { ...common, exclusiveSet: action.exclusiveSet }, null)
-      : await write.submit("/rules/" + action.ruleId + "/" + action.intent, "POST", { ...common, ...option }, action.ruleId);
+        { ...common, exclusiveSet: action.exclusiveSet }, null, expected)
+      : await write.submit("/rules/" + action.ruleId + "/" + action.intent, "POST", { ...common, ...option }, action.ruleId, expected);
     if (result) onDone();
   }
   function retry() {
@@ -87,10 +120,12 @@ export function ActionDialog({ context, catalog, action, name, onClose, onDone, 
     else if (members.error) members.reload();
     else preview.reload();
   }
-  const title = t("identityGroups." + intent);
-  return <WorkspaceDialog title={title} description={name} busy={write.busy} onClose={onClose} wide className="igDialog">
+  const revoke = intent === "revoke";
+  const title = revoke ? t("identityGroups.revokeTitle", { name }) : t("identityGroups." + intent);
+  return <WorkspaceDialog title={title} description={revoke ? undefined : name} busy={write.busy} onClose={onClose}
+    wide={Boolean(detail.data)} className="igDialog igActionDialog">
     <div className="ig igAction">
-      <p>{t("identityGroups." + intent + "Hint")}</p>
+      {(intent === "deactivate" || intent === "delete") && <p>{t("identityGroups." + intent + "Hint")}</p>}
       {intent === "delete" && <label className="igInline">
         <input type="checkbox" checked={removeAssignments} disabled={write.busy}
           onChange={event => { setRemove(event.target.checked); write.clearError(); }} />
@@ -98,24 +133,19 @@ export function ActionDialog({ context, catalog, action, name, onClose, onDone, 
       </label>}
       {intent === "changeExclusiveSet" && <strong>
         {catalog.groups.find(g => g.id === action.groupId)?.exclusiveSet || t("identityGroups.none")}
-        {" → "}{action.exclusiveSet || t("identityGroups.none")}
+        <ChevronRight aria-hidden="true" />{action.exclusiveSet || t("identityGroups.none")}
       </strong>}
       {detail.data && !stale && <RuleComparison catalog={catalog} previous={detail.data.published}
         rule={detail.data.item.rule} members={members.data?.members} />}
       <div aria-live="polite">
         {(preview.loading || detail.loading || members.loading) && <p>{t("identityGroups.checking")}</p>}
         <Conflicts catalog={catalog} preview={preview.data} />
-        {preview.data?.impact && !error?.stale && <>
-          <Impact catalog={catalog} impact={preview.data.impact} />
-          {!!otherGroups.length && <p>{t("identityGroups.otherGroups", {
-            groups: otherGroups.map(id => groupName(catalog, id)).join(", "),
-          })}</p>}
-        </>}
+        {impact && !error?.stale && <Impact impact={impact} intent={intent} unpublished={unpublished} />}
       </div>
       <ErrorNotice error={error} retry={write.error && !write.error.stale ? undefined : retry} />
     </div>
     <footer>
-      <button type="button" disabled={write.busy} onClick={onClose}>{t("agentRunRow.cancel")}</button>
+      <button type="button" autoFocus disabled={write.busy} onClick={onClose}>{t("agentRunRow.cancel")}</button>
       <button type="button" className={intent === "revoke" || intent === "delete" ? "isPermanentDelete" : "isPrimary"}
         disabled={!ready || write.busy} onClick={() => void apply()}>{write.busy ? t("confirmDialog.confirming") : t("confirmDialog.confirm")}</button>
     </footer>

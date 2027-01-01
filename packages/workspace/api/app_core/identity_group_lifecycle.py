@@ -4,7 +4,7 @@ from time import monotonic
 from typing import Annotated, Literal
 from uuid import uuid4
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q
 from django.utils import timezone
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -337,8 +337,17 @@ def _plan(change, *, locked_providers=None):
     return project_impact(change, scope, keep, own, lock=locked_providers is not None), old, keep
 
 
-def preview_change(change):
-    return _plan(change)[0]
+def preview_change(change, *, validate=None):
+    # Start the snapshot after CEL validation. A caller with an existing
+    # transaction owns its isolation level (e.g. a locked management action).
+    outermost = connection.get_autocommit()
+    with transaction.atomic():
+        if outermost and connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        if validate:
+            validate()
+        return _plan(change)[0]
 
 
 def release_targets(group_ids):
@@ -407,6 +416,7 @@ def _publish(rule, data, actor, old, keep, request_id):
 
 
 def _revoke(rule, actor, request_id):
+    _expire(rule, actor.pk, request_id)
     revoke_rule_matches(list(rule.rules.values_list("pk", flat=True)), actor.pk, request_id=request_id)
     rule.revoked_at = timezone.now()
 
@@ -478,7 +488,11 @@ def _apply(change, *, check=None, request_id=None, expected=None):
         check(preview)
     if preview.conflicts:
         raise _conflict()
-    return _commit(change, old, keep, request_id or uuid4()), preview
+    started = timezone.now()
+    result = _commit(change, old, keep, request_id or uuid4())
+    if preview.expected is not None:
+        preview.expected.verify(change, started)
+    return result, preview
 
 
 def apply_change(change, *, check, request_id=None):

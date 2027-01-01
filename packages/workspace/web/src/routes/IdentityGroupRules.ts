@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { memberLabel } from "../memberLabel";
+import { HistoricalImpact as historicalImpact, RuleImpact as ruleImpact } from "./IdentityGroupImpact.generated";
 
 export const exclusionLimit = 100;
 
@@ -74,10 +75,43 @@ export const memberSchema = z.strictObject({ members: z.array(z.strictObject({
   role: z.enum(["owner", "admin", "member"]), createdAt: text, identityGroupsPaused: z.boolean().nullish(),
 })).transform(members => withRuleLabels(members)) });
 export const contributorSchema = z.strictObject({ ruleIds: z.array(id) });
-const changes = z.strictObject({ added: count, retained: count, removed: count, pending: count.nullable() });
-const impact = changes.extend({
-  members: count, assignments: count, conflicts: count, resolved: count, independent: count,
-  groups: z.array(changes.extend({ groupId: text })),
+const impact = ruleImpact.refine(value => {
+  const { groups, distribution, members, assignments } = value;
+  if (new Set(groups.map(row => row.groupId)).size !== groups.length) return false;
+  if (members > assignments || (members === 0) !== (assignments === 0)) return false;
+  if (distribution === null && (assignments || groups.filter(row => row.relation === "direct").length !== 1)) return false;
+  if (groups.length && !groups.some(row => row.relation === "direct")) return false;
+
+  const totals = { added: 0, retained: 0, removed: 0, reissued: 0 };
+  for (const row of groups) {
+    const { effective, distribution: d } = row;
+    if (!row.name.trim() || row.resolved > effective.gained || row.independent > effective.unchanged) return false;
+    if (row.relation === "related" || !distribution) {
+      if (d || row.independent || row.pending !== 0) return false;
+      continue;
+    }
+    if (!d || d.reissued > d.added || d.reissued + row.independent > d.removed) return false;
+    if (d.added + d.retained + d.removed - d.reissued > members) return false;
+    for (const key of ["added", "retained", "removed", "reissued"] as const) totals[key] += d[key];
+  }
+  if (distribution && (distribution.added !== totals.added || distribution.retained !== totals.retained
+    || distribution.removed !== totals.removed || distribution.reissued !== totals.reissued)) return false;
+  if (totals.added + totals.retained + totals.removed - totals.reissued !== assignments) return false;
+
+  // Cross-group member totals are deduplicated by the API. Only their bounds can be checked here.
+  function withinGroups(total: number | null, counts: (number | null)[]) {
+    if (total === null) return counts.includes(null);
+    let upper = 0;
+    for (const count of counts) {
+      if (count === null || count > total) return false;
+      upper += count;
+    }
+    return total <= upper;
+  }
+  return withinGroups(value.effectiveMembersChanged, groups.map(row => row.effective.lost + row.effective.gained))
+    && value.resolved <= value.effectiveMembersChanged && value.independent <= members
+    && (["conflicts", "resolved", "independent", "pending"] as const)
+      .every(key => withinGroups(value[key], groups.map(row => row[key])));
 });
 const test = z.strictObject({
   matched: z.boolean().nullable(),
@@ -92,8 +126,21 @@ export const previewSchema = z.strictObject({
       "exclusive_set", "duplicate_rule", "target_limit", "duplicate_name"]),
   })),
   test: test.nullable(), impact: impact.nullable(), confirmation: text.nullable(),
+}).refine(({ affectedGroupIds, impact }) => {
+  if (!impact) return true;
+  const ids = new Set(affectedGroupIds);
+  return ids.size === affectedGroupIds.length && ids.size === impact.groups.length
+    && impact.groups.every(row => ids.has(row.groupId));
 });
-export const receiptSchema = z.strictObject({ revision, ruleId: id.nullable(), impact: impact.nullable() });
+
+export const receiptSchema = z.union([
+  z.strictObject({ revision, ruleId: id.nullable(), impact: impact.nullable() }),
+  z.strictObject({
+    kind: z.literal("historical"), revision, ruleId: id.nullable(), requestId: id,
+    action: z.enum(["create", "update", "activate", "deactivate", "revoke", "delete", "changeExclusiveSet"]),
+    historicalImpact: historicalImpact.nullable(),
+  }),
+]);
 
 export type Catalog = z.infer<typeof catalogSchema>;
 export type Provider = z.infer<typeof source>;

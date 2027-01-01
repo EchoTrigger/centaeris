@@ -16,8 +16,8 @@ from app_core.workspace_access import WORKSPACE_ADMIN_ROLES, locked_workspace_me
 from .identity_group_catalog import candidate_draft, catalog, editor_revision, revision as _revision
 from .identity_group_observation import observe
 from .identity_group_schema import (
-    ChangeExclusiveSet, ContributingRules, DeleteRule, GroupOption, PreviewRequest, RuleAction, RuleDetails,
-    RuleEditor, RuleFieldError, RulePreview, RuleResult, SaveRule,
+    ChangeExclusiveSet, ContributingRules, DeleteRule, GroupOption, HistoricalRuleResult, PreviewRequest,
+    RuleAction, RuleDetails, RuleEditor, RuleFieldError, RulePreview, RuleResult, SaveRule,
 )
 from .response_schema import COMMON_ERROR_RESPONSES
 from .schema import ErrorResponse, StrictSchema
@@ -28,7 +28,8 @@ router = Router(tags=["workspace-members"], by_alias=True)
 RULES = "/workspaces/{workspace_id}/identity-groups"
 RULE = RULES + "/rules/{rule_id}"
 AUDIENCE = "/workspaces/{workspace_id}/sources/{source_id}/audience"
-CONFIRMATION_SALT = "workspace.identity-groups.confirmation.v1"
+CONFIRMATION_SALT = "workspace.identity-groups.confirmation.v2"
+WRITE_RESULT = RuleResult | HistoricalRuleResult
 RULE_ERRORS = COMMON_ERROR_RESPONSES | {400: RuleFieldError | ErrorResponse}
 
 
@@ -135,7 +136,7 @@ def preview_identity_groups(request, workspace_id: str, payload: Body[PreviewReq
     try:
         change = _prepare(request.user, workspace_id, payload.intent, payload,
                           getattr(payload, "rule_id", None), getattr(payload, "group_id", None))
-        preview = preview_change(change)
+        preview = preview_change(change, validate=lambda: _validate_revision(workspace_id, payload.revision))
         test = observe(change, payload) if payload.intent == "test" and not preview.conflicts else None
         token = None
         if payload.intent not in ("save", "test") and not preview.conflicts:
@@ -160,9 +161,11 @@ def _apply(operation, change, payload):
 
     with transaction.atomic():
         rule_id, preview = apply_change(change, check=check, request_id=UUID(payload.request_id))
-        return operation.record({
-            "revision": editor_revision(change.workspace_id), "ruleId": rule_id, "impact": preview.impact,
-        })
+        revision = editor_revision(change.workspace_id)
+        if change.intent != "save":
+            # The confirmation may have expired while the mutation was in progress.
+            _check_confirmation(change, payload, preview)
+        return operation.record({"revision": revision, "ruleId": rule_id, "impact": preview.impact})
 
 
 def _write(request, workspace_id, payload, intent, *, rule_id=None, group_id=None):
@@ -185,37 +188,37 @@ def _write(request, workspace_id, payload, intent, *, rule_id=None, group_id=Non
         return _failure(error)
 
 
-@router.post(RULES + "/rules", auth=session_auth, response={201: RuleResult} | RULE_ERRORS)
+@router.post(RULES + "/rules", auth=session_auth, response={201: WRITE_RESULT} | RULE_ERRORS)
 def create_identity_group_rule(request, workspace_id: str, payload: SaveRule):
     return _write(request, workspace_id, payload, "save")
 
 
-@router.put(RULE, auth=session_auth, response={200: RuleResult} | RULE_ERRORS)
+@router.put(RULE, auth=session_auth, response={200: WRITE_RESULT} | RULE_ERRORS)
 def update_identity_group_rule(request, workspace_id: str, rule_id: str, payload: SaveRule):
     return _write(request, workspace_id, payload, "save", rule_id=rule_id)
 
 
-@router.post(RULE + "/activate", auth=session_auth, response={200: RuleResult} | RULE_ERRORS)
+@router.post(RULE + "/activate", auth=session_auth, response={200: WRITE_RESULT} | RULE_ERRORS)
 def activate_identity_group_rule(request, workspace_id: str, rule_id: str, payload: RuleAction):
     return _write(request, workspace_id, payload, "activate", rule_id=rule_id)
 
 
-@router.post(RULE + "/deactivate", auth=session_auth, response={200: RuleResult} | RULE_ERRORS)
+@router.post(RULE + "/deactivate", auth=session_auth, response={200: WRITE_RESULT} | RULE_ERRORS)
 def deactivate_identity_group_rule(request, workspace_id: str, rule_id: str, payload: RuleAction):
     return _write(request, workspace_id, payload, "deactivate", rule_id=rule_id)
 
 
-@router.post(RULE + "/revoke", auth=session_auth, response={200: RuleResult} | RULE_ERRORS)
+@router.post(RULE + "/revoke", auth=session_auth, response={200: WRITE_RESULT} | RULE_ERRORS)
 def revoke_identity_group_rule(request, workspace_id: str, rule_id: str, payload: RuleAction):
     return _write(request, workspace_id, payload, "revoke", rule_id=rule_id)
 
 
-@router.post(RULE + "/delete", auth=session_auth, response={200: RuleResult} | RULE_ERRORS)
+@router.post(RULE + "/delete", auth=session_auth, response={200: WRITE_RESULT} | RULE_ERRORS)
 def delete_identity_group_rule(request, workspace_id: str, rule_id: str, payload: DeleteRule):
     return _write(request, workspace_id, payload, "delete", rule_id=rule_id)
 
 
-@router.put(RULES + "/groups/{group_id}/exclusive-set", auth=session_auth, response={200: RuleResult} | RULE_ERRORS)
+@router.put(RULES + "/groups/{group_id}/exclusive-set", auth=session_auth, response={200: WRITE_RESULT} | RULE_ERRORS)
 def change_identity_group_exclusive_set(request, workspace_id: str, group_id: str, payload: ChangeExclusiveSet):
     return _write(request, workspace_id, payload, "changeExclusiveSet", group_id=group_id)
 

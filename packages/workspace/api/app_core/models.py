@@ -3146,6 +3146,7 @@ class IdentityGroupRuleReceipt(models.Model):
     request_id = models.UUIDField()
     action = models.CharField(max_length=32)
     request_digest = models.CharField(max_length=64)
+    result_version = models.PositiveSmallIntegerField(default=2)
     rule_id = models.UUIDField(null=True)
     revision = models.CharField(max_length=64)
     impact = models.JSONField(null=True)
@@ -3154,6 +3155,9 @@ class IdentityGroupRuleReceipt(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["workspace", "actor", "request_id"], name="identity_rule_request"),
+            models.CheckConstraint(
+                condition=models.Q(result_version__in=[1, 2]), name="identity_rule_result_version",
+            ),
         ]
 
 

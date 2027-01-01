@@ -36,8 +36,9 @@ def directory_members():
     )
 
 
-def eligible_group_matches(workspace_id):
+def eligible_group_matches(workspace_id, *, at=None):
     """Verified contributions before resolving conflicting targets."""
+    at = Now() if at is None else at
     # Deployment providers can disappear without a database write. Database changes
     # additionally invalidate the generation in the same query that grants access.
     sources = [
@@ -71,22 +72,22 @@ def eligible_group_matches(workspace_id):
         provider__identityproviderrevision__pk=OuterRef("source_revision"),
     )
     return IdentityGroupMatch.objects.filter(
-        valid_until__gt=Now(), source_revision=F("verification__revision_id"),
+        valid_until__gt=at, source_revision=F("verification__revision_id"),
         access_revision=F("verification__access_revision"),
         verification__membership__workspace_id=workspace_id,
         verification__membership__suspended_at__isnull=True,
         verification__membership__user_id=F("verification__identity__user_id"),
         verification__identity__provider_id=Subquery(owner.values("provider_id")),
         verification__revision_id__in=[source.revision for source in sources],
-        verification__expires_at__gt=Now(),
+        verification__expires_at__gt=at,
     ).filter(~Exists(paused), ~Exists(excluded)).filter(
         Q(rule__directory_group_id=None, verification__revision_id__in=profiles)
         | (Q(verification__directory_verified=True) & Exists(directory))
     )
 
 
-def active_group_matches(workspace_id, *, issued_at=None):
-    eligible = eligible_group_matches(workspace_id)
+def active_group_matches(workspace_id, *, issued_at=None, at=None):
+    eligible = eligible_group_matches(workspace_id, at=at)
     other = eligible.filter(
         verification__membership_id=OuterRef("verification__membership_id"),
         rule__target__exclusive_set=OuterRef("rule__target__exclusive_set"),
@@ -197,7 +198,7 @@ def revoke_rule_matches(rule_ids, actor_id, *, request_id=None):
     revoke_matches(IdentityGroupMatch.objects.filter(rule_id__in=rule_ids), actor_id, request_id=request_id)
 
 
-def verified_directory_edges(provider_id, user_ids=None):
+def verified_directory_edges(provider_id, user_ids=None, *, at=None):
     members = directory_members().filter(directorygroup__connection_id=provider_id)
     if user_ids is not None:
         members = members.filter(directoryuser_id__in=user_ids)
@@ -207,7 +208,7 @@ def verified_directory_edges(provider_id, user_ids=None):
         member=F(proof + "membership__user_id"), origin=F(proof + "membership__workspace_id"),
         revision=F(proof + "revision_id"), access=F(proof + "access_revision"),
     ).filter(
-        verified=True, expiry__gt=Now(), member=F("directoryuser__linked_user_id"),
+        verified=True, expiry__gt=Now() if at is None else at, member=F("directoryuser__linked_user_id"),
         directorygroup__connection__provider__enabled=True,
         directorygroup__connection__provider__active_revision=F("revision"),
         directorygroup__connection__provider__access_revision=F("access"),

@@ -27,13 +27,17 @@ class RuleRequest:
         ).first()
         if receipt is None:
             return None
-        if receipt.request_digest != self.digest:
+        if receipt.request_digest != self.digest or receipt.action != self.action:
             raise SsoRejected("identity_groups_conflict", 409)
-        return {
-            "revision": receipt.revision,
-            "ruleId": str(receipt.rule_id) if receipt.rule_id else None,
-            "impact": receipt.impact,
-        }
+        subject = {"revision": receipt.revision, "ruleId": str(receipt.rule_id) if receipt.rule_id else None}
+        if receipt.result_version == 1:
+            return {
+                **subject, "kind": "historical", "requestId": str(receipt.request_id),
+                "action": receipt.action, "historicalImpact": receipt.impact,
+            }
+        if receipt.result_version != 2:
+            raise SsoRejected("identity_groups_conflict", 409)
+        return {**subject, "impact": receipt.impact}
 
     def record(self, result):
         """Called under the workspace lock, in the same transaction as the mutation."""

@@ -131,11 +131,72 @@
 .igNotice, .igResult { padding: 12px; background: var(--surface-variant); border-radius: var(--control-radius); }
 .igNotice { margin-bottom: 15px; justify-content: space-between; }
 .themeConfirmDialog.igDialog { max-height: calc(100dvh - 36px); overflow: auto; overscroll-behavior: contain; }
-.igAction { padding-bottom: 16px; }
-.igAction .igInline { padding-top: 8px; }
-.igTotals { display: flex; flex-wrap: wrap; gap: 12px 22px; padding-block: 15px; }
-.igTotals dt { color: var(--process-text); font-size: 12px; }
-.igTotals dd { font-size: 18px; font-weight: 500; }
+.themeConfirmDialog.shWorkspaceDialog.igActionDialog {
+  display: flex;
+  flex-direction: column;
+  width: min(460px, 100%);
+  max-height: calc(100dvh - 36px);
+  border: 0;
+  padding: 20px 24px;
+  border-radius: 12px;
+}
+.themeConfirmDialog.shWorkspaceDialog.igActionDialog.isWide { width: min(720px, 100%); }
+.igActionDialog > header { flex: none; align-items: center; }
+.igActionDialog > header h2 { font-weight: 600; }
+.igActionDialog > header p { margin: 4px 0 0; overflow-wrap: anywhere; }
+.igActionDialog > footer { flex: none; gap: 10px; margin-top: 18px; }
+.igActionDialog > footer button { min-height: 36px; padding-inline: 14px; }
+.igActionDialog > footer button:first-child { border: 1px solid var(--outline-variant); }
+.igActionDialog > footer button:first-child:hover:enabled { background: var(--surface-variant); }
+.igActionDialog > footer button.isPermanentDelete {
+  background: hsl(var(--destructive));
+  color: hsl(var(--destructive-foreground));
+}
+.igActionDialog > footer button.isPermanentDelete:hover:enabled { background: color-mix(in srgb, hsl(var(--destructive)) 90%, black); }
+.igActionDialog > footer button:disabled { opacity: .5; }
+.igAction { min-height: 0; margin-top: 14px; overflow: auto; overscroll-behavior: contain; }
+.igAction > strong { display: flex; align-items: center; gap: 6px; }
+.igAction .igInline { padding-block: 8px; }
+.igAction p { margin: 0; }
+.igDeltas > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-block: 13px; }
+.igDeltas > div + div { border-top: 1px solid var(--outline-variant); }
+.igDeltas dt { font-size: 14px; }
+.igDeltas dd { display: grid; gap: 4px; flex: none; max-width: 65%; text-align: end; font-weight: 500; }
+.igLoss { color: var(--error); }
+.igGain { color: var(--success); }
+.igNoChange { padding-block: 10px; }
+.igImpact { border-top: 1px solid var(--outline-variant); padding-top: 6px; }
+.igImpact summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  padding-block: 8px;
+  list-style: none;
+  cursor: pointer;
+  color: var(--process-text);
+}
+.igActionDialog .igImpact summary:focus-visible { outline-offset: -1px; }
+.igImpact summary::-webkit-details-marker { display: none; }
+.igImpact[open] summary svg { transform: rotate(90deg); }
+.igImpact > div { margin-inline-start: 20px; padding-top: 4px; }
+.igImpact dl { display: grid; grid-template-columns: fit-content(40%) minmax(0,1fr); gap: 7px 16px; }
+.igImpact dl:not(:empty) { margin-top: 8px; }
+.igImpact dl > div { display: contents; }
+.igImpact dt { color: var(--process-text); }
+@media (prefers-reduced-motion: no-preference) {
+  .igImpact summary svg { transition: transform .15s ease; }
+}
+@container (max-width: 360px) {
+  .igImpact > div { margin-inline-start: 0; }
+}
+@media (max-width: 480px), (max-height: 440px) {
+  .themeConfirmDialog.shWorkspaceDialog.igActionDialog { padding: 14px 17px; }
+  .igActionDialog > footer { margin-top: 8px; }
+  .igAction { margin-top: 8px; }
+  .igDeltas > div { padding-block: 8px; }
+}
 .igManaged { padding-top: 10px; }
 .igManaged > .igStack { margin-top: 14px; }
 .igRoster {
