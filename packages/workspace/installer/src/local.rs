@@ -79,6 +79,16 @@ fn stage(image: &str, root: &Path) -> Result<String> {
             EXPORT,
         ])
         .map_err(|_| "cannot extract local tools from the chat worker image")?;
+        let bridge = scratch.join("tools/deps/usr");
+        let output = Command::new(bridge.join("bin/socat"))
+            .env_clear()
+            .env("LD_LIBRARY_PATH", bridge.join("lib/x86_64-linux-gnu"))
+            .arg("-V")
+            .output()?;
+        require(
+            output.status.success(),
+            "local socket bridge dependencies are missing",
+        )?;
         let environment = format!("WORKSPACE_LOCAL_ROOT={}/tools\n", target.display());
         host::publish(&scratch.join("runtime.env"), environment.as_bytes(), 0o644)?;
         if target.try_exists()? {

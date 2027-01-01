@@ -14,11 +14,12 @@ FROM python AS local-tools
 WORKDIR /build
 RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
     && apt-get -o Acquire::Retries=5 update \
-    && apt-get -o Acquire::Retries=5 download bubblewrap socat ripgrep libwrap0 \
+    && apt-get -o Acquire::Retries=5 download bubblewrap socat ripgrep libwrap0 libnsl2 \
     && mkdir -p /tools/deps/usr/lib \
     && for deb in *.deb; do dpkg-deb -x "$deb" /tools/deps; done \
     && if [ -d /tools/deps/lib ]; then cp -a /tools/deps/lib/. /tools/deps/usr/lib/; fi \
-    && test -f /tools/deps/usr/lib/x86_64-linux-gnu/libwrap.so.0
+    && test -f /tools/deps/usr/lib/x86_64-linux-gnu/libwrap.so.0 \
+    && test -f /tools/deps/usr/lib/x86_64-linux-gnu/libnsl.so.2
 COPY --from=uv /uv /bin/
 COPY pyproject.toml uv.lock .python-version ./
 COPY packages/workspace/api/pyproject.toml packages/workspace/api/pyproject.toml

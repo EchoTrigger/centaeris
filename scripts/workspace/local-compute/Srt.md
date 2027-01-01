@@ -14,7 +14,7 @@ runtime files, without user data or credentials.
 | Relative path | Required contents |
 | --- | --- |
 | `deps/usr/bin` | `bwrap`, `socat`, `rg` |
-| `deps/usr/lib/x86_64-linux-gnu` | Runtime libraries for these tools, including libwrap |
+| `deps/usr/lib/x86_64-linux-gnu` | Runtime libraries for these tools, including libwrap and libnsl |
 | `python/bin/python3` and `python/bin/python` | The same CPython interpreter |
 | `python/lib` | Matching shared library, standard library and application packages |
 
@@ -87,7 +87,7 @@ export WORKSPACE_LOCAL_ROOT="$root"
 mkdir -p "$root"/{deps,python/{bin,lib}}
 (
   cd "$root"
-  apt-get download bubblewrap socat ripgrep libwrap0
+  apt-get download bubblewrap socat ripgrep libwrap0 libnsl2
   for package in ./*.deb; do dpkg-deb -x "$package" deps; done
   id=$(docker create --runtime=runsc --network=none --read-only --user 1000:1000 --pull=never "$image" /bin/true)
   trap 'docker rm "$id"' EXIT
