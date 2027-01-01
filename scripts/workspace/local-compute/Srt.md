@@ -31,8 +31,9 @@ Run. The first authorized local action starts the guest. Closing the session
 discards its processes and scratch files.
 
 A later Run can open a published file from the same user's conversation.
-Workspace offers up to eight recent files, grouped by reply. A new attachment
-takes priority. For an older version outside the list, attach that file again.
+Workspace offers up to eight recent files and keeps files from the same turn
+together. A failed or cancelled reply does not undo an earlier publication.
+A new attachment takes priority. To use a version outside the list, attach it again.
 Workspace checks access and the publication receipt, then verifies the bytes
 of the selected version before sending them to the new guest. Editing a file
 publishes a new version and leaves the earlier download intact.

@@ -16,7 +16,7 @@ from .chat_inputs import admitted_attachment, consumed_supplements
 from .deferred_input import DeferredInputBindingError, resolved_input_storage
 from .models import ArtifactPublication, SessionEvent
 from .note_content import content_source
-from .session_event import verified_published_artifact
+from .session_event import TERMINAL_STATES, verified_published_artifact
 from .supplement_inputs import verified_copy
 from .workspace_access import active_workspace_memberships
 from .workspace_run_lease import guard_workspace_run
@@ -25,21 +25,25 @@ from .workspace_run_lease import guard_workspace_run
 MAX_LOCAL_FILE_BYTES = 2 * 1024 * 1024
 
 
-def _output_events(run):
+def _output_events(run, event_ids):
     membership = active_workspace_memberships(run.user_id).filter(
         Q(revoked_at__isnull=True) | Q(revoked_at__lt=OuterRef("agent_run__createdAt")),
         pk=run.membership_ref, workspace_id=run.workspace_id,
     )
-    return SessionEvent.objects.filter(
+    events = SessionEvent.objects.filter(
         Exists(membership), agent_run__membership_ref=run.membership_ref,
         workspace_id=run.workspace_id, session_id=run.session_id, session_level=False,
         agent_run__workspace_id=run.workspace_id, agent_run__session_id=run.session_id,
-        agent_run__user_id=run.user_id, agent_run__status="completed",
+        agent_run__user_id=run.user_id, agent_run__status__in=TERMINAL_STATES.values(),
         agent_run__authorization__isnull=False, payload__type="artifact_published",
     ).select_related("agent_run__authorization").only(
-        "payload", "sequence", "agent_run__user_id", "agent_run__workspace_id",
+        "payload", "agent_run__user_id", "agent_run__workspace_id",
         "agent_run__session_id", "agent_run__authorization__digest",
+    ).in_bulk(event_ids)
+    receipts = ArtifactPublication.objects.select_related("artifact").in_bulk(
+        event.payload["payload"]["publicationId"] for event in events.values()
     )
+    return events, receipts
 
 
 def _verified_output(event, receipt):
@@ -55,26 +59,15 @@ def prior_outputs(run, recent_files):
     if len(recent_files) == recent_files.maxlen:
         oldest_turn = recent_files[0][1]
         recent_files = [entry for entry in recent_files if entry[1] != oldest_turn]
-    files = {}
-    events = _output_events(run).filter(
-        agent_run_id__in={run_id for run_id, _, _ in recent_files},
-        payload__payload__artifactRef__in=[ref for _, _, ref in recent_files],
-    ).order_by("sequence")
-    for event in events:
-        files.setdefault((event.agent_run_id, event.payload["payload"]["artifactRef"]), event)
-    receipts = ArtifactPublication.objects.select_related("artifact").in_bulk(
-        event.payload["payload"]["publicationId"] for event in files.values()
-    )
+    events, receipts = _output_events(run, (event_id for event_id, _ in recent_files))
     outputs = []
-    for run_id, turn, ref in reversed(recent_files):
+    for event_id, turn in reversed(recent_files):
         try:
-            event = files[run_id, ref]
+            event = events[event_id]
             data = event.payload["payload"]
-            if turn <= event.sequence:
-                raise ValueError("unavailable_output")
             artifact = _verified_output(event, receipts[data["publicationId"]])
         except (KeyError, ValueError):
-            # A partial reply could turn an ambiguous choice into a silent default.
+            # A partial group could turn an ambiguous choice into a silent default.
             return [item for item in outputs if item["turn"] != turn]
         outputs.append({"inputRef": data["artifactRef"], "filename": artifact.displayName, "turn": turn,
                         "eventId": event.pk, "sha256": artifact.sha256, "generation": artifact.contentGeneration})
@@ -91,10 +84,7 @@ def previous_artifact(run, ref, outputs, *, before_sequence=None):
 
 def checked_artifacts(run, outputs):
     # A new attachment changes selection, not authority over already staged files.
-    events = _output_events(run).in_bulk(item["eventId"] for item in outputs)
-    receipts = ArtifactPublication.objects.select_related("artifact").in_bulk(
-        event.payload["payload"]["publicationId"] for event in events.values()
-    )
+    events, receipts = _output_events(run, (item["eventId"] for item in outputs))
     artifacts = {}
     for item in outputs:
         try:

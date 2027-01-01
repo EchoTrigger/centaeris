@@ -263,7 +263,7 @@ class ChatDispatch:
             # and per-request transport headers belong to main replay alone.
             self.compaction = ChatCompaction(replace(route, headers={}).digest(self.materials),
                                              self.materials.history_after)
-            # One extra reference detects a reply split at the eight-file boundary.
+            # One extra reference detects a file group split at the eight-file boundary.
             discover = tools and first is None
             recent = deque(maxlen=9) if discover and not run.authorization.payload["messageAssetRefs"] else None
             messages = begin_chat_locked(run, history_after=self.materials.history_after,

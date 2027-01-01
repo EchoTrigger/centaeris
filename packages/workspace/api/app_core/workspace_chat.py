@@ -4,7 +4,7 @@ from operator import attrgetter
 import re
 
 from django.db import connection, transaction
-from django.db.models import Case, F, Max, When
+from django.db.models import Case, F, Max, Q, When
 from django.utils import timezone
 
 from .material_receipts import CITABLE_TOOLS
@@ -187,25 +187,34 @@ def begin_chat_locked(run, *, history_after=0, turn_ends=None, recent_files=None
     if not sealed_chat_history(run.session_id):
         raise ValueError("chat_history_unsupported")
     messages = []
-    events = history.filter(
-        sequence__gt=history_after, agent_run__status="completed", payload__type__in=MESSAGE_FIELDS,
-    ).order_by("sequence").values_list("agent_run_id", "sequence", "payload")
-    # A Run can have several answers separated by accepted supplements.
-    # Only its last message seals a prefix that can be summarized.
-    for run_id, turn in groupby(events, key=lambda row: row[0]):
+    selected = Q(agent_run__status="completed", payload__type__in=MESSAGE_FIELDS)
+    if recent_files is not None:
+        # Publication can succeed even when the final model response fails or is cancelled.
+        selected |= Q(agent_run__status__in=TERMINAL_STATES.values(), session_level=False,
+                      payload__type__in=("artifact_published", "workspace_continue"))
+    events = history.filter(selected, sequence__gt=history_after).order_by("sequence").values_list(
+        "agent_run_id", "sequence", "pk", "payload",
+    )
+    for _, turn in groupby(events, key=lambda row: row[0]):
         delivered = set()
-        for _, sequence, event in turn:
+        group_start = message_end = None
+        for _, sequence, event_id, event in turn:
             kind = event["type"]
-            if recent_files is not None and kind == "assistant_message" and event["payload"]["status"] == "done":
-                # Supplements repeat prior references. Keep the first reply that delivered each file.
-                for ref in event["payload"].get("artifactRefs") or ():
-                    if ref not in delivered:
-                        delivered.add(ref)
-                        recent_files.append((run_id, sequence, ref))
+            if kind == "workspace_continue":
+                group_start = None
+                continue
+            if kind == "artifact_published":
+                ref = event["payload"]["artifactRef"]
+                if ref not in delivered:
+                    delivered.add(ref)
+                    group_start = group_start or sequence
+                    recent_files.append((event_id, group_start))
+                continue
             role = "assistant" if kind == "assistant_message" else "user"
             messages.append({"role": role, "content": event["payload"][MESSAGE_FIELDS[kind]]})
-        if turn_ends is not None:
-            turn_ends[len(messages)] = sequence
+            message_end = sequence
+        if turn_ends is not None and message_end is not None:
+            turn_ends[len(messages)] = message_end
     if run.startedAt is None:
         _start(run)
     return [*messages, {"role": "user", "content": run.prompt}]

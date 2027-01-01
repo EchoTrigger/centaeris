@@ -483,11 +483,15 @@ A chat, a material search or a download can complete without a guest.
 a private memory-backed workspace and the admitted CPU, memory and process
 limits. The workspace is capped by the smaller storage and workspace limit.
 The chat worker runs commands serially within a Run. It releases the guest
-when the Run ends. Only published files survive. To continue in a new
-Run, attach the saved version.
+when the Run ends. Only published files survive.
 
-A command can stage one authorized personal attachment as `input` plus
-its extension and publish one named output from the workspace root.
+A later Run in the same conversation can reopen up to eight recent files
+after Workspace verifies access and the publication receipt. A file stays
+available if the reply fails or the user cancels after publication. A new
+attachment takes priority. Attach an older version if it falls outside the list.
+
+A command can stage one authorized attachment or published file as `input`
+plus its extension and publish one named output from the workspace root.
 The Worker pipe accepts up to 2 MiB each way for these files. Direct
 attachment delivery through `publish_artifact` keeps its existing limits.
 
