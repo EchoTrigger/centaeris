@@ -4,7 +4,7 @@ import { useId } from "react";
 import { X } from "lucide-react";
 import { useModalDialog } from "./useModalDialog";
 
-export function WorkspaceDialog({ title, description, children, error = "", busy = false, wide = false, className = "", onClose }) {
+export function WorkspaceDialog({ title, description = "", children, error = "", busy = false, wide = false, className = "", onClose }) {
   const { t } = useTranslation();
   const titleId = useId();
   const dialogRef = useModalDialog({ busy, onClose });
