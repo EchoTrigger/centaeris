@@ -170,6 +170,8 @@ If interrupted, keep the original release stopped. Rerun `./centaeris upgrade` i
 
 升级中断时保持原服务停用，在同一新目录重试 `./centaeris upgrade`。继续未完成的升级前，安装器会核验已有恢复点。早期版本未记录本地工具选项，升级时默认使用基础部署。若原先为手工部署，排空对话 Worker，停止并禁用本地计算 socket，将两个旧 systemd 单元文件移出单元目录并妥善保存后再升级。升级后停服保留卷，在新目录执行 `./centaeris init --local` 启用托管的本地工具，再用两个 Compose 文件启动。
 
+If enabling local tools is interrupted, keep traffic blocked. Repeat `./centaeris init --local` or restore the previous recovery point. 启用本地计算中断时保持停流，重复执行 `./centaeris init --local` 或恢复之前的备份。
+
 ### Legacy upgrade · 旧版宿主服务升级
 
 1. Block new requests and wait for current work to finish. In the original directory, check for standby containers. An idle deployment can still have one. 暂停新请求并等待在途任务完成。在旧目录检查待机容器，即使所有任务已结束也可能仍有预热实例。

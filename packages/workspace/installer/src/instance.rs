@@ -307,6 +307,9 @@ fn configuration(info: &Value, upgrade: bool, local: bool) -> Result<Configurati
     let record = Path::new(RECORD);
     if !record.try_exists()? {
         fresh(&env)?;
+        if local {
+            crate::local::check_manual_installation()?;
+        }
         host::mkdir(Path::new(STATE), 0o700)?;
         let secrets = generate(&fs::read_to_string(".env.example")?)?;
         let data = serde_json::json!({"package":package,"env":secrets, "local":local});
@@ -512,6 +515,12 @@ pub fn prepare(info: &Value, upgrade: bool, local: bool) -> Result<bool> {
     if upgrade {
         upgrade::check_postgres_version()?;
     }
+    if matches!(transition, Transition::EnableLocal) {
+        crate::local::check_manual_installation()?;
+        let mut saved: Value = serde_json::from_slice(&fs::read(RECORD)?)?;
+        saved["local"] = true.into();
+        recovery::write_record(RECORD, &serde_json::to_vec(&saved)?)?;
+    }
     if local {
         crate::local::install()?;
     }
@@ -568,11 +577,6 @@ pub fn prepare(info: &Value, upgrade: bool, local: bool) -> Result<bool> {
         "invalid document processor registration receipt",
     )?;
     println!("PASS document processor specification {digest}");
-    if matches!(transition, Transition::EnableLocal) {
-        let mut saved: Value = serde_json::from_slice(&fs::read(RECORD)?)?;
-        saved["local"] = true.into();
-        recovery::write_record(RECORD, &serde_json::to_vec(&saved)?)?;
-    }
     if upgrade {
         // Keep the old installation record authoritative until all probes succeed.
         fs::rename(PENDING, RECORD)?;
