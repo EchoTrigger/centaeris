@@ -1,0 +1,17 @@
+CEL checked expression descriptors
+==================================
+
+Copyright 2023 Google LLC. Apache-2.0. See LICENSE.
+
+Source: https://github.com/cel-expr/cel-spec/tree/v0.25.1/proto/cel/expr
+
+checked.json contains the FileDescriptorSet for syntax.proto and checked.proto,
+in their original dependency order, encoded as Protobuf JSON. No schema fields
+have been changed. Standard Google types come from the installed protobuf
+package. The runtime reads the checked tree supplied by cel-expr-python.
+
+To reproduce, run from the root of a cel-spec v0.25.1 checkout in a Python
+environment with grpcio-tools 1.78.0 and protobuf 6.33.6:
+
+    python -m grpc_tools.protoc -I proto --descriptor_set_out=cel.desc cel/expr/syntax.proto cel/expr/checked.proto
+    python -c "from pathlib import Path; from google.protobuf import descriptor_pb2 as d, json_format as j; Path('checked.json').write_text(j.MessageToJson(d.FileDescriptorSet.FromString(Path('cel.desc').read_bytes()), indent=2) + chr(10), encoding='utf-8', newline=chr(10))"
