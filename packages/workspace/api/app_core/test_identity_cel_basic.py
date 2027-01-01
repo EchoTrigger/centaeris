@@ -4,7 +4,8 @@ from unittest import TestCase
 
 from pydantic import ValidationError
 
-from .identity_cel_basic import BasicRule, evaluate_basic
+from .identity_cel import evaluate_batch
+from .identity_cel_contract import CelBatch
 from .identity_contract import VerifiedIdentity, attribute_value
 from .identity_mapping import GroupConditions
 
@@ -22,40 +23,35 @@ def profile(raw):
     )
 
 
-class BasicRuleTests(TestCase):
-    def test_length_uses_only_valid_strings_and_counts_characters(self):
-        rule = BasicRule(match="all", conditions=[condition("user", "lengthAtMost", 8)])
-        for value, expected in [
-            ("00000001", True), ("000000001", False), ("A0000001", True),
-            ("1234567🚲", True), (" 12345678", False), (" ", False), ("", False),
-            (7, False), (True, False), (["1"], False), (("1",), False), (None, False),
-        ]:
-            with self.subTest(value=value):
-                self.assertIs(evaluate_basic(rule, {"user": value}, frozenset({"user"}), frozenset()), expected)
+def cel_matches(snapshot, principal, allowed):
+    attributes = tuple(pair for pair in principal.attributes if pair[0] in allowed)
+    batch = CelBatch((snapshot,), attributes, allowed, "v1", principal.invalid_attributes & allowed)
+    result, = evaluate_batch(batch)
+    return result
 
-    def test_length_requires_one_positive_safe_integer_and_stays_out_of_the_live_schema(self):
-        for values in ([], [0], [-1], [2**53], [True], ["8"], [8.0], [8, 9]):
-            with self.subTest(values=values), self.assertRaises(ValidationError):
-                BasicRule(match="all", conditions=[condition("user", "lengthAtMost", *values)])
+
+class BasicGroupRuleTests(TestCase):
+    def test_length_is_not_a_basic_operator(self):
         with self.assertRaises(ValidationError):
             GroupConditions(match="all", conditions=[condition("user", "lengthAtMost", 8)])
 
     def test_any_skips_missing_but_cannot_hide_invalid_or_disallowed_fields(self):
-        rule = BasicRule(match="any", conditions=[
-            condition("dept", "equals", "A"), condition("user", "lengthAtMost", 8),
-        ])
+        rule = GroupConditions(match="any", conditions=[
+            condition("dept", "equals", "A"), condition("user", "equals", "00000001"),
+        ]).model_dump_json().encode()
         allowed = frozenset({"dept", "user"})
         attrs = {"dept": "A"}
-        self.assertTrue(evaluate_basic(rule, attrs, allowed, frozenset()))
-        self.assertTrue(evaluate_basic(rule, {**attrs, "user": 123}, allowed, frozenset()))
-        self.assertFalse(evaluate_basic(rule, attrs, allowed, frozenset({"user"})))
-        self.assertFalse(evaluate_basic(rule, attrs, frozenset({"dept"}), frozenset()))
+        self.assertTrue(cel_matches(rule, profile(attrs), allowed))
+        self.assertTrue(cel_matches(rule, profile({**attrs, "user": 123}), allowed))
+        self.assertFalse(cel_matches(rule, profile({**attrs, "user": False}), allowed))
+        self.assertFalse(cel_matches(rule, profile(attrs), frozenset({"dept"})))
 
     def test_out_of_range_elements_do_not_mutate_the_input_or_hide_siblings(self):
         raw = {"ids": [2**70, 7], "code": -(2**70)}
-        rule = BasicRule(match="all", conditions=[condition("ids", "contains", 7), condition("code", "exists")])
-        self.assertTrue(evaluate_basic(rule, raw, frozenset(raw), frozenset()))
-        self.assertEqual(raw, {"ids": [2**70, 7], "code": -(2**70)})
+        rule = GroupConditions(match="all", conditions=[condition("ids", "contains", 7), condition("code", "exists")])
+        principal = profile(raw)
+        self.assertTrue(cel_matches(rule.model_dump_json().encode(), principal, frozenset(raw)))
+        self.assertEqual(dict(principal.attributes), {"ids": (2**70, 7), "code": -(2**70)})
 
     def test_basic_matches_existing_group_conditions(self):
         safe = 2**53 - 1
@@ -81,11 +77,11 @@ class BasicRuleTests(TestCase):
 
         def compare(match, items, examples):
             nonlocal comparisons, matches
-            old = GroupConditions(match=match, conditions=items)
-            rule = BasicRule(match=match, conditions=items)
+            rule = GroupConditions(match=match, conditions=items)
+            snapshot = rule.model_dump_json().encode()
             for principal, allowed in examples:
-                expected = old.matches(principal, allowed)
-                actual = evaluate_basic(rule, dict(principal.attributes), allowed, principal.invalid_attributes)
+                expected = rule.matches(principal, allowed)
+                actual = cel_matches(snapshot, principal, allowed)
                 if actual is not expected:
                     self.fail(f"{match} {items!r} {principal.attributes!r} {allowed!r}: {expected} != {actual}")
                 comparisons += 1

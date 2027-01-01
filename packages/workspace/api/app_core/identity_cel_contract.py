@@ -1,8 +1,8 @@
 """Data allowed to cross into a group-rule evaluator. No native runtime import here."""
 from dataclasses import dataclass, field, replace
 
-from .identity_cel_basic import BasicRule
 from .identity_contract import IdentityAttributeValue, IdentitySource, VerifiedIdentity, attribute_value
+from .identity_mapping import GroupConditions
 
 
 class CelInvalid(ValueError):
@@ -44,7 +44,7 @@ class CelBatch:
             raise CelInvalid(_INVALID)
         try:
             snapshot = tuple(
-                rule.model_dump_json().encode("utf-8") if isinstance(rule, BasicRule) else rule
+                rule.model_dump_json().encode("utf-8") if isinstance(rule, GroupConditions) else rule
                 for rule in rules
             )
         except ValueError:
