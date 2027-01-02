@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useBeforeUnload, useBlocker } from "react-router";
 import { ApiError, apiJson } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
@@ -60,6 +60,14 @@ export function IdentityGroupEditor({ workspaceId, catalog, rule, onClose, onSav
     return () => controller.abort();
   }, [loadMembers]);
 
+  useLayoutEffect(() => {
+    if (!error || saving) return;
+    const target = error.code === "identity_group_expression_invalid" ? '[contenteditable="true"]'
+      : error.code === "identity_group_attribute_unavailable" ? "select" :
+        error.code === "identity_group_user_invalid" ? ".identityRuleChoices:last-child button" : ".identityRulePicker";
+    form.current?.querySelector<HTMLElement>(target)?.focus();
+  }, [error, saving]);
+
   const shared = new Map(catalog.rules.filter(r => r.id !== rule?.id)
     .flatMap(r => r.targets.map(target => [target.groupId, target.exclusiveSet] as const)));
   const options = groups.map(g => ({ id: g.id, name: g.name, disabled: g.manualCount > 0 }));
@@ -88,13 +96,8 @@ export function IdentityGroupEditor({ workspaceId, catalog, rule, onClose, onSav
         lost.current = true;
         return onLostAccess();
       }
-      const failure = ruleError(reason, catalog);
-      setError(failure);
+      setError(ruleError(reason, catalog));
       setSaving(false);
-      const target = failure.code === "identity_group_expression_invalid" ? ".cm-content"
-        : failure.code === "identity_group_attribute_unavailable" ? "select" :
-          failure.code === "identity_group_user_invalid" ? ".identityRuleChoices:last-child button" : ".identityRulePicker";
-      requestAnimationFrame(() => form.current?.querySelector<HTMLElement>(target)?.focus());
     }
   }
 

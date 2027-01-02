@@ -43,8 +43,7 @@ export function IdentityGroupRulesPage({ workspace }: { workspace: Workspace }) 
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState<ReturnType<typeof ruleError>>();
-  const focusId = useRef<string>("");
-  const add = useRef<HTMLButtonElement>(null);
+  const pendingFocus = useRef<{ ruleId: string | null } | null>(null);
   const lostAccess = useCallback(() => {
     void redirectAfterWorkspaceNotFound({ id: workspace.id, name: workspace.name }, navigate);
   }, [workspace.id, workspace.name, navigate]);
@@ -56,7 +55,7 @@ export function IdentityGroupRulesPage({ workspace }: { workspace: Workspace }) 
       const data = await listIdentityRules(workspace.id, signal);
       if (!signal?.aborted) {
         setCatalog(data);
-        const id = focusId.current;
+        const id = pendingFocus.current?.ruleId;
         if (id) setQuery(value => rows(data, value).some(row => row.rule.id === id) ? value : "");
       }
     } catch (reason) {
@@ -78,17 +77,23 @@ export function IdentityGroupRulesPage({ workspace }: { workspace: Workspace }) 
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  function focusButton(button: HTMLButtonElement | null, ruleId: string | null) {
+    if (button && !button.disabled && pendingFocus.current?.ruleId === ruleId) {
+      pendingFocus.current = null;
+      button.focus();
+    }
+  }
+
   function close(refresh: boolean, id?: string) {
     setEditor(undefined);
     setError(undefined);
     if (refresh) {
-      focusId.current = id ?? "";
+      pendingFocus.current = id ? { ruleId: id } : null;
       setCatalog(undefined);
       if (id) setNotice(t("interface.saved"));
       void load();
     } else {
-      focusId.current = editor && editor !== "new" ? editor.id : "";
-      if (!focusId.current) requestAnimationFrame(() => add.current?.focus());
+      pendingFocus.current = { ruleId: editor && editor !== "new" ? editor.id : null };
     }
   }
 
@@ -107,9 +112,8 @@ export function IdentityGroupRulesPage({ workspace }: { workspace: Workspace }) 
     try {
       await changeIdentityRule(workspace.id, catalog.revision, rule.id, action);
       setDeleting(undefined);
-      focusId.current = action === "delete" ? "" : rule.id;
+      pendingFocus.current = { ruleId: action === "delete" ? null : rule.id };
       await load();
-      if (action === "delete") requestAnimationFrame(() => add.current?.focus());
       setNotice(t(`identityGroups.${action}Done`, { name: rule.name }));
     } catch (reason) {
       if (reason instanceof ApiError && reason.message === "workspace_not_found") return lostAccess();
@@ -127,7 +131,7 @@ export function IdentityGroupRulesPage({ workspace }: { workspace: Workspace }) 
     <header className="shWorkspaceSettingsHeader modelPermissionsHeader">
       <div><span>{workspace.name}</span></div>
       <h1>{t(`identityGroups.${title}`)}</h1>
-      {!editor && <button className="shPrimaryButton" type="button" ref={add}
+      {!editor && <button className="shPrimaryButton" type="button" ref={button => focusButton(button, null)}
         disabled={!catalog?.providers.length || busy || error?.refresh}
         onClick={() => { setError(undefined); setEditor("new"); }}>
         <Plus aria-hidden="true" />{t("identityGroups.addRule")}
@@ -163,19 +167,21 @@ export function IdentityGroupRulesPage({ workspace }: { workspace: Workspace }) 
             <tbody>{visible.map(({ rule, source, targets }) => {
               const open = rule.actions.find(a => a === "view" || a === "edit");
               return <tr key={rule.id}>
-                <td><button type="button" ref={element => {
-                  if (element && focusId.current === rule.id && !busy) {
-                    focusId.current = "";
-                    element.focus();
-                  }
-                }} disabled={!open || busy || error?.refresh} onClick={() => open && void act(rule, open)}>{rule.name}</button></td>
+                <td><button type="button" ref={button => focusButton(button, rule.id)}
+                  disabled={!open || busy || error?.refresh} onClick={() => open && void act(rule, open)}>{rule.name}</button></td>
                 <td><span className={rule.status === "active" ? "identityRuleActive" : undefined}>
                   {t(`identityGroups.${rule.status}`)}
                 </span></td>
                 <td>{source?.displayName ?? rule.providerId}</td>
                 <td>{targets.join(", ")}</td>
                 <td><Menu.Root>
-                  <Menu.Trigger disabled={busy || error?.refresh} aria-label={t("identityGroups.actions", { name: rule.name })}>
+                  <Menu.Trigger disabled={busy || error?.refresh} aria-label={t("identityGroups.actions", { name: rule.name })}
+                    onClick={event => {
+                      // Base UI handles the press on mousedown but misses the duplicate click for an empty pointer type.
+                      if (event.detail > 0 && "pointerType" in event.nativeEvent && event.nativeEvent.pointerType === "") {
+                        event.preventBaseUIHandler();
+                      }
+                    }}>
                     <Ellipsis aria-hidden="true" />
                   </Menu.Trigger>
                   <Menu.Portal><Menu.Positioner className="catalogMenuPositioner" align="end" sideOffset={4}>

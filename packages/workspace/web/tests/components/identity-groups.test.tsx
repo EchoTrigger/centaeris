@@ -134,6 +134,22 @@ test("previews a JSON object without a name or target and ignores late responses
   expect(screen.queryByText("条件未命中")).toBeNull();
 });
 
+test("a rejected expression returns focus to the editable CEL field", async () => {
+  const expression = 'size(attributes["user"])';
+  const user = await open({ ...config, rules: [{ ...rule, condition: { kind: "cel", expression } }] });
+  await user.click(button("Faculty"));
+  await screen.findByLabelText("CEL");
+  let reject!: (error: ApiError) => void;
+  requests.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+  await user.click(button("保存"));
+  await waitFor(() => expect(button("保存").disabled).toBe(true));
+  await act(async () => { reject(new ApiError("identity_group_expression_invalid", 400)); });
+  await screen.findByRole("alert");
+  const editor = screen.getByLabelText("CEL");
+  expect(editor.textContent).toBe(expression);
+  await waitFor(() => expect(document.activeElement).toBe(editor));
+});
+
 test("saving a CEL rule keeps the original expression and leaves a stale edit intact", async () => {
   const expression = 'size(attributes["user"]) <= 8';
   const user = await open({ ...config, rules: [{ ...rule, condition: { kind: "cel", expression } }] });
@@ -159,6 +175,20 @@ test("saving a CEL rule keeps the original expression and leaves a stale edit in
   await screen.findByRole("button", { name: "Faculty" });
 });
 
+test("a mouse press with no pointer type toggles the row menu only once", async () => {
+  const user = await open({ ...config, rules: [active] });
+  const trigger = button("Faculty 的操作");
+  fireEvent.pointerDown(trigger, { pointerType: "", button: 0 });
+  fireEvent.mouseDown(trigger, { button: 0, detail: 1 });
+  await screen.findByRole("menuitem", { name: "停用" });
+  fireEvent.pointerUp(trigger, { pointerType: "", button: 0 });
+  fireEvent.mouseUp(trigger, { button: 0, detail: 1 });
+  fireEvent(trigger, new PointerEvent("click", { bubbles: true, detail: 1, pointerType: "" }));
+  expect(trigger.getAttribute("aria-expanded")).toBe("true");
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(trigger.getAttribute("aria-expanded")).toBe("false"));
+});
+
 test("respects the returned actions and uses one confirmation only for deletion", async () => {
   const user = await open({ ...config, rules: [active] });
   await user.click(button("Faculty"));
@@ -177,6 +207,7 @@ test("respects the returned actions and uses one confirmation only for deletion"
   requests.mockResolvedValueOnce(noContent()).mockResolvedValueOnce(response(config));
   await user.click(within(dialog).getByRole("button", { name: "确认" }));
   await screen.findByText("暂无规则");
+  await waitFor(() => expect(document.activeElement).toBe(button("添加规则")));
   expect(writes().map(([path, options]) => [path, options?.method])).toEqual([
     [endpoint + "/rules/r1/deactivate", "POST"], [endpoint + "/rules/r1?revision=" + revision, "DELETE"],
   ]);
