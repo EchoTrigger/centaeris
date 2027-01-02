@@ -90,9 +90,10 @@ class InstallationTests(TransactionTestCase):
         def finish(_seconds):
             self.assertEqual(post().status_code, 200)
 
-        with patch("os.execvp") as start, patch("time.sleep", side_effect=finish) as wait:
+        with patch("os.execvp") as start, patch("app_core.management.commands.wait_for_installation.time") as clock:
+            clock.sleep.side_effect = finish
             call_command("wait_for_installation", "--", *service)
-        wait.assert_called_once()
+        clock.sleep.assert_called_once_with(2)
         start.assert_called_once_with("celery", service)
         with self.settings(INSTALL_MODE="automation"):
             call_command("bootstrap_superadmin", if_needed=True)
