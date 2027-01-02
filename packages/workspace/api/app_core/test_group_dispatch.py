@@ -14,13 +14,14 @@ from .chat_children import _claim, child_tool
 from .chat_dispatch import ChatDispatch
 from .identity import register_provider
 from .identity_contract import VerifiedIdentity
-from .identity_groups import reconcile_identity_groups, refresh_directory_groups
+from .identity_groups import prepare_identity_groups, reconcile_identity_groups, refresh_directory_groups
 from .identity_provisioning import subject_digest
 from .identity_sync import _disable
 from .model_access import run_model_allowed
+from .identity_group_fixtures import create_group_rule
 from .models import (
     DirectoryConnection, DirectoryGroup, DirectoryUser, ExternalIdentity, IdentityGroup,
-    IdentityGroupPause, IdentityGroupRule, Installation, IdentityGroupVerification,
+    IdentityGroupPause, Installation, IdentityGroupVerification,
     IdentityProviderRegistration, IdentitySubjectState, SsoAuthorizationAttempt,
     WorkspaceGroup, WorkspaceMembership, WorkspaceModelAccess,
 )
@@ -61,7 +62,7 @@ class GroupDispatchTests(WebRunFixture, TransactionTestCase):
 
     def managed_group(self, role):
         group = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name=role)
-        IdentityGroupRule.objects.create(
+        create_group_rule(
             target=IdentityGroup.objects.create(group=group, exclusive_set="role"), provider=self.registration,
             conditions={"match": "all", "conditions": [
                 {"attribute": "role", "operator": "contains", "values": [role]},
@@ -69,13 +70,15 @@ class GroupDispatchTests(WebRunFixture, TransactionTestCase):
         )
         return group
 
-    @transaction.atomic
     def verify(self, *roles):
         principal = VerifiedIdentity(
             "campus", self.identity.subject, "Teacher", frozenset({"login"}),
             attributes=(("role", roles),) if roles else (),
         )
-        reconcile_identity_groups(self.identity, self.source, self.registration, principal, SsoAuthorizationAttempt())
+        prepared = prepare_identity_groups(self.source, principal, self.identity)
+        with transaction.atomic():
+            reconcile_identity_groups(self.identity, self.source, self.registration, principal,
+                                      SsoAuthorizationAttempt(), prepared=prepared)
 
     def assert_dispatch(self, allowed):
         self.assertEqual(run_model_allowed(self.run), allowed)
@@ -164,7 +167,7 @@ class GroupDispatchTests(WebRunFixture, TransactionTestCase):
         register_provider(provider)
         directory = DirectoryConnection.objects.create(provider_id=provider.provider_id, managed=True)
         team = DirectoryGroup.objects.create(connection=directory, display_name="Faculty")
-        IdentityGroupRule.objects.create(
+        create_group_rule(
             target=self.staff.identity_group, provider=directory.provider, directory_group=team, conditions={},
         )
         WorkspaceMembership.objects.filter(pk=self.run.membership_ref).update(role="admin")
@@ -187,7 +190,7 @@ class GroupDispatchTests(WebRunFixture, TransactionTestCase):
         principal = VerifiedIdentity(provider.provider_id, identity.subject, "", frozenset({"login"}),
                                      directory_id=person.external_id)
         reconcile_identity_groups(identity, provider, registration, principal, SsoAuthorizationAttempt(),
-                                  directory_user=person)
+                                  directory_user=person, prepared=prepare_identity_groups(provider, principal, identity))
         return person
 
     def test_switching_directory_subjects_does_not_reauthorize_an_earlier_job(self):

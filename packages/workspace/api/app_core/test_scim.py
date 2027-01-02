@@ -587,11 +587,18 @@ class ScimTests(BrowserFlow, TestCase):
         self.manage("okta", "enable")
         target = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name="Class")
         rules_path = f"/api/workspaces/{self.workspace.pk}/identity-groups"
-        rule = {"providerId": "okta", "groupId": target.pk, "directoryGroupId": group["id"], "exclusiveSet": ""}
-        saved = self.browser.put(rules_path, {"revision": self.browser.get(rules_path).json()["revision"],
-                                 "rules": [rule]}, content_type="application/json",
-                                 HTTP_X_CSRFTOKEN=self.browser.get("/api/csrf").json()["csrfToken"])
-        self.assertEqual(saved.status_code, 200, saved.content)
+        saved = self.post(rules_path + "/rules", {
+            "revision": self.browser.get(rules_path).json()["revision"],
+            "name": "Class", "providerId": "okta",
+            "condition": {"kind": "directory", "directoryGroupId": group["id"]},
+            "targets": [{"groupId": target.pk, "exclusiveSet": ""}], "excludedUserIds": [],
+        })
+        self.assertEqual(saved.status_code, 201, saved.content)
+        self.assertFalse(active_group_matches(self.workspace.pk).exists())
+        activated = self.post(rules_path + "/rules/" + saved.json()["id"] + "/activate", {
+            "revision": self.browser.get(rules_path).json()["revision"],
+        })
+        self.assertEqual(activated.status_code, 204, activated.content)
         self.assertEqual(active_group_matches(self.workspace.pk).get().rule.target_id, target.pk)
         admitted = timezone.now()
         empty = {"schemas": [CORE + "Group"], "displayName": "Class", "members": []}

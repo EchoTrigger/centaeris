@@ -5,6 +5,7 @@ import sys
 from django.core.management.base import BaseCommand, CommandError
 from django.db import DatabaseError
 
+from app_core.identity_cel_runtime import close_evaluator
 from app_core.identity_contract import SsoRejected
 from app_core.identity_sync import PersonnelBatch, reconcile_people
 
@@ -49,4 +50,6 @@ class Command(BaseCommand):
         except DatabaseError:
             # A database exception may include a row, a parameter or a SQL fragment.
             raise CommandError("identity_sync_database_error") from None
+        finally:
+            close_evaluator()
         self.stdout.write(json.dumps(result, separators=(",", ":")))

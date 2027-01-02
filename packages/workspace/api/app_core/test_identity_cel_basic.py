@@ -2,12 +2,39 @@ import random
 from itertools import product
 from unittest import TestCase
 
+from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from .identity_cel import evaluate_batch
 from .identity_cel_contract import CelBatch
 from .identity_contract import VerifiedIdentity, attribute_value
 from .identity_mapping import GroupConditions
+
+
+# Frozen pre-CEL oracle for the existing, bounded basic-condition contract.
+def schema_fragment(item):
+    if item.operator == "equals":
+        constraint = {"const": item.values[0]}
+    elif item.operator == "in":
+        constraint = {"enum": item.values}
+    elif item.operator == "contains":
+        constraint = {"type": "array", "contains": {"const": item.values[0]}}
+    else:
+        return {"required": [item.attribute]}
+    return {"required": [item.attribute], "properties": {item.attribute: constraint}}
+
+
+def legacy_matches(rule, principal, allowed) -> bool:
+    fields = rule.attributes
+    if not fields <= allowed or fields & principal.invalid_attributes:
+        return False
+    # Only generate a closed set of JSON Schema keywords. Never accept a schema from a request.
+    keyword = "allOf" if rule.match == "all" else "anyOf"
+    validator = Draft202012Validator({keyword: [schema_fragment(item) for item in rule.conditions]})
+    return validator.is_valid({
+        name: list(value) if isinstance(value, tuple) else value
+        for name, value in principal.attributes if name in fields
+    })
 
 
 def condition(name, operator, *values):
@@ -80,7 +107,7 @@ class BasicGroupRuleTests(TestCase):
             rule = GroupConditions(match=match, conditions=items)
             snapshot = rule.model_dump_json().encode()
             for principal, allowed in examples:
-                expected = rule.matches(principal, allowed)
+                expected = legacy_matches(rule, principal, allowed)
                 actual = cel_matches(snapshot, principal, allowed)
                 if actual is not expected:
                     self.fail(f"{match} {items!r} {principal.attributes!r} {allowed!r}: {expected} != {actual}")

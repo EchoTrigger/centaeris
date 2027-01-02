@@ -6,8 +6,9 @@ from django.utils import timezone
 
 from .identity import register_provider
 from .model_access import run_model_allowed, title_model_allowed
+from .identity_group_fixtures import create_group_rule
 from .models import (
-    AgentRun, ExternalIdentity, IdentityGroup, IdentityGroupMatch, IdentityGroupPause, IdentityGroupRule,
+    AgentRun, ExternalIdentity, IdentityGroup, IdentityGroupMatch, IdentityGroupPause,
     IdentityGroupVerification, SourceAudience, WorkspaceMembership, WorkspaceModelAccess,
 )
 from .shared_source_scope import authorized_shared_sources, shared_source_ids_for_run
@@ -42,7 +43,7 @@ class EffectiveGroupModelTests(PolicyFixture, TestCase):
 
     def match(self, group):
         target = IdentityGroup.objects.create(group=group, exclusive_set="category")
-        rule = IdentityGroupRule.objects.create(
+        rule = create_group_rule(
             target=target, provider_id="campus", conditions={"match": "all", "conditions": [
                 {"attribute": "role", "operator": "equals", "values": [group.name]},
             ]},

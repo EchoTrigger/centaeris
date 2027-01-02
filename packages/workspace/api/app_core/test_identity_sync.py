@@ -10,8 +10,9 @@ from .identity_contract import SsoRejected
 from .identity_groups import active_group_matches
 from .identity_sync import PersonnelBatch, reconcile_people
 from .model_access import authorized_models
+from .identity_group_fixtures import create_group_rule
 from .models import (
-    ExternalIdentity, IdentityAuditEvent, IdentityGroup, IdentityGroupPause, IdentityGroupRule,
+    ExternalIdentity, IdentityAuditEvent, IdentityGroup, IdentityGroupPause,
     IdentityGroupVerification, IdentitySubjectState, IdentitySyncReceipt, ModelConfig, ModelProvider,
     Source, SourceAudience, SourceGrant, Workspace, WorkspaceGroup, WorkspaceMembership, WorkspaceModelAccess,
 )
@@ -35,7 +36,7 @@ class LifecycleTests(ProvisioningFlow, TestCase):
     def rule(self, label):
         group = WorkspaceGroup.objects.create(workspace=self.workspace, createdBy=self.user, name=label)
         target = IdentityGroup.objects.create(group=group, exclusive_set="category")
-        IdentityGroupRule.objects.create(
+        create_group_rule(
             target=target, provider_id="campus", conditions={"match": "all", "conditions": [
                 {"attribute": "roles", "operator": "contains", "values": [label]},
             ]},

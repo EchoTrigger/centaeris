@@ -55,6 +55,9 @@ def main(skip_frontend_tests=False, stage="All", api_part=None):
         ("Retired Workspace routes", [*api, "packages/workspace/api/manage.py", "test",
             "app_core.test_http_modernization.RetiredRouteTests", "--noinput",
             "--settings=api.migration_test_settings"]),
+        ("Identity rule generator dependencies",
+         [pnpm, "--filter", "@centaeris/identity-rules", "install", "--frozen-lockfile"]),
+        ("Identity rule OpenAPI contract", [*api, "scripts/workspace/identity-rules/generate.py", "--check"]),
         ("Deployment identity contracts", [*api, "scripts/workspace/deployment-contract.test.py"]),
         ("Python discovery gate regressions", [py, "scripts/workspace/python_test_gate.py", "gate"]),
         ("Historical workload evidence", [py, "-m", "unittest", "discover", "-s", "scripts/workspace/retained_acceptance", "-p", "test_*.py"]),
@@ -85,7 +88,8 @@ def main(skip_frontend_tests=False, stage="All", api_part=None):
                   "Web unit tests", "Web component interactions"}
     backend_labels = {
         "Contracts": {"Portable CI behavior", "Product version parity", "Deployment identity contracts",
-                      "Django migration drift", "Retired Workspace routes"},
+                      "Django migration drift", "Retired Workspace routes", "Identity rule generator dependencies",
+                      "Identity rule OpenAPI contract"},
         "ApiPostgres": {"Django PostgreSQL suite"},
         "Support": {"Python discovery gate regressions",
                     "Historical workload evidence", "Performance harness isolation", "Performance workload metrics",

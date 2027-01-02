@@ -2,8 +2,17 @@ from unittest import TestCase
 
 from pydantic import ValidationError
 
+from .identity_cel import evaluate_batch
+from .identity_cel_contract import CelBatch
 from .identity_contract import VerifiedIdentity
 from .identity_mapping import GroupConditions
+
+
+def matches(rule, principal, allowed):
+    attrs = tuple(pair for pair in principal.attributes if pair[0] in allowed)
+    batch = CelBatch((rule.model_dump_json().encode(),), attrs, allowed, "v1", principal.invalid_attributes & allowed)
+    result, = evaluate_batch(batch)
+    return result
 
 
 def condition(name, operator, *values):
@@ -34,19 +43,19 @@ class GroupConditionTests(TestCase):
         ]:
             with self.subTest(item=item):
                 rule = GroupConditions(match="all", conditions=[item])
-                self.assertEqual(rule.matches(self.principal, self.allowed), expected)
+                self.assertEqual(matches(rule, self.principal, self.allowed), expected)
 
     def test_allowed_missing_and_malformed_are_different(self):
         items = [condition("level", "equals", 7), condition("missing", "exists")]
         rule = GroupConditions(match="any", conditions=items)
-        self.assertTrue(rule.matches(self.principal, self.allowed))
-        self.assertFalse(GroupConditions(match="all", conditions=items).matches(self.principal, self.allowed))
-        self.assertFalse(rule.matches(self.principal, self.allowed - {"missing"}))
+        self.assertTrue(matches(rule, self.principal, self.allowed))
+        self.assertFalse(matches(GroupConditions(match="all", conditions=items), self.principal, self.allowed))
+        self.assertFalse(matches(rule, self.principal, self.allowed - {"missing"}))
         invalid = VerifiedIdentity(
             "campus", "opaque", "", frozenset({"login"}),
             attributes=(("level", 7),), invalid_attributes=frozenset({"missing"}),
         )
-        self.assertFalse(rule.matches(invalid, self.allowed))
+        self.assertFalse(matches(rule, invalid, self.allowed))
 
     def test_invalid_rules_cannot_become_fallback_grants(self):
         for item in [

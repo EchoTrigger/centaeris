@@ -3139,6 +3139,16 @@ class IdentityGroup(models.Model):
     exclusive_set = models.CharField(max_length=64, blank=True)
 
 
+class IdentityGroupPolicy(models.Model):
+    """One editable rule shared by all of its target groups."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    workspace = models.ForeignKey(Workspace, on_delete=models.CASCADE)
+    name = models.CharField(max_length=100)
+    enabled = models.BooleanField(default=False)
+    conditions = models.JSONField()
+    excluded_users = models.ManyToManyField(settings.AUTH_USER_MODEL, blank=True, related_name="+")
+
+
 class IdentityGroupRuleQuerySet(models.QuerySet):
     def update(self, **kwargs):
         raise ValueError("identity_group_rule_immutable")
@@ -3157,7 +3167,7 @@ class IdentityGroupRule(models.Model):
     target = models.ForeignKey(IdentityGroup, on_delete=models.CASCADE, related_name="rules")
     provider = models.ForeignKey(IdentityProviderRegistration, on_delete=models.PROTECT)
     directory_group = models.ForeignKey("DirectoryGroup", null=True, on_delete=models.PROTECT)
-    conditions = models.JSONField()
+    policy = models.ForeignKey(IdentityGroupPolicy, on_delete=models.CASCADE, related_name="rules")
 
     def save(self, *args, **kwargs):
         if not self._state.adding:
@@ -3169,10 +3179,6 @@ class IdentityGroupRule(models.Model):
         base_manager_name = "objects"
         constraints = [
             models.UniqueConstraint(fields=["target", "provider"], name="unique_identity_group_provider"),
-            models.CheckConstraint(
-                condition=models.Q(directory_group__isnull=True) | models.Q(conditions={}),
-                name="identity_rule_single_source",
-            ),
         ]
 
 

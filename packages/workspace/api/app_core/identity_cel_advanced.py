@@ -99,7 +99,7 @@ class AdvancedRule:
 
 
 @lru_cache(maxsize=2048)
-def compile_advanced(source: str, allowed: frozenset[str], revision: str) -> AdvancedRule:
+def compile_advanced(source: str, allowed: frozenset[str], revision: str, *, stored=False) -> AdvancedRule | None:
     """Cache only the checked program, scoped to the source revision and field policy."""
     if not _valid_text(source) or len(source) > 2048:
         raise ValueError(_INVALID)
@@ -111,5 +111,9 @@ def compile_advanced(source: str, allowed: frozenset[str], revision: str) -> Adv
         raise ValueError(_INVALID)
     fields = _fields(program)
     if not fields <= allowed:
+        # A source can narrow its allowlist after a valid rule was activated.
+        # Deny only that saved rule, even if CEL could short-circuit the lookup.
+        if stored:
+            return None
         raise ValueError(_INVALID)
     return AdvancedRule(fields, program)

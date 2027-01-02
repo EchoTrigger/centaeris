@@ -12,7 +12,7 @@ from .directory_identity import bind_directory_user, detach_directory_user, dire
 from .identity_contract import (
     IdentitySource, SsoRejected, VerifiedIdentity, attribute_value, check_namespace, check_registration,
 )
-from .identity_groups import reconcile_identity_groups, revoke_identity_matches
+from .identity_groups import prepare_identity_groups, reconcile_identity_groups, revoke_identity_matches
 from .identity_provisioning import application_key, provision_identity
 from .installation import installation_state
 from .login_sessions import check_logout_window, establish_login, external_source
@@ -161,11 +161,8 @@ def check_subject_status(principal, attempt):
         raise SsoRejected("sso_state_invalid")
 
 
-@transaction.atomic
 def associate_identity(request, principal: VerifiedIdentity, attempt):
-    registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=attempt.provider_id).first()
     provider = provider_for(attempt.provider_id).source
-    require_installation()
     attribute_names = {name for name, _ in principal.attributes}
     if (attempt.purpose not in principal.capabilities
             or len(attribute_names) != len(principal.attributes)
@@ -175,6 +172,24 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
         raise SsoRejected("sso_profile_invalid")
     if (principal.provider_id != attempt.provider_id or provider.provider_id != attempt.provider_id
             or provider.fingerprint != attempt.provider_fingerprint or provider.revision != attempt.provider_revision):
+        raise SsoRejected("sso_provider_changed", 403)
+    prepared = None
+    if attempt.purpose == "login":
+        linked = None
+        if provider.allowed_attributes:
+            linked = ExternalIdentity.objects.filter(
+                provider_id=principal.provider_id, subject=principal.subject,
+            ).only("id", "user_id").first()
+        prepared = prepare_identity_groups(provider, principal, linked)
+    return _associate_identity(request, principal, attempt, prepared)
+
+
+@transaction.atomic
+def _associate_identity(request, principal, attempt, prepared):
+    registration = IdentityProviderRegistration.objects.select_for_update().filter(pk=attempt.provider_id).first()
+    provider = provider_for(attempt.provider_id).source
+    require_installation()
+    if provider.fingerprint != attempt.provider_fingerprint or provider.revision != attempt.provider_revision:
         raise SsoRejected("sso_provider_changed", 403)
     check_registration(registration, provider)
     check_logout_window(principal, attempt)
@@ -192,6 +207,8 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
         return
     identity = ExternalIdentity.objects.select_for_update().select_related("user").filter(
         provider_id=principal.provider_id, subject=principal.subject).first()
+    if provider.allowed_attributes and (identity is None) != (prepared.binding is None):
+        raise SsoRejected("sso_state_invalid")
     resume_id = request.session.pop("resumeIdentityId", None)
     if attempt.actor_id is not None and (
         not identity or resume_id != identity.pk or identity.user_id != attempt.actor_id
@@ -226,7 +243,8 @@ def associate_identity(request, principal: VerifiedIdentity, attempt):
             raise SsoRejected("sso_session_expired", 401)
         login_principal = replace(principal, authenticated_at=confirmed_at)
     bind_directory_user(directory_user, identity)
-    reconcile_identity_groups(identity, provider, registration, login_principal, attempt, directory_user=directory_user)
+    reconcile_identity_groups(identity, provider, registration, login_principal, attempt,
+                              directory_user=directory_user, prepared=prepared)
     identity.last_login_at = confirmed_at
     identity.display_name = principal.display_name
     identity.save(update_fields=["last_login_at", "display_name"])

@@ -12,7 +12,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 from pydantic.alias_generators import to_camel
 
 from .identity_contract import SsoRejected, VerifiedIdentity, attribute_value, check_registration
-from .identity_groups import reconcile_identity_groups
+from .identity_groups import prepare_identity_groups, reconcile_identity_groups
 from .identity_provisioning import subject_digest
 from .login_sessions import absolute_deadline, digest
 from .models import (
@@ -111,13 +111,15 @@ def apply_subject_status(registration, key, identity, state, *, enabled, observe
     return changed
 
 
-def _apply(source, registration, item, observation, now):
+def _apply(source, registration, item, observation, now, groups):
     key, person, identity, state = item
     changed = apply_subject_status(registration, key, identity, state, enabled=person.enabled,
                                    observed_at=observation.started_at, now=now)
     if identity and person.attributes is not None:
         principal = _profile(source, person, observation.started_at)
-        reconcile_identity_groups(identity, source, registration, principal, observation)
+        if key not in groups:
+            raise SsoRejected("identity_sync_preview_changed", 409)
+        reconcile_identity_groups(identity, source, registration, principal, observation, prepared=groups[key])
     if changed:
         IdentityAuditEvent.objects.create(
             action="identity_enabled" if person.enabled else "identity_disabled",
@@ -192,7 +194,17 @@ def _preview_id(source, registration, fingerprint, pending):
 def reconcile_people(batch: PersonnelBatch, *, apply=False, confirmation=None):
     """Called only by trusted operators. Never create accounts from a feed."""
     try:
-        return _reconcile(batch, apply, confirmation)
+        result = _reconcile(batch, apply, confirmation)
+        if isinstance(result, dict):
+            return result
+        # Leave the planning transaction before running CEL. Repeat all checks
+        # at commit, including the receipt and the identity behind each subject.
+        source, profiles = result
+        groups = {
+            key: prepare_identity_groups(source, _profile(source, person, batch.observed_at), identity)
+            for key, person, identity in profiles
+        }
+        return _reconcile(batch, apply, confirmation, groups)
     except SsoRejected as error:
         if apply:
             # Record only the public reason after the failed transaction rolls back.
@@ -206,7 +218,7 @@ def reconcile_people(batch: PersonnelBatch, *, apply=False, confirmation=None):
 
 
 @transaction.atomic
-def _reconcile(batch, apply, confirmation):
+def _reconcile(batch, apply, confirmation, groups=None):
     from .identity import require_installation
 
     require_installation()
@@ -241,9 +253,15 @@ def _reconcile(batch, apply, confirmation):
         return {**result, "status": "preview", "confirmation": preview}
     if (batch.kind == "snapshot" or confirmation is not None) and not constant_time_compare(confirmation or "", preview):
         raise SsoRejected("identity_sync_preview_changed", 409)
+    if groups is None:
+        profiles = [(key, person, identity) for key, person, identity, _ in pending
+                    if identity and person.attributes is not None]
+        if profiles:
+            return source, profiles
+        groups = {}
     observation = _Observation(batch.request_id, batch.observed_at)
     for item in pending:
-        _apply(source, registration, item, observation, now)
+        _apply(source, registration, item, observation, now, groups)
     _, created = IdentitySyncReceipt.objects.get_or_create(
         request_id=batch.request_id,
         defaults={

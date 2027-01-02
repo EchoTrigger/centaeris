@@ -28,10 +28,10 @@ def evaluate_batch(batch: CelBatch) -> tuple[bool, ...]:
             matched = evaluate_basic(basic, attributes, usable)
         else:
             try:
-                program = compile_advanced(rule, batch.allowed, batch.revision)
+                program = compile_advanced(rule, batch.allowed, batch.revision, stored=batch.stored)
             except ValueError:
                 raise CelInvalid("identity_group_expression_invalid") from None
-            matched = program.evaluate(attributes, batch.invalid)
+            matched = program is not None and program.evaluate(attributes, batch.invalid)
         if type(matched) is not bool:
             raise CelUnavailable("identity_group_evaluation_failed")
         results.append(matched)
