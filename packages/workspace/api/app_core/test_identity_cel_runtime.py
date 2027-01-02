@@ -116,6 +116,56 @@ class GroupPolicySignInTests(BrowserFlow, TestCase):
         self.assertFalse(ExternalIdentity.objects.exists())
         self.assertFalse(IdentityGroupVerification.objects.exists())
 
+    def test_existing_login_rechecks_targets_and_exclusions_after_evaluation(self):
+        self.login()
+        verification = IdentityGroupVerification.objects.get()
+        extra = WorkspaceGroup.objects.create(workspace=self.workspace, name="Extra", createdBy=self.user)
+
+        def add_target():
+            IdentityGroupRule.objects.create(
+                provider_id="campus", policy=self.policy, target=IdentityGroup.objects.create(group=extra),
+            )
+
+        def exclude_user():
+            self.policy.excluded_users.add(verification.identity.user_id)
+
+        for change in (add_target, exclude_user):
+            def update(*args, **kwargs):
+                result = evaluate_rules(*args, **kwargs)
+                change()
+                return result
+
+            with self.subTest(change=change.__name__), patch("app_core.identity_groups.evaluate_rules", update):
+                self.login(expected="/login?ssoError=identity_groups_changed")
+                self.assertEqual(IdentityGroupVerification.objects.get().verified_at, verification.verified_at)
+                self.assertEqual(self.groups(), {"Readers", "Research"})
+        self.login()
+        self.assertEqual(self.groups(), set())
+
+    def test_personnel_refresh_rechecks_condition_even_when_assignment_ids_are_unchanged(self):
+        self.login()
+        verification = IdentityGroupVerification.objects.get()
+        batch = PersonnelBatch.model_validate({
+            "requestId": uuid4(), "providerId": "campus", "observedAt": timezone.now(), "kind": "delta",
+            "people": [{"subject": "00123456", "enabled": True, "attributes": {"user": "00123456"}}],
+        })
+
+        def change_condition(*args, **kwargs):
+            result = evaluate_rules(*args, **kwargs)
+            IdentityGroupPolicy.objects.filter(pk=self.policy.pk).update(
+                conditions={"expression": 'size(attributes["user"]) < 8'},
+            )
+            return result
+
+        with patch("app_core.identity_groups.evaluate_rules", change_condition):
+            with self.assertRaises(SsoRejected) as result:
+                reconcile_people(batch, apply=True)
+        self.assertEqual(result.exception.code, "identity_groups_changed")
+        self.assertFalse(IdentitySyncReceipt.objects.exists())
+        self.assertEqual(IdentityGroupVerification.objects.get().verified_at, verification.verified_at)
+        reconcile_people(batch, apply=True)
+        self.assertEqual(self.groups(), set())
+
     def test_failure_does_not_renew_or_clear_existing_evidence(self):
         self.login()
         expiry = IdentityGroupVerification.objects.get().expires_at

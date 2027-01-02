@@ -1,12 +1,12 @@
 """Reconcile sign-in and directory evidence and recheck group membership at the point of use."""
 from collections import defaultdict
 from dataclasses import dataclass
-from hashlib import sha256
 from itertools import batched
 import json
 from uuid import UUID, uuid4
 
-from django.db.models import Exists, F, OuterRef, Q, Value
+from django.db import connection
+from django.db.models import Exists, F, OuterRef, Q
 from django.db.models.functions import Now
 from django.utils import timezone
 
@@ -192,42 +192,50 @@ class AttributeMatches:
     rule_ids: dict[str, set[UUID]]
 
 
-def _attribute_rules(provider, user_id):
+def _attribute_rules(provider, user_id, *, include_rules=False):
     if not provider.allowed_attributes:
-        return ()
-    rules = IdentityGroupRule.objects.filter(
-        provider_id=provider.provider_id, directory_group__isnull=True, target__group__kind="custom",
-        policy__workspace_id=F("target__group__workspace_id"), policy__workspace__status="active",
-    )
-    if provider.workspace_ids is not None:
-        rules = rules.filter(policy__workspace_id__in=provider.workspace_ids)
-    if user_id is None:
-        # Automatic provisioning can create only this membership during sign-in.
-        rules = rules.filter(policy__workspace_id=provider.target_workspace_id)
-    else:
-        workspaces = WorkspaceMembership.all_objects.filter(user_id=user_id).values("workspace_id")
-        rules = rules.filter(policy__workspace_id__in=workspaces)
-    return tuple(rules.annotate(
-        workspace_id=F("policy__workspace_id"), conditions=F("policy__conditions"), enabled=F("policy__enabled"),
-        excluded=Exists(IdentityGroupPolicy.objects.filter(
-            pk=OuterRef("policy_id"), excluded_users=user_id,
-        )) if user_id is not None else Value(False),
-    ).order_by("pk").values_list("id", "policy_id", "workspace_id", "conditions", "enabled", "excluded", named=True))
-
-
-def _rules_digest(rules):
-    # A personnel batch must not retain a copy of every condition for each person.
-    digest = sha256()
-    for rule in rules:
-        digest.update(json.dumps(rule, sort_keys=True, default=str).encode())
-    return digest.digest()
+        return b"", ()
+    # Both reads must cover exactly the same inputs. Group by policy so a
+    # condition shared by several targets appears just once. Under the write
+    # locks only the digest leaves Postgres, including for personnel batches.
+    with connection.cursor() as cursor:
+        cursor.execute("""
+            WITH policies AS (
+                SELECT p.id, p.workspace_id, p.conditions, p.enabled, x.user_id IS NOT NULL AS excluded,
+                       json_object_agg(r.id, r.target_id ORDER BY r.id) AS targets
+                FROM app_core_identitygrouprule r
+                JOIN app_core_identitygrouppolicy p ON p.id = r.policy_id
+                JOIN app_core_workspacegroup g ON g.id = r.target_id AND g.workspace_id = p.workspace_id
+                JOIN app_core_workspace w ON w.id = p.workspace_id
+                LEFT JOIN app_core_identitygrouppolicy_excluded_users x
+                    ON x.identitygrouppolicy_id = p.id AND x.user_id = %(user)s
+                WHERE r.provider_id = %(provider)s AND r.directory_group_id IS NULL
+                    AND g.kind = 'custom' AND w.status = 'active'
+                    AND (%(scope)s::varchar[] IS NULL OR p.workspace_id = ANY(%(scope)s::varchar[]))
+                    AND (p.workspace_id = %(provision)s OR EXISTS (
+                        SELECT 1 FROM app_core_workspacemembership m
+                        WHERE m.workspace_id = p.workspace_id AND m.user_id = %(user)s
+                    ))
+                GROUP BY p.id, x.user_id
+            ), snapshot AS (
+                SELECT COALESCE(json_agg(policies ORDER BY id)::text, '[]') AS body FROM policies
+            )
+            SELECT sha256(convert_to(body, 'UTF8')), CASE WHEN %(include)s THEN body END FROM snapshot
+        """, {
+            "provider": provider.provider_id, "user": user_id, "include": include_rules,
+            "scope": list(provider.workspace_ids) if provider.workspace_ids is not None else None,
+            # A new identity can only join the provisioning workspace.
+            "provision": provider.target_workspace_id if user_id is None else None,
+        })
+        digest, body = cursor.fetchone()
+    return bytes(digest), json.loads(body) if include_rules else ()
 
 
 def prepare_identity_groups(provider, principal, identity) -> AttributeMatches:
     """Evaluate one condition per policy before taking provider or membership write locks."""
     binding = (identity.pk, identity.user_id) if identity else None
-    rules = _attribute_rules(provider, identity.user_id if identity else None)
-    policies = {r.policy_id: r.conditions for r in rules if r.enabled and not r.excluded}
+    digest, rules = _attribute_rules(provider, identity.user_id if identity else None, include_rules=True)
+    policies = {r["id"]: r["conditions"] for r in rules if r["enabled"] and not r["excluded"]}
     matched = set()
     try:
         # A person may have more than one workspace's limit of 512 rules.
@@ -244,10 +252,10 @@ def prepare_identity_groups(provider, principal, identity) -> AttributeMatches:
     for rule in rules:
         # Keep even an empty set so a new verification clears inactive rules
         # instead of extending their matches through the shared expiry.
-        ids = targets[rule.workspace_id]
-        if rule.policy_id in matched:
-            ids.add(rule.id)
-    return AttributeMatches(provider.revision, binding, _rules_digest(rules), dict(targets))
+        ids = targets[rule["workspace_id"]]
+        if rule["id"] in matched:
+            ids.update(UUID(key) for key in rule["targets"])
+    return AttributeMatches(provider.revision, binding, digest, dict(targets))
 
 
 def reconcile_identity_groups(identity, provider, registration, principal, attempt, *,
@@ -270,7 +278,7 @@ def reconcile_identity_groups(identity, provider, registration, principal, attem
     members = list(memberships.order_by("workspace_id"))
     if (prepared.revision != provider.revision
             or (prepared.binding is not None and prepared.binding != (identity.pk, identity.user_id))
-            or prepared.rules_digest != _rules_digest(_attribute_rules(provider, identity.user_id))):
+            or prepared.rules_digest != _attribute_rules(provider, identity.user_id)[0]):
         raise SsoRejected("identity_groups_changed", 409)
     for membership in members:
         _verify_membership(membership, identity, provider, registration, principal, attempt,
